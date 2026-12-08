@@ -48,6 +48,17 @@ GLuint ProgramShaderCache::s_last_VAO = 0;
 static std::unique_ptr<StreamBuffer> s_buffer;
 static int num_failures = 0;
 
+// Whether fragment output locations are declared in shaders instead of being bound with
+// glBindFragDataLocation(Indexed). WebGL 2 has no such binding functions.
+static constexpr bool UseShaderFragmentOutputLocations()
+{
+#ifdef __EMSCRIPTEN__
+  return true;
+#else
+  return false;
+#endif
+}
+
 static GLuint CurrentProgram = 0;
 ProgramShaderCache::PipelineProgramMap ProgramShaderCache::s_pipeline_programs;
 std::mutex ProgramShaderCache::s_pipeline_program_lock;
@@ -132,7 +143,7 @@ void SHADER::SetProgramBindings(bool is_compute)
   }
   if (!is_compute)
   {
-    if (g_backend_info.bSupportsDualSourceBlend)
+    if (g_backend_info.bSupportsDualSourceBlend && !UseShaderFragmentOutputLocations())
     {
       // So we do support extended blending
       // So we need to set a few more things here.
@@ -773,6 +784,19 @@ void ProgramShaderCache::CreateHeader()
                        "#define SSBO_BINDING(x) layout(std430, binding = x)\n"
                        "#define IMAGE_BINDING(format, x) layout(format, binding = x)\n";
     }
+  }
+  else if (UseShaderFragmentOutputLocations())
+  {
+    // WebGL 2 has no glBindFragDataLocationIndexed; dual-source outputs must be declared in the
+    // shader, which ESSL 3.00 allows for fragment outputs (index needs EXT_blend_func_extended).
+    binding_layout = "#define ATTRIBUTE_LOCATION(x)\n"
+                     "#define FRAGMENT_OUTPUT_LOCATION(x) layout(location = x)\n"
+                     "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y) layout(location = x, index = y)\n"
+                     "#define UBO_BINDING(packing, x) layout(packing)\n"
+                     "#define SAMPLER_BINDING(x)\n"
+                     "#define TEXEL_BUFFER_BINDING(x)\n"
+                     "#define SSBO_BINDING(x) layout(std430)\n"
+                     "#define IMAGE_BINDING(format, x) layout(format)\n";
   }
   else
   {

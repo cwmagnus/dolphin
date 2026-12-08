@@ -280,8 +280,11 @@ bool PopulateConfig(GLContext* m_main_gl_context)
   // Copy the GPU name to g_Config, so Analytics can see it.
   g_backend_info.AdapterName = g_ogl_config.gl_renderer;
 
-  g_backend_info.bSupportsDualSourceBlend = (GLExtensions::Supports("GL_ARB_blend_func_extended") ||
-                                             GLExtensions::Supports("GL_EXT_blend_func_extended"));
+  // WebGL exposes EXT_blend_func_extended as WEBGL_blend_func_extended (same shader extension).
+  g_backend_info.bSupportsDualSourceBlend =
+      (GLExtensions::Supports("GL_ARB_blend_func_extended") ||
+       GLExtensions::Supports("GL_EXT_blend_func_extended") ||
+       GLExtensions::Supports("GL_WEBGL_blend_func_extended"));
   g_backend_info.bSupportsPrimitiveRestart =
       !DriverDetails::HasBug(DriverDetails::BUG_PRIMITIVE_RESTART) &&
       ((GLExtensions::Version() >= 310) || GLExtensions::Supports("GL_NV_primitive_restart"));
@@ -687,6 +690,15 @@ bool PopulateConfig(GLContext* m_main_gl_context)
   // Background compiling is supported only when shared contexts aren't broken.
   g_backend_info.bSupportsBackgroundCompiling =
       !DriverDetails::HasBug(DriverDetails::BUG_SHARED_CONTEXT_SHADER_COMPILATION);
+
+#ifdef __EMSCRIPTEN__
+  // WebGL 2: contexts can't be shared (so no background shader compilation), program binaries
+  // aren't available, and browsers reject client waits on sync objects with a non-zero timeout
+  // (MAX_CLIENT_WAIT_TIMEOUT_WEBGL), which the sync-based paths rely on.
+  g_backend_info.bSupportsBackgroundCompiling = false;
+  supports_glsl_cache = false;
+  g_ogl_config.bSupportsGLSync = false;
+#endif
 
   // Program binaries are supported on GL4.1+, ARB_get_program_binary, or ES3.
   if (supports_glsl_cache)

@@ -210,7 +210,14 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
                               g_ogl_config.gl_renderer, g_ogl_config.gl_version),
                   5000);
 
-  if (!g_ogl_config.bSupportsGLBufferStorage && !g_ogl_config.bSupportsGLPinnedMemory)
+  // WebGL never has buffer storage, so the warning would always show in the browser build.
+#ifdef __EMSCRIPTEN__
+  constexpr bool warn_about_buffer_storage = false;
+#else
+  constexpr bool warn_about_buffer_storage = true;
+#endif
+  if (warn_about_buffer_storage && !g_ogl_config.bSupportsGLBufferStorage &&
+      !g_ogl_config.bSupportsGLPinnedMemory)
   {
     OSD::AddMessage(fmt::format("Your OpenGL driver does not support {}_buffer_storage.",
                                 main_gl_context->IsGLES() ? "EXT" : "ARB"),

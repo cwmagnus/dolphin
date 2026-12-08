@@ -96,6 +96,10 @@ private:
   GLuint m_buffer_name;
   size_t m_buffer_size;
   GLsync m_fence = nullptr;
+
+  // Set when the staging texture lives in CPU memory instead of a GL buffer (WebGL 2).
+  // m_map_pointer then always points into it.
+  std::unique_ptr<char[]> m_client_memory;
 };
 
 class OGLFramebuffer final : public AbstractFramebuffer

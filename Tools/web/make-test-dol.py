@@ -8,7 +8,10 @@ Default program: increments r5 forever and stores it to 0x80003000 (CPU only, no
 line and with time, chroma varies by row). No GX is involved, so any video backend that shows
 the XFB can display it.
 
-Usage: make-test-dol.py [--video] out.dol
+--gx program: draws an animated, vertex-colored triangle with the GPU (TEV, EFB, EFB -> XFB
+copy), to test video backends. See gx_command_list().
+
+Usage: make-test-dol.py [--video | --gx] out.dol
 """
 
 import struct
@@ -62,26 +65,254 @@ VIDEO = [
 ]
 
 
+# ---- --gx program -------------------------------------------------------------------------------
+#
+# Draws a vertex-colored triangle with the GPU every frame: sets up the CP/PI command FIFO, then
+# repeatedly sends a command list (vertex format, transform, TEV pass-through of the rasterized
+# color, one triangle, EFB -> XFB copy with clear) through the write-gather pipe. The first
+# vertex's red component changes every frame, so the image animates. This exercises shader
+# generation, EFB rendering and EFB copies in the video backend.
+
+DATA_ADDR = 0x80004000
+FIFO_PHYS = 0x00200000
+FIFO_SIZE = 0x10000
+XFB_PHYS = 0x00100000
+
+
+def _u32(v):
+    return struct.pack(">I", v & 0xFFFFFFFF)
+
+
+def _f32(v):
+    return struct.pack(">f", v)
+
+
+def _cp(reg, value):
+    return b"\x08" + bytes([reg]) + _u32(value)
+
+
+def _xf(address, values):
+    data = b"\x10" + _u32(((len(values) - 1) << 16) | address)
+    for v in values:
+        data += _f32(v) if isinstance(v, float) else _u32(v)
+    return data
+
+
+def _bp(reg, value):
+    return b"\x61" + _u32((reg << 24) | (value & 0xFFFFFF))
+
+
+def gx_command_list():
+    """Returns (command bytes, offset of the animated red byte)."""
+    cmds = b""
+    # Vertex format 0: direct f32 xyz position + direct RGBA8 color.
+    cmds += _cp(0x50, (1 << 9) | (1 << 13))  # VCD_LO
+    cmds += _cp(0x60, 0)  # VCD_HI
+    cmds += _cp(0x70, (1 << 30) | (5 << 14) | (1 << 13) | (4 << 1) | 1)  # VAT_A
+    cmds += _cp(0x80, 0)
+    cmds += _cp(0x90, 0)
+    cmds += _cp(0x30, 0)  # MATINDEX_A
+    cmds += _cp(0x40, 0)  # MATINDEX_B
+    # Transform: identity position matrix, orthographic projection of 640x480 to clip space.
+    cmds += _xf(0x0000, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    cmds += _xf(0x1018, [0])  # matrix index A
+    cmds += _xf(0x1019, [0])  # matrix index B
+    cmds += _xf(0x101A, [320.0, -240.0, 16777215.0, 342.0 + 320.0, 342.0 + 240.0, 16777215.0])
+    cmds += _xf(0x1020, [2.0 / 640, -1.0, -2.0 / 480, 1.0, 0.0, -0.5, 1])  # ortho
+    cmds += _xf(0x1008, [1])  # one color, no normals or textures
+    cmds += _xf(0x1009, [1])  # one color channel
+    cmds += _xf(0x100E, [1])  # color0: material color from vertex, no lighting
+    cmds += _xf(0x100F, [0])
+    cmds += _xf(0x1010, [1])  # alpha0: likewise
+    cmds += _xf(0x1011, [0])
+    cmds += _xf(0x103F, [0])  # no texgens
+    # Pixel pipeline: one TEV stage outputting the rasterized color.
+    cmds += _bp(0x00, 1 << 4)  # GENMODE: 1 color channel, 1 TEV stage, no culling
+    cmds += _bp(0x28, 0x3F)  # TREF: no texture, color channel 0
+    cmds += _bp(0xC0, (1 << 19) | (15 << 12) | (15 << 8) | (15 << 4) | 10)  # color = RASC
+    cmds += _bp(0xC1, (1 << 19) | (7 << 13) | (7 << 10) | (7 << 7) | (5 << 4))  # alpha = RASA
+    cmds += _bp(0xF6, 0x4)  # swap table 0: R G
+    cmds += _bp(0xF7, 0xE)  #               B A
+    cmds += _bp(0xF3, 7 << 19 | 7 << 16)  # alpha test: always
+    cmds += _bp(0x40, 0)  # no depth test
+    cmds += _bp(0x41, (1 << 4) | (1 << 3))  # color and alpha updates, no blending
+    cmds += _bp(0x43, 0)  # RGB8_Z24
+    cmds += _bp(0x20, (342 << 12) | 342)  # scissor
+    cmds += _bp(0x21, ((342 + 639) << 12) | (342 + 479))
+    cmds += _bp(0x59, (171 << 10) | 171)
+    # Triangle.
+    cmds += b"\x90" + struct.pack(">H", 3)
+    red_offset = len(cmds) + 12
+    cmds += _f32(320.0) + _f32(40.0) + _f32(0.0) + bytes([255, 32, 32, 255])
+    cmds += _f32(600.0) + _f32(440.0) + _f32(0.0) + bytes([32, 220, 64, 255])
+    cmds += _f32(40.0) + _f32(440.0) + _f32(0.0) + bytes([40, 80, 255, 255])
+    # EFB -> XFB copy, then clear the EFB to dark blue.
+    cmds += _bp(0x49, 0)
+    cmds += _bp(0x4A, (479 << 10) | 639)
+    cmds += _bp(0x4B, XFB_PHYS >> 5)
+    cmds += _bp(0x4D, 640 * 2 // 32)
+    cmds += _bp(0x4E, 0x100)
+    cmds += _bp(0x53, (22 << 18) | (21 << 12))  # vertical filter 0,0,21,22,21,0,0
+    cmds += _bp(0x54, 21)
+    cmds += _bp(0x4F, (0xFF << 8) | 0x10)  # clear A, R
+    cmds += _bp(0x50, (0x18 << 8) | 0x40)  # clear G, B
+    cmds += _bp(0x51, 0xFFFFFF)
+    cmds += _bp(0x52, (1 << 14) | (1 << 11) | 0x3)  # copy to XFB, clear, clamp
+    # Pad with NOPs so the gather pipe flushes everything.
+    cmds += b"\x00" * 32
+    cmds += b"\x00" * (-len(cmds) % 4)
+    return cmds, red_offset
+
+
+class Asm:
+    """Just enough of a PowerPC assembler for the test programs."""
+
+    def __init__(self):
+        self.words = []
+        self.labels = {}
+        self.fixups = []
+
+    def label(self, name):
+        self.labels[name] = len(self.words)
+
+    def _d(self, op, rd, ra, imm):
+        self.words.append((op << 26) | (rd << 21) | (ra << 16) | (imm & 0xFFFF))
+
+    def lis(self, rd, imm):
+        self._d(15, rd, 0, imm)
+
+    def li(self, rd, imm):
+        self._d(14, rd, 0, imm)
+
+    def addi(self, rd, ra, imm):
+        self._d(14, rd, ra, imm)
+
+    def ori(self, ra, rs, imm):
+        self._d(24, rs, ra, imm)
+
+    def stw(self, rs, d, ra):
+        self._d(36, rs, ra, d)
+
+    def sth(self, rs, d, ra):
+        self._d(44, rs, ra, d)
+
+    def stb(self, rs, d, ra):
+        self._d(38, rs, ra, d)
+
+    def lwzu(self, rd, d, ra):
+        self._d(33, rd, ra, d)
+
+    def load32(self, rd, value):
+        self.lis(rd, value >> 16)
+        self.ori(rd, rd, value & 0xFFFF)
+
+    def mtctr(self, rs):
+        self.words.append((31 << 26) | (rs << 21) | (0x120 << 11) | (467 << 1))
+
+    def bdnz(self, target):
+        self.fixups.append((len(self.words), target, "bc"))
+        self.words.append((16 << 26) | (16 << 21))
+
+    def b(self, target):
+        self.fixups.append((len(self.words), target, "b"))
+        self.words.append(18 << 26)
+
+    def assemble(self):
+        for index, target, kind in self.fixups:
+            offset = (self.labels[target] - index) * 4
+            mask = 0xFFFC if kind == "bc" else 0x3FFFFFC
+            self.words[index] |= offset & mask
+        return self.words
+
+
+def gx_program(command_count_words, red_offset):
+    a = Asm()
+    # Video interface: 640x480 interlaced XFB at XFB_PHYS (see VIDEO above).
+    a.load32(3, 0xCC002000)
+    a.li(4, 0x0F06)
+    a.sth(4, 0x00, 3)
+    a.load32(4, 0x10000000 | (XFB_PHYS >> 5))
+    a.stw(4, 0x1C, 3)
+    a.load32(4, 0x10000000 | ((XFB_PHYS + 1280) >> 5))
+    a.stw(4, 0x24, 3)
+    # Command processor FIFO, linked to the CPU's write-gather pipe.
+    fifo_end = FIFO_PHYS + FIFO_SIZE - 32
+    a.load32(3, 0xCC000000)
+    a.li(4, 0)
+    a.sth(4, 0x02, 3)  # CP_CTRL: off while configuring
+    for reg, value in [(0x20, FIFO_PHYS), (0x24, fifo_end), (0x28, FIFO_SIZE - 0x4000),
+                       (0x2C, FIFO_SIZE // 2), (0x30, 0), (0x34, FIFO_PHYS), (0x38, FIFO_PHYS)]:
+        a.li(4, value & 0xFFFF)
+        a.sth(4, reg, 3)
+        a.li(4, value >> 16)
+        a.sth(4, reg + 2, 3)
+    a.load32(3, 0xCC003000)
+    a.load32(4, FIFO_PHYS)
+    a.stw(4, 0x0C, 3)  # PI FIFO base
+    a.load32(4, fifo_end)
+    a.stw(4, 0x10, 3)  # PI FIFO end
+    a.load32(4, FIFO_PHYS)
+    a.stw(4, 0x14, 3)  # PI FIFO write pointer
+    a.load32(3, 0xCC000000)
+    a.li(4, 0x11)
+    a.sth(4, 0x02, 3)  # CP_CTRL: GP read enable | GP link enable
+    # Frame loop.
+    a.load32(20, 0xCC008000)  # write-gather pipe
+    a.load32(21, DATA_ADDR)
+    a.li(6, 0)
+    a.label("frame")
+    a.stb(6, red_offset, 21)  # animate the first vertex's red component
+    a.li(9, command_count_words)
+    a.mtctr(9)
+    a.addi(22, 21, -4)
+    a.label("send")
+    a.lwzu(10, 4, 22)
+    a.stw(10, 0, 20)
+    a.bdnz("send")
+    a.load32(9, 0x00080000)  # crude pacing delay
+    a.mtctr(9)
+    a.label("delay")
+    a.bdnz("delay")
+    a.addi(6, 6, 4)
+    a.b("frame")
+    return a.assemble()
+
+
 def main() -> None:
     args = sys.argv[1:]
-    video = "--video" in args
-    args = [a for a in args if a != "--video"]
+    mode = "cpu"
+    for flag in ("--video", "--gx"):
+        if flag in args:
+            mode = flag[2:]
+            args.remove(flag)
     if len(args) != 1:
         sys.exit(__doc__)
 
-    code = VIDEO if video else CPU_LOOP
+    data = b""
+    if mode == "gx":
+        data, red_offset = gx_command_list()
+        code = gx_program(len(data) // 4, red_offset)
+    else:
+        code = VIDEO if mode == "video" else CPU_LOOP
     text = b"".join(struct.pack(">I", word) for word in code)
     text += b"\0" * (-len(text) % 32)
+    assert LOAD_ADDR + len(text) <= DATA_ADDR
+    data += b"\0" * (-len(data) % 32)
 
     header = bytearray(0x100)
     struct.pack_into(">I", header, 0x00, 0x100)        # text0 file offset
     struct.pack_into(">I", header, 0x48, LOAD_ADDR)    # text0 load address
     struct.pack_into(">I", header, 0x90, len(text))    # text0 size
+    if data:
+        struct.pack_into(">I", header, 0x1C, 0x100 + len(text))  # data0 file offset
+        struct.pack_into(">I", header, 0x64, DATA_ADDR)           # data0 load address
+        struct.pack_into(">I", header, 0xAC, len(data))           # data0 size
     struct.pack_into(">I", header, 0xE0, LOAD_ADDR)    # entry point
 
     with open(args[0], "wb") as f:
         f.write(header)
         f.write(text)
+        f.write(data)
 
 
 if __name__ == "__main__":

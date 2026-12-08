@@ -184,6 +184,8 @@ function boot() {
     '--config', 'Dolphin.Core.CPUThread=False',
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
+    // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
+    ...new URLSearchParams(location.search).getAll('config').flatMap((c) => ['--config', c]),
     '--exec', `/opfs/${GAMES_DIR}/${selectedGame}`,
   ];
   log(`Starting ${selectedGame} (${ui.backend.value})`);

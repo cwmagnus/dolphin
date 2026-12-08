@@ -6,6 +6,7 @@
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/PipelineUtils.h"
 #include "VideoCommon/Resources/InvalidTextures.h"
+#include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
 
 namespace VideoCommon
@@ -17,7 +18,10 @@ void CustomResourceManager::Initialize()
   m_host_config.bits = ShaderHostConfig::GetCurrent().bits;
   m_async_shader_compiler = g_gfx->CreateAsyncShaderCompiler();
 
-  m_async_shader_compiler->StartWorkerThreads(1);  // TODO expose to config
+  // Backends that can't compile in the background (e.g. GL without shared contexts, like WebGL)
+  // compile synchronously instead when there are no worker threads.
+  if (g_backend_info.bSupportsBackgroundCompiling)
+    m_async_shader_compiler->StartWorkerThreads(1);  // TODO expose to config
 
   m_xfb_event =
       GetVideoEvents().after_frame_event.Register([this](Core::System&) { XFBTriggered(); });

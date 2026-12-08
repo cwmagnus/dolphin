@@ -111,6 +111,18 @@ GLenum GetGLTypeForTextureFormat(AbstractTextureFormat format)
   }
 }
 
+// WebGL 2 can't map buffers for reading at all, and Emscripten only emulates write mappings that
+// invalidate the range. But glReadPixels into client memory and glTexSubImage from client memory
+// are synchronous there, so staging textures are plain CPU memory with no GL buffer.
+constexpr bool UseClientMemoryStagingBuffers()
+{
+#ifdef __EMSCRIPTEN__
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool UsePersistentStagingBuffers()
 {
   // We require ARB_buffer_storage to create the persistent mapped buffer,
@@ -418,7 +430,7 @@ OGLStagingTexture::~OGLStagingTexture()
 {
   if (m_fence != nullptr)
     glDeleteSync(m_fence);
-  if (m_map_pointer)
+  if (m_map_pointer && !m_client_memory)
   {
     glBindBuffer(GL_PIXEL_PACK_BUFFER, m_buffer_name);
     glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
@@ -435,6 +447,17 @@ std::unique_ptr<OGLStagingTexture> OGLStagingTexture::Create(StagingTextureType 
   size_t buffer_size = stride * config.height;
   GLenum target =
       type == StagingTextureType::Readback ? GL_PIXEL_PACK_BUFFER : GL_PIXEL_UNPACK_BUFFER;
+
+  if (UseClientMemoryStagingBuffers())
+  {
+    auto client_memory = std::make_unique<char[]>(buffer_size);
+    char* const pointer = client_memory.get();
+    auto staging = std::unique_ptr<OGLStagingTexture>(
+        new OGLStagingTexture(type, config, target, 0, buffer_size, pointer, stride));
+    staging->m_client_memory = std::move(client_memory);
+    return staging;
+  }
+
   GLuint buffer;
   glGenBuffers(1, &buffer);
   glBindBuffer(target, buffer);
@@ -494,12 +517,29 @@ void OGLStagingTexture::CopyFromTexture(const AbstractTexture* src,
   if (!UsePersistentStagingBuffers())
     OGLStagingTexture::Unmap();
 
+  const OGLTexture* gltex = static_cast<const OGLTexture*>(src);
+  const size_t dst_offset = dst_rect.top * m_config.GetStride() + dst_rect.left * m_texel_size;
+
+  if (m_client_memory)
+  {
+    // Synchronous read straight into CPU memory (see UseClientMemoryStagingBuffers).
+    GetOGLGfx()->BindSharedReadFramebuffer();
+    glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gltex->GetGLTextureId(),
+                              src_level, src_layer);
+    glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, 0, 0, 0);
+    glPixelStorei(GL_PACK_ROW_LENGTH, m_config.width);
+    glReadPixels(src_rect.left, src_rect.top, src_rect.GetWidth(), src_rect.GetHeight(),
+                 GetGLFormatForTextureFormat(src->GetFormat()),
+                 GetGLTypeForTextureFormat(src->GetFormat()), m_client_memory.get() + dst_offset);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    GetOGLGfx()->RestoreFramebufferBinding();
+    m_needs_flush = false;
+    return;
+  }
+
   // Copy from the texture object to the staging buffer.
   glBindBuffer(GL_PIXEL_PACK_BUFFER, m_buffer_name);
   glPixelStorei(GL_PACK_ROW_LENGTH, m_config.width);
-
-  const OGLTexture* gltex = static_cast<const OGLTexture*>(src);
-  const size_t dst_offset = dst_rect.top * m_config.GetStride() + dst_rect.left * m_texel_size;
 
   // Prefer glGetTextureSubImage(), when available.
   if (g_ogl_config.bSupportsTextureSubImage)
@@ -565,6 +605,22 @@ void OGLStagingTexture::CopyToTexture(const MathUtil::Rectangle<int>& src_rect,
   const OGLTexture* gltex = static_cast<const OGLTexture*>(dst);
   const size_t src_offset = src_rect.top * m_config.GetStride() + src_rect.left * m_texel_size;
   const size_t copy_size = src_rect.GetHeight() * m_config.GetStride();
+
+  if (m_client_memory)
+  {
+    // Upload straight from CPU memory (see UseClientMemoryStagingBuffers).
+    const GLenum target = gltex->GetGLTarget();
+    glActiveTexture(GL_MUTABLE_TEXTURE_INDEX);
+    glBindTexture(target, gltex->GetGLTextureId());
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, m_config.width);
+    glTexSubImage3D(target, 0, dst_rect.left, dst_rect.top, dst_layer, dst_rect.GetWidth(),
+                    dst_rect.GetHeight(), 1, GetGLFormatForTextureFormat(dst->GetFormat()),
+                    GetGLTypeForTextureFormat(dst->GetFormat()),
+                    m_client_memory.get() + src_offset);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    m_needs_flush = false;
+    return;
+  }
 
   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_buffer_name);
   glPixelStorei(GL_UNPACK_ROW_LENGTH, m_config.width);
@@ -646,8 +702,8 @@ bool OGLStagingTexture::Map()
 
 void OGLStagingTexture::Unmap()
 {
-  // No-op with persistent mapped buffers.
-  if (!m_map_pointer || UsePersistentStagingBuffers())
+  // No-op with persistent mapped buffers and client memory.
+  if (!m_map_pointer || UsePersistentStagingBuffers() || m_client_memory)
     return;
 
   glBindBuffer(m_target, m_buffer_name);
