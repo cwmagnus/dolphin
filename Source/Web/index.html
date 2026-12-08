@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dolphin (WebAssembly)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101216;
+      --panel: #181b21;
+      --line: #2a2f38;
+      --text: #e6e8eb;
+      --muted: #8b93a1;
+      --accent: #3b82f6;
+      --danger: #e05252;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      height: 100vh;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    aside > section { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+    h1 { font-size: 16px; margin: 0; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
+    #status { color: var(--muted); margin-top: 4px; font-size: 12px; }
+    #library { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+    #library li {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6px 8px; border-radius: 6px; cursor: pointer;
+    }
+    #library li:hover { background: #20242c; }
+    #library li.selected { background: #1f2f4d; }
+    #library .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #library .size { color: var(--muted); font-size: 12px; }
+    #library .empty { color: var(--muted); cursor: default; }
+    #library .empty:hover { background: none; }
+    button, select {
+      font: inherit; color: var(--text); background: #232831;
+      border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
+    }
+    button:hover:not(:disabled) { border-color: #3a414d; }
+    button:disabled { opacity: .45; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+    button.icon { padding: 2px 6px; background: none; border: none; color: var(--muted); }
+    button.icon:hover { color: var(--danger); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    label { color: var(--muted); }
+    progress { width: 100%; }
+    #log {
+      flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 10px 16px;
+      font: 11px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace;
+      color: #aab1bd; white-space: pre-wrap; word-break: break-word;
+    }
+    #log .err { color: #f08a8a; }
+    main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    #toolbar {
+      display: flex; gap: 12px; align-items: center; padding: 8px 14px;
+      border-bottom: 1px solid var(--line); min-height: 45px;
+    }
+    #title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+    #stats { font: 12px ui-monospace, Consolas, monospace; color: var(--muted); }
+    #stage { flex: 1; display: grid; place-items: center; min-height: 0; padding: 12px; background: #000; }
+    #screen {
+      background: #000;
+      aspect-ratio: 4 / 3;
+      width: min(100%, calc((100vh - 70px) * 4 / 3));
+      image-rendering: auto;
+    }
+    #notice { color: var(--muted); text-align: center; max-width: 460px; }
+    #notice.error { color: #f08a8a; }
+  </style>
+</head>
+<body>
+  <aside>
+    <section>
+      <h1>Dolphin <span style="color:var(--muted);font-weight:normal">WebAssembly</span></h1>
+      <div id="status">Loading…</div>
+    </section>
+    <section>
+      <h2>Game library</h2>
+      <ul id="library"></ul>
+      <div class="row" style="margin-top:10px">
+        <button id="import" disabled>Import game…</button>
+        <input id="file" type="file" accept=".iso,.gcm,.rvz,.wia,.gcz,.ciso,.wbfs,.dol,.elf,.tgc" hidden>
+      </div>
+      <progress id="progress" hidden></progress>
+    </section>
+    <section>
+      <h2>Settings</h2>
+      <div class="row">
+        <label for="backend">Video</label>
+        <select id="backend">
+          <option value="Software Renderer" selected>Software renderer</option>
+          <option value="OGL">WebGL 2 (experimental)</option>
+        </select>
+      </div>
+    </section>
+    <pre id="log"></pre>
+  </aside>
+  <main>
+    <div id="toolbar">
+      <button id="boot" class="primary" disabled>Start</button>
+      <button id="stop" disabled>Stop</button>
+      <span id="title"></span>
+      <span id="stats"></span>
+    </div>
+    <div id="stage">
+      <canvas id="screen" hidden></canvas>
+      <div id="notice">Import a GameCube or Wii game you own, select it, then press Start.</div>
+    </div>
+  </main>
+  <script src="main.js"></script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 
 #include "Common/GL/GLExtensions/GLExtensions.h"
 
+#include <cstdio>
 #include <sstream>
 #include <unordered_map>
 
@@ -2433,7 +2434,12 @@ static void* GetFuncAddress(GLContext* context, const std::string& name, void** 
     *func = dlsym(RTLD_NEXT, name.c_str());
 #endif
     if (*func == nullptr)
+    {
       ERROR_LOG_FMT(VIDEO, "Couldn't load function {}", name);
+#ifdef __EMSCRIPTEN__
+      std::fprintf(stderr, "GL: couldn't load function %s\n", name.c_str());
+#endif
+    }
   }
   return *func;
 }

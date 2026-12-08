@@ -15,6 +15,10 @@
 #include <windows.h>
 #endif
 
+#ifdef DOLPHIN_WEB
+#include <emscripten/emscripten.h>
+#endif
+
 #include "Common/ScopeGuard.h"
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
@@ -173,6 +177,10 @@ static std::unique_ptr<Platform> GetPlatform(const optparse::Values& options)
   if (platform_name == "macos" || platform_name.empty())
     return Platform::CreateMacOSPlatform();
 #endif
+#ifdef DOLPHIN_WEB
+  if (platform_name == "web" || platform_name.empty())
+    return Platform::CreateWebPlatform();
+#endif
 
   if (platform_name == "headless" || platform_name.empty())
     return Platform::CreateHeadlessPlatform();
@@ -180,12 +188,17 @@ static std::unique_ptr<Platform> GetPlatform(const optparse::Values& options)
   return nullptr;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(DOLPHIN_WEB)
 #define main app_main
 #endif
 
 int main(const int argc, char* argv[])
 {
+#ifdef DOLPHIN_WEB
+  // Game paths on the command line point into persistent storage, so mount it first.
+  Platform::InitWebStorage();
+#endif
+
   const auto parser =
       CommandLineParse::CreateParser(CommandLineParse::ParserOptions::OmitGUIOptions);
   parser->add_option("-p", "--platform")
@@ -207,6 +220,10 @@ int main(const int argc, char* argv[])
 #ifdef __APPLE__
                 ,
                 "macos"
+#endif
+#ifdef DOLPHIN_WEB
+                ,
+                "web"
 #endif
       });
 
@@ -335,4 +352,20 @@ int wmain(int, wchar_t*[], wchar_t*[])
 }
 
 #undef main
+#endif
+
+#ifdef DOLPHIN_WEB
+#undef main
+int main(const int argc, char* argv[])
+{
+  const int result = app_main(argc, argv);
+  // The runtime stays alive after main() returns, so tell the page explicitly.
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        if (Module['dolphinStopped'])
+          Module['dolphinStopped']($0);
+      },
+      result);
+  return result;
+}
 #endif

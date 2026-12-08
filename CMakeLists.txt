@@ -175,8 +175,6 @@ if(EMSCRIPTEN)
   # final link can use pthreads (SharedArrayBuffer).
   add_compile_options(-pthread -msimd128)
   add_link_options(-pthread)
-  # Data/Sys is packaged into the virtual filesystem at /Sys (see DolphinNoGUI).
-  set(datadir "" CACHE PATH "datadir")
 endif()
 
 # Enable folders for IDE

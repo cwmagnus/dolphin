@@ -1,0 +1,124 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Platform for the browser build (Emscripten).
+//
+// main() runs on a pthread (-sPROXY_TO_PTHREAD), so this "host thread" can block like on any other
+// platform. The page (Source/Web/main.js) starts it with callMain() once a game has been chosen,
+// and talks to it through the exported dolphin_web_* functions below. Rendering is done by
+// GLContextWebGL on the emulation thread.
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include <emscripten/emscripten.h>
+#include <emscripten/wasmfs.h>
+
+#include "Common/Logging/Log.h"
+#include "Core/Core.h"
+#include "Core/System.h"
+#include "DolphinNoGUI/Platform.h"
+#include "VideoCommon/PerformanceMetrics.h"
+
+namespace
+{
+std::atomic<Platform*> s_web_platform{nullptr};
+
+class PlatformWeb final : public Platform
+{
+public:
+  PlatformWeb();
+  ~PlatformWeb() override;
+
+  void SetTitle(const std::string& title) override;
+  void MainLoop() override;
+
+  WindowSystemInfo GetWindowSystemInfo() const override;
+};
+
+PlatformWeb::PlatformWeb()
+{
+  s_web_platform.store(this);
+}
+
+PlatformWeb::~PlatformWeb()
+{
+  s_web_platform.store(nullptr);
+}
+
+void PlatformWeb::SetTitle(const std::string& title)
+{
+  std::fprintf(stdout, "%s\n", title.c_str());
+  // The async call runs after this returns, so hand over a heap copy that the main thread frees.
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        if (Module['dolphinSetTitle'])
+          Module['dolphinSetTitle'](UTF8ToString($0));
+        _free($0);
+      },
+      strdup(title.c_str()));
+}
+
+void PlatformWeb::MainLoop()
+{
+  auto next_status = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (m_running.IsSet())
+  {
+    UpdateRunningFlag();
+    Core::HostDispatchJobs(Core::System::GetInstance());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    if (std::chrono::steady_clock::now() >= next_status)
+    {
+      next_status += std::chrono::seconds(5);
+      const PerformanceMetrics& perf = Core::System::GetInstance().GetPerfMetrics();
+      MAIN_THREAD_ASYNC_EM_ASM(
+          {
+            if (Module['dolphinSetStats'])
+              Module['dolphinSetStats']($0, $1, $2);
+          },
+          perf.GetVPS(), perf.GetFPS(), perf.GetSpeed());
+    }
+  }
+}
+
+WindowSystemInfo PlatformWeb::GetWindowSystemInfo() const
+{
+  // There's no native window handle; any non-null surface tells backends not to run headless.
+  static int s_surface_token;
+  WindowSystemInfo wsi;
+  wsi.type = WindowSystemType::Web;
+  wsi.render_window = &s_surface_token;
+  wsi.render_surface = &s_surface_token;
+  return wsi;
+}
+
+}  // namespace
+
+std::unique_ptr<Platform> Platform::CreateWebPlatform()
+{
+  return std::make_unique<PlatformWeb>();
+}
+
+void Platform::InitWebStorage()
+{
+  // Persistent storage: the browser's Origin Private File System, mounted at /opfs. The page
+  // imports games into /opfs/Games, and the user directory lives in /opfs/User.
+  // This runs on the main pthread, which is allowed to block on OPFS.
+  backend_t opfs = wasmfs_create_opfs_backend();
+  if (wasmfs_create_directory("/opfs", 0777, opfs) != 0)
+    std::fprintf(stderr, "Could not mount OPFS at /opfs (already mounted?)\n");
+}
+
+extern "C" {
+// Asks the running game to shut down (like closing the window on desktop).
+EMSCRIPTEN_KEEPALIVE void dolphin_web_request_shutdown()
+{
+  if (Platform* platform = s_web_platform.load())
+    platform->RequestShutdown();
+}
+}

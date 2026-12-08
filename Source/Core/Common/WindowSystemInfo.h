@@ -13,6 +13,9 @@ enum class WindowSystemType
   Wayland,
   FBDev,
   Haiku,
+  // Browser (Emscripten). Rendering goes to an OffscreenCanvas owned by the rendering thread;
+  // finished frames are sent to the page (see Common/GL/GLInterface/WebGL.cpp).
+  Web,
 };
 
 struct WindowSystemInfo

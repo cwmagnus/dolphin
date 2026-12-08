@@ -65,10 +65,10 @@ if(USE_DISCORD_PRESENCE)
 endif()
 
 if(EMSCRIPTEN)
-  # "node": headless build that runs under Node.js with direct access to the host filesystem
-  # (for testing). "web": browser build.
-  set(DOLPHIN_WASM_ENVIRONMENT "node" CACHE STRING "Emscripten target environment: node or web")
-  set_property(CACHE DOLPHIN_WASM_ENVIRONMENT PROPERTY STRINGS node web)
+  # "web": browser build (Source/Web). "node": headless build that runs under Node.js with the
+  # host's working directory mounted at /host, for testing the core.
+  set(DOLPHIN_WASM_ENVIRONMENT "web" CACHE STRING "Emscripten target environment: web or node")
+  set_property(CACHE DOLPHIN_WASM_ENVIRONMENT PROPERTY STRINGS web node)
 
   target_link_options(dolphin-nogui PRIVATE
     # main() runs on a pthread so the JS main thread stays free to service the event loop,
@@ -80,9 +80,14 @@ if(EMSCRIPTEN)
     -sMAXIMUM_MEMORY=4GB
     -sSTACK_SIZE=4MB
     -sDEFAULT_PTHREAD_STACK_SIZE=2MB
-    -sEXIT_RUNTIME
+    -sMIN_WEBGL_VERSION=2
+    -sMAX_WEBGL_VERSION=2
+    # Emulates the GLES 3 buffer-mapping functions WebGL 2 lacks (glMapBufferRange for writing,
+    # glUnmapBuffer, ...). Dolphin's GL loader requires them to exist.
+    -sFULL_ES3
     -sEXPORTED_RUNTIME_METHODS=callMain
-    -lnodefs.js
+    -sEXPORTED_FUNCTIONS=_main,_malloc,_free
+    "SHELL:--js-library ${CMAKE_SOURCE_DIR}/Source/Web/library_dolphin.js"
     # Package Data/Sys at /Sys, minus Qt-only content.
     "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/Data/Sys@/Sys"
     "SHELL:--exclude-file *Themes*"
@@ -90,12 +95,39 @@ if(EMSCRIPTEN)
   )
   if(DOLPHIN_WASM_ENVIRONMENT STREQUAL "node")
     # Mounts the host's current directory at /host (Tools/web/node-pre.js).
-    target_link_options(dolphin-nogui PRIVATE -sENVIRONMENT=node
-      "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/Tools/web/node-pre.js")
+    target_link_options(dolphin-nogui PRIVATE
+      -sENVIRONMENT=node
+      -sEXIT_RUNTIME
+      -lnodefs.js
+      "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/Tools/web/node-pre.js"
+    )
   else()
-    target_link_options(dolphin-nogui PRIVATE -sENVIRONMENT=web,worker)
+    target_sources(dolphin-nogui PRIVATE PlatformWeb.cpp)
+    target_compile_definitions(dolphin-nogui PRIVATE DOLPHIN_WEB)
+    target_link_options(dolphin-nogui PRIVATE
+      -sENVIRONMENT=web,worker
+      # The page calls callMain() once a game has been chosen, and these (Source/Web/main.js).
+      -sINVOKE_RUN=0
+      -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown
+      # WasmFS, for its OPFS backend (persistent games and user data, usable from pthreads).
+      -sWASMFS
+      # Lets emscripten_webgl_create_context find the OffscreenCanvas created on the render
+      # thread. Nothing is transferred from the page, so don't transfer #canvas to main().
+      -sOFFSCREENCANVAS_SUPPORT
+      "-sOFFSCREENCANVASES_TO_PTHREAD=''"
+    )
+
+    # Copy the page next to the build output.
+    foreach(web_file index.html main.js serve.py)
+      add_custom_command(TARGET dolphin-nogui POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui>/${web_file}"
+      )
+    endforeach()
   endif()
   target_link_options(dolphin-nogui PRIVATE $<$<CONFIG:Debug>:-sASSERTIONS=2>)
+  set_property(TARGET dolphin-nogui APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_SOURCE_DIR}/Source/Web/library_dolphin.js")
 endif()
 
 set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} dolphin-nogui)

@@ -36,7 +36,11 @@ bool SWOGLWindow::Initialize(const WindowSystemInfo& wsi)
 {
   m_gl_context = GLContext::Create(wsi);
   if (!m_gl_context)
+  {
+    ERROR_LOG_FMT(VIDEO, "Could not create a GL context (window system type {})",
+                  static_cast<int>(wsi.type));
     return false;
+  }
 
   // Init extension support.
   if (!GLExtensions::Init(m_gl_context.get()))
@@ -44,9 +48,10 @@ bool SWOGLWindow::Initialize(const WindowSystemInfo& wsi)
     ERROR_LOG_FMT(VIDEO, "GLExtensions::Init failed!Does your video card support OpenGL 2.0?");
     return false;
   }
-  else if (GLExtensions::Version() < 310)
+  // The blit below only needs GL 3.1 or GLES 3.0 (e.g. WebGL 2).
+  else if (GLExtensions::Version() < (m_gl_context->IsGLES() ? 300 : 310))
   {
-    ERROR_LOG_FMT(VIDEO, "OpenGL Version {} detected, but at least 3.1 is required.",
+    ERROR_LOG_FMT(VIDEO, "OpenGL Version {} detected, but at least 3.1 (or GLES 3.0) is required.",
                   GLExtensions::Version());
     return false;
   }

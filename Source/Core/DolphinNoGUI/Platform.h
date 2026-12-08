@@ -47,6 +47,12 @@ public:
   static std::unique_ptr<Platform> CreateMacOSPlatform();
 #endif
 
+#ifdef DOLPHIN_WEB
+  static std::unique_ptr<Platform> CreateWebPlatform();
+  // Mounts the browser's persistent storage. Must run before any game or user file is accessed.
+  static void InitWebStorage();
+#endif
+
 protected:
   void UpdateRunningFlag();
 

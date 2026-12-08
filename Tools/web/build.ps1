@@ -1,12 +1,16 @@
 # Builds the WebAssembly (Emscripten) version of Dolphin.
 #
-# Usage: Tools\web\build.ps1 [-Config release|debug] [-Configure] [-Target <name>]
+# Usage: Tools\web\build.ps1 [-Config release|debug] [-Node] [-Configure] [-Target <name>]
+#
+# Output goes to build\wasm-<config>\Binaries (browser build; serve it with serve.py there) or,
+# with -Node, build\wasm-node-release\Binaries (headless build for Node.js, release only).
 #
 # Requires emsdk (https://github.com/emscripten-core/emsdk) installed and activated.
 # Set $env:EMSDK or pass -Emsdk; defaults to D:\emsdk.
 
 param(
   [ValidateSet('release', 'debug')] [string] $Config = 'release',
+  [switch] $Node,
   [switch] $Configure,
   [switch] $ConfigureOnly,
   [switch] $KeepGoing,
@@ -36,9 +40,11 @@ if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
 
 Push-Location $repo
 try {
-  $buildDir = "build/wasm-$Config"
-  if ($Configure -or $ConfigureOnly -or -not (Test-Path "$buildDir/CMakeCache.txt")) {
-    cmake --preset "wasm-$Config"
+  $preset = if ($Node) { 'wasm-node-release' } else { "wasm-$Config" }
+  $buildDir = "build/$preset"
+  # build.ninja only exists after a configure succeeded.
+  if ($Configure -or $ConfigureOnly -or -not (Test-Path "$buildDir/build.ninja")) {
+    cmake --preset $preset
     if ($LASTEXITCODE) { throw "configure failed ($LASTEXITCODE)" }
   }
   if ($ConfigureOnly) { return }

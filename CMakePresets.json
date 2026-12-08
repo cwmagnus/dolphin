@@ -257,7 +257,8 @@
         "USE_DISCORD_PRESENCE": "OFF",
         "USE_MGBA": "OFF",
         "USE_RETRO_ACHIEVEMENTS": "OFF",
-        "USE_SYSTEM_LIBS": "OFF"
+        "USE_SYSTEM_LIBS": "OFF",
+        "DOLPHIN_WASM_ENVIRONMENT": "web"
       },
       "hidden": true
     },
@@ -272,6 +273,15 @@
       "displayName": "Configure: Debug - WebAssembly (Emscripten)",
       "inherits": ["debug", "wasm"],
       "binaryDir": "${sourceDir}/build/wasm-debug"
+    },
+    {
+      "name": "wasm-node-release",
+      "displayName": "Configure: Release - WebAssembly for Node.js (headless tests)",
+      "inherits": ["release", "wasm"],
+      "binaryDir": "${sourceDir}/build/wasm-node-release",
+      "cacheVariables": {
+        "DOLPHIN_WASM_ENVIRONMENT": "node"
+      }
     }
   ],
   "buildPresets": [
@@ -380,6 +390,11 @@
       "name": "wasm-build-debug",
       "displayName": "Build: Debug - WebAssembly (Emscripten)",
       "configurePreset": "wasm-debug"
+    },
+    {
+      "name": "wasm-node-build-release",
+      "displayName": "Build: Release - WebAssembly for Node.js (headless tests)",
+      "configurePreset": "wasm-node-release"
     }
   ],
   "workflowPresets": [

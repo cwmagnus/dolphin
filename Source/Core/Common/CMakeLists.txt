@@ -334,6 +334,11 @@ elseif(HAIKU)
     GL/GLInterface/BGL.h
     GL/GLInterface/BGL.cpp
   )
+elseif(EMSCRIPTEN)
+  target_sources(common PRIVATE
+    GL/GLInterface/WebGL.h
+    GL/GLInterface/WebGL.cpp
+  )
 elseif(ENABLE_X11 AND X11_FOUND)
   target_sources(common PRIVATE
     GL/GLX11Window.cpp
