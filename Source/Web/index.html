@@ -103,9 +103,13 @@
       <div class="row">
         <label for="backend">Video</label>
         <select id="backend">
-          <option value="Software Renderer" selected>Software renderer</option>
-          <option value="OGL">WebGL 2 (experimental)</option>
+          <option value="Software Renderer">Software renderer (slow)</option>
+          <option value="OGL" selected>WebGL 2</option>
         </select>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="dual-core" type="checkbox" checked>
+        <label for="dual-core">Dual core (CPU and GPU on separate threads)</label>
       </div>
     </section>
     <pre id="log"></pre>

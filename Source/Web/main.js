@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  progress: $('progress'), backend: $('backend'), dualCore: $('dual-core'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -22,6 +22,7 @@ const GAMES_DIR = 'Games';
 const LOG_TYPES = ['BOOT', 'COMMON', 'CORE', 'DIO', 'MI', 'OSREPORT', 'OSREPORT_HLE', 'Video', 'VI'];
 let runtimeReady = false;
 let running = false;
+let finished = false;
 let selectedGame = null;
 
 // ---- Logging --------------------------------------------------------------------------------
@@ -161,10 +162,13 @@ new ResizeObserver(updateDisplaySize).observe(ui.screen);
 // ---- Emulator --------------------------------------------------------------------------------
 
 function updateButtons() {
-  ui.importButton.disabled = !runtimeReady || running;
-  ui.boot.disabled = !runtimeReady || running || !selectedGame;
+  // After a game has run, the page must be reloaded before starting another (see onStopped).
+  const busy = !runtimeReady || running || finished;
+  ui.importButton.disabled = busy;
+  ui.boot.disabled = busy || !selectedGame;
   ui.stop.disabled = !running;
-  ui.backend.disabled = running;
+  ui.backend.disabled = running || finished;
+  ui.dualCore.disabled = running || finished;
 }
 
 function boot() {
@@ -180,8 +184,8 @@ function boot() {
     '--platform', 'web',
     '--user', '/opfs/User',
     '--video_backend', ui.backend.value,
-    // WebGL contexts can't move between threads, so run CPU and GPU emulation on one thread.
-    '--config', 'Dolphin.Core.CPUThread=False',
+    // Dual core runs GPU emulation on its own thread, which also owns the WebGL context.
+    '--config', `Dolphin.Core.CPUThread=${ui.dualCore.checked ? 'True' : 'False'}`,
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
@@ -201,14 +205,14 @@ function stop() {
 
 function onStopped(code) {
   running = false;
+  // Dolphin's global state isn't meant to be initialized twice in one process, so starting
+  // another game requires a page reload.
+  finished = true;
   ui.title.textContent = '';
   ui.stats.textContent = '';
   setStatus(`Stopped (exit code ${code}).`);
-  // The runtime doesn't support starting a second game yet.
   showNotice('Emulation stopped. Reload the page to start another game.');
-  ui.boot.disabled = true;
-  ui.importButton.disabled = true;
-  ui.stop.disabled = true;
+  updateButtons();
 }
 
 var Module = {

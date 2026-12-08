@@ -13,6 +13,8 @@
 #include "Common/Assert.h"
 #include "Common/GL/GLContext.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
+#include "Common/GL/GLUtil.h"
+#include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 
 #include "VideoBackends/OGL/OGLTexture.h"
@@ -23,6 +25,28 @@
 
 namespace OGL
 {
+#ifdef __EMSCRIPTEN__
+// Browsers can list WEBGL_blend_func_extended while their shader compiler still rejects
+// GL_EXT_blend_func_extended (seen in Firefox), so check that a dual-source shader like the ones
+// Dolphin generates actually compiles.
+static bool CanCompileDualSourceBlendShader()
+{
+  static constexpr const char* source = "#version 300 es\n"
+                                        "#extension GL_EXT_blend_func_extended : require\n"
+                                        "precision highp float;\n"
+                                        "layout(location = 0, index = 0) out vec4 ocol0;\n"
+                                        "layout(location = 0, index = 1) out vec4 ocol1;\n"
+                                        "void main() { ocol0 = vec4(1.0); ocol1 = vec4(0.5); }\n";
+  const GLuint shader = glCreateShader(GL_FRAGMENT_SHADER);
+  glShaderSource(shader, 1, &source, nullptr);
+  glCompileShader(shader);
+  GLint status = GL_FALSE;
+  glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+  glDeleteShader(shader);
+  return status == GL_TRUE;
+}
+#endif
+
 void InitDriverInfo()
 {
   const std::string_view svendor(g_ogl_config.gl_vendor);
@@ -285,6 +309,14 @@ bool PopulateConfig(GLContext* m_main_gl_context)
       (GLExtensions::Supports("GL_ARB_blend_func_extended") ||
        GLExtensions::Supports("GL_EXT_blend_func_extended") ||
        GLExtensions::Supports("GL_WEBGL_blend_func_extended"));
+#ifdef __EMSCRIPTEN__
+  if (g_backend_info.bSupportsDualSourceBlend && !CanCompileDualSourceBlendShader())
+  {
+    WARN_LOG_FMT(VIDEO, "Dual-source blending is listed but shaders using it don't compile; "
+                        "disabling it.");
+    g_backend_info.bSupportsDualSourceBlend = false;
+  }
+#endif
   g_backend_info.bSupportsPrimitiveRestart =
       !DriverDetails::HasBug(DriverDetails::BUG_PRIMITIVE_RESTART) &&
       ((GLExtensions::Version() >= 310) || GLExtensions::Supports("GL_NV_primitive_restart"));
