@@ -148,6 +148,11 @@ private:
 
   vm_address_t m_region_address = 0;
   vm_size_t m_region_size = 0;
+#elif defined(__EMSCRIPTEN__)
+  // WebAssembly has no virtual memory: the "shared memory segment" is a plain heap allocation and
+  // views are pointers into it. Mirroring (and therefore fastmem) is not supported.
+  u8* m_memory = nullptr;
+  std::size_t m_memory_size = 0;
 #else
   int m_shm_fd = 0;
   void* m_reserved_region = nullptr;

@@ -231,6 +231,47 @@
       "name": "ninja-debug-arm64",
       "displayName": "Configure: Debug - Ninja - ARM64",
       "inherits": ["debug-arm64", "ninja-arm64"]
+    },
+
+    {
+      "name": "wasm",
+      "generator": "Ninja",
+      "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+      "cacheVariables": {
+        "ENABLE_GENERIC": "ON",
+        "ENABLE_NOGUI": "ON",
+        "ENABLE_HEADLESS": "ON",
+        "ENABLE_QT": "OFF",
+        "ENABLE_VULKAN": "OFF",
+        "ENABLE_X11": "OFF",
+        "ENABLE_EGL": "OFF",
+        "ENABLE_CUBEB": "OFF",
+        "ENABLE_SDL": "OFF",
+        "ENABLE_LLVM": "OFF",
+        "ENABLE_TESTS": "OFF",
+        "ENABLE_ANALYTICS": "OFF",
+        "ENABLE_AUTOUPDATE": "OFF",
+        "ENABLE_CLI_TOOL": "OFF",
+        "ENCODE_FRAMEDUMPS": "OFF",
+        "USE_UPNP": "OFF",
+        "USE_DISCORD_PRESENCE": "OFF",
+        "USE_MGBA": "OFF",
+        "USE_RETRO_ACHIEVEMENTS": "OFF",
+        "USE_SYSTEM_LIBS": "OFF"
+      },
+      "hidden": true
+    },
+    {
+      "name": "wasm-release",
+      "displayName": "Configure: Release - WebAssembly (Emscripten)",
+      "inherits": ["release", "wasm"],
+      "binaryDir": "${sourceDir}/build/wasm-release"
+    },
+    {
+      "name": "wasm-debug",
+      "displayName": "Configure: Debug - WebAssembly (Emscripten)",
+      "inherits": ["debug", "wasm"],
+      "binaryDir": "${sourceDir}/build/wasm-debug"
     }
   ],
   "buildPresets": [
@@ -329,6 +370,16 @@
       "name": "ninja-build-debug-arm64",
       "displayName": "Build: Debug - Ninja - ARM64",
       "configurePreset": "ninja-debug-arm64"
+    },
+    {
+      "name": "wasm-build-release",
+      "displayName": "Build: Release - WebAssembly (Emscripten)",
+      "configurePreset": "wasm-release"
+    },
+    {
+      "name": "wasm-build-debug",
+      "displayName": "Build: Debug - WebAssembly (Emscripten)",
+      "configurePreset": "wasm-debug"
     }
   ],
   "workflowPresets": [

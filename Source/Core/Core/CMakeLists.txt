@@ -829,7 +829,7 @@ if(TARGET Hidapi::Hidapi)
   target_compile_definitions(core PRIVATE -DHAVE_HIDAPI=1)
 endif()
 
-if(UNIX)
+if(UNIX AND NOT EMSCRIPTEN)
   target_sources(core PRIVATE
     MemoryWatcher.cpp
     MemoryWatcher.h

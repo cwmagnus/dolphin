@@ -4,6 +4,11 @@ set(SKIP_INSTALL_ALL ON)
 
 option(BUILD_SHARED_LIBS "Build shared library" OFF)
 
+if(EMSCRIPTEN)
+  # zlib-ng doesn't know WebAssembly and falls back to x86 (cpuid etc.). Use the generic C code.
+  set(WITH_OPTIM OFF CACHE BOOL "" FORCE)
+endif()
+
 add_subdirectory(zlib-ng)
 
 # Set ZLIB variables for find_package used by other projects

@@ -64,6 +64,40 @@ if(USE_DISCORD_PRESENCE)
   target_compile_definitions(dolphin-nogui PRIVATE -DUSE_DISCORD_PRESENCE)
 endif()
 
+if(EMSCRIPTEN)
+  # "node": headless build that runs under Node.js with direct access to the host filesystem
+  # (for testing). "web": browser build.
+  set(DOLPHIN_WASM_ENVIRONMENT "node" CACHE STRING "Emscripten target environment: node or web")
+  set_property(CACHE DOLPHIN_WASM_ENVIRONMENT PROPERTY STRINGS node web)
+
+  target_link_options(dolphin-nogui PRIVATE
+    # main() runs on a pthread so the JS main thread stays free to service the event loop,
+    # worker creation and proxied calls.
+    -sPROXY_TO_PTHREAD
+    -sPTHREAD_POOL_SIZE=8
+    -sINITIAL_MEMORY=1536MB
+    -sALLOW_MEMORY_GROWTH
+    -sMAXIMUM_MEMORY=4GB
+    -sSTACK_SIZE=4MB
+    -sDEFAULT_PTHREAD_STACK_SIZE=2MB
+    -sEXIT_RUNTIME
+    -sEXPORTED_RUNTIME_METHODS=callMain
+    -lnodefs.js
+    # Package Data/Sys at /Sys, minus Qt-only content.
+    "SHELL:--preload-file ${CMAKE_SOURCE_DIR}/Data/Sys@/Sys"
+    "SHELL:--exclude-file *Themes*"
+    "SHELL:--exclude-file *totaldb.dsy"
+  )
+  if(DOLPHIN_WASM_ENVIRONMENT STREQUAL "node")
+    # Mounts the host's current directory at /host (Tools/web/node-pre.js).
+    target_link_options(dolphin-nogui PRIVATE -sENVIRONMENT=node
+      "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/Tools/web/node-pre.js")
+  else()
+    target_link_options(dolphin-nogui PRIVATE -sENVIRONMENT=web,worker)
+  endif()
+  target_link_options(dolphin-nogui PRIVATE $<$<CONFIG:Debug>:-sASSERTIONS=2>)
+endif()
+
 set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} dolphin-nogui)
 if (NOT WIN32)
   install(TARGETS dolphin-nogui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

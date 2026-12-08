@@ -246,6 +246,11 @@ elseif(APPLE)
     Logging/ConsoleListenerNix.cpp
     MemArenaDarwin.cpp
   )
+elseif(EMSCRIPTEN)
+  target_sources(common PRIVATE
+    Logging/ConsoleListenerNix.cpp
+    MemArenaWasm.cpp
+  )
 else()
   target_sources(common PRIVATE
     Logging/ConsoleListenerNix.cpp
@@ -372,7 +377,7 @@ if(ENABLE_LLVM)
   endif()
 endif()
 
-if(UNIX)
+if(UNIX AND NOT EMSCRIPTEN)
   # Posix networking code needs to be fixed for Windows
   add_executable(traversal_server TraversalServer.cpp)
   target_link_libraries(traversal_server PRIVATE common fmt::fmt)

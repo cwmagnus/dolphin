@@ -23,6 +23,8 @@
 #include <sys/sysctl.h>
 #elif defined __HAIKU__
 #include <OS.h>
+#elif defined __EMSCRIPTEN__
+#include <emscripten/heap.h>
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -275,6 +277,9 @@ size_t MemPhysical()
   system_info sysinfo;
   get_system_info(&sysinfo);
   return static_cast<size_t>(sysinfo.max_pages * B_PAGE_SIZE);
+#elif defined __EMSCRIPTEN__
+  // The most this WebAssembly instance can ever use.
+  return emscripten_get_heap_max();
 #else
   struct sysinfo memInfo;
   sysinfo(&memInfo);

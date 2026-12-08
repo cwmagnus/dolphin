@@ -1,7 +1,6 @@
 add_library(inputcommon
   DynamicInputTextureManager.cpp
   DynamicInputTextureManager.h
-  GCAdapter.cpp
   GCAdapter.h
   ImageOperations.cpp
   ImageOperations.h
@@ -144,8 +143,15 @@ elseif(ANDROID)
   )
 endif()
 
-if(NOT ANDROID)
+if(TARGET LibUSB::LibUSB)
   target_link_libraries(inputcommon PUBLIC LibUSB::LibUSB)
+endif()
+
+# The GameCube adapter needs libusb (desktop) or JNI (Android). Other platforms get a stub.
+if(TARGET LibUSB::LibUSB OR ANDROID)
+  target_sources(inputcommon PRIVATE GCAdapter.cpp)
+else()
+  target_sources(inputcommon PRIVATE GCAdapter_Null.cpp)
 endif()
 
 if(LIBEVDEV_FOUND AND LIBUDEV_FOUND)
@@ -166,7 +172,7 @@ if(LIBEVDEV_FOUND AND LIBUDEV_FOUND)
   )
 endif()
 
-if(UNIX)
+if(UNIX AND NOT EMSCRIPTEN)
   target_sources(inputcommon PRIVATE
     ControllerInterface/Pipes/Pipes.cpp
     ControllerInterface/Pipes/Pipes.h

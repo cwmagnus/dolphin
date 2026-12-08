@@ -166,6 +166,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   endif()
 endif()
 
+if(EMSCRIPTEN)
+  message(STATUS "Building for WebAssembly (Emscripten)")
+  if(NOT ENABLE_GENERIC)
+    message(FATAL_ERROR "Emscripten builds require ENABLE_GENERIC=ON (no native JIT in the browser)")
+  endif()
+  # Every translation unit (including Externals) must be built with shared-memory atomics so the
+  # final link can use pthreads (SharedArrayBuffer).
+  add_compile_options(-pthread -msimd128)
+  add_link_options(-pthread)
+  # Data/Sys is packaged into the virtual filesystem at /Sys (see DolphinNoGUI).
+  set(datadir "" CACHE PATH "datadir")
+endif()
+
 # Enable folders for IDE
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
@@ -571,7 +584,7 @@ if(ENABLE_EVDEV)
   endif()
 endif()
 
-if(UNIX)
+if(UNIX AND NOT EMSCRIPTEN)
   message(STATUS "Using named pipes as controller inputs")
   add_definitions(-DUSE_PIPES=1)
   message(STATUS "Watching game memory for changes")
@@ -697,7 +710,7 @@ if(ENABLE_CUBEB)
   add_definitions(-DHAVE_CUBEB)
 endif()
 
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT EMSCRIPTEN)
   dolphin_find_optional_system_library(LibUSB Externals/libusb)
   add_definitions(-D__LIBUSB__)
 endif()
@@ -718,7 +731,7 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
 
 dolphin_find_optional_system_library(CURL Externals/curl)
 
-if(NOT ANDROID)
+if(NOT ANDROID AND NOT EMSCRIPTEN)
   dolphin_find_optional_system_library(HIDAPI Externals/hidapi)
 endif()
 
