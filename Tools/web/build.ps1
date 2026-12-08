@@ -14,6 +14,8 @@ param(
   [switch] $Configure,
   [switch] $ConfigureOnly,
   [switch] $KeepGoing,
+  # Keep function names in the .wasm (for CPU profiles). Sticks in the build directory's cache.
+  [switch] $Profiling,
   [string] $Target = '',
   [string] $Emsdk = $(if ($env:EMSDK) { $env:EMSDK } else { 'D:\emsdk' })
 )
@@ -43,8 +45,12 @@ try {
   $preset = if ($Node) { 'wasm-node-release' } else { "wasm-$Config" }
   $buildDir = "build/$preset"
   # build.ninja only exists after a configure succeeded.
+  if ($Profiling) {
+    $Configure = $true
+  }
   if ($Configure -or $ConfigureOnly -or -not (Test-Path "$buildDir/build.ninja")) {
-    cmake --preset $preset
+    $profilingValue = if ($Profiling) { 'ON' } else { 'OFF' }
+    cmake --preset $preset "-DDOLPHIN_WASM_PROFILING=$profilingValue"
     if ($LASTEXITCODE) { throw "configure failed ($LASTEXITCODE)" }
   }
   if ($ConfigureOnly) { return }

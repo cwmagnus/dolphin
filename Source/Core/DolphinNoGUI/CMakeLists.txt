@@ -128,8 +128,14 @@ if(EMSCRIPTEN)
     endforeach()
   endif()
   target_link_options(dolphin-nogui PRIVATE $<$<CONFIG:Debug>:-sASSERTIONS=2>)
+  # Keeps function names in the .wasm so browser/Node CPU profiles are readable.
+  option(DOLPHIN_WASM_PROFILING "Keep function names in the WebAssembly binary for profiling" OFF)
+  if(DOLPHIN_WASM_PROFILING)
+    target_link_options(dolphin-nogui PRIVATE --profiling-funcs)
+  endif()
   set_property(TARGET dolphin-nogui APPEND PROPERTY LINK_DEPENDS
-    "${CMAKE_SOURCE_DIR}/Source/Web/library_dolphin.js")
+    "${CMAKE_SOURCE_DIR}/Source/Web/library_dolphin.js"
+    "${CMAKE_SOURCE_DIR}/Tools/web/node-pre.js")
 endif()
 
 set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} dolphin-nogui)

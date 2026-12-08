@@ -13,7 +13,11 @@ copy), to test video backends. See gx_command_list().
 
 --bench program: CPU benchmark loop (see bench_program()); compare emulation speed.
 
-Usage: make-test-dol.py [--video | --gx | --bench] out.dol
+--selftest[=SEED] program: random integer instruction sequence that dumps the registers and sets
+a done flag (see selftest_program()). The headless build prints a checksum when it finishes;
+compare it across CPU cores (-C Dolphin.Core.CPUCore=0/5/6).
+
+Usage: make-test-dol.py [--video | --gx | --bench | --selftest[=SEED]] out.dol
 """
 
 import struct
@@ -251,6 +255,216 @@ class Asm:
         return self.words
 
 
+SELFTEST_DONE_ADDR = 0x80002FF0
+SELFTEST_DONE_MAGIC = 0xD0D0CAFE
+SELFTEST_DUMP_ADDR = 0x80003000
+SELFTEST_BUFFER_ADDR = 0x80100000
+
+
+def selftest_program(seed, count):
+    """Random integer instruction sequence for comparing CPU cores (see --selftest).
+
+    After every operation its results (destination register, CR, XER or CTR) are folded into a
+    running hash in r28, so a wrong intermediate result changes the final dump even if the value
+    is overwritten later.
+
+    Registers: r31 = buffer base, r30 = scratch base for update forms, r29 = dump base,
+    r28 = hash, r27 = loop counter (cr7 is reserved for the loop), r24 = scratch for folding,
+    r26 = shift amounts / indices. Everything else is fair game.
+    """
+    import random
+
+    rng = random.Random(seed)
+    a = Asm()
+    test_regs = [0] + list(range(3, 24)) + [25, 26]
+
+    def reg():
+        return rng.choice(test_regs)
+
+    def mfspr(rd, spr):
+        field = ((spr & 0x1F) << 5) | (spr >> 5)
+        a.words.append((31 << 26) | (rd << 21) | (field << 11) | (339 << 1))
+
+    def mtspr(spr, rs):
+        field = ((spr & 0x1F) << 5) | (spr >> 5)
+        a.words.append((31 << 26) | (rs << 21) | (field << 11) | (467 << 1))
+
+    def fold(r):
+        a.add(28, 28, r)
+        a.rlwinm(28, 28, 5, 0, 31)
+
+    def fold_cr():
+        a.words.append((31 << 26) | (24 << 21) | (19 << 1))  # mfcr r24
+        fold(24)
+
+    def fold_spr(spr):
+        mfspr(24, spr)
+        fold(24)
+
+    a.load32(31, SELFTEST_BUFFER_ADDR)
+    a.load32(29, SELFTEST_DUMP_ADDR)
+    for r in test_regs:
+        a.load32(r, rng.getrandbits(32))
+    a.li(28, 0)
+    # Fill the buffer with random words.
+    for off in range(0, 256, 4):
+        a.load32(3, rng.getrandbits(32))
+        a.stw(3, off, 31)
+    a.load32(3, rng.getrandbits(32))
+    a.load32(4, 0x55)
+    a.mtctr(4)
+    a.li(27, 3)
+
+    a.label("start")
+    for _ in range(count):
+        kind = rng.randrange(100)
+        rc = rng.getrandbits(1)
+        if kind < 22:
+            # XO-form arithmetic: add, subf, mullw (rD, rA, rB).
+            rd = reg()
+            a._x(rd, reg(), reg(), rng.choice([266, 40, 235]), rc)
+            fold(rd)
+            if rc:
+                fold_cr()
+        elif kind < 34:
+            # X-form logical / shifts (rS, rA = dest, rB).
+            xo = rng.choice([28, 60, 124, 316, 444, 24, 536])
+            ra = reg()
+            if xo in (24, 536):
+                a.li(26, rng.choice([0, 1, 5, 31, 32, 40, 63]))
+                a._x(reg(), ra, 26, xo, rc)
+            else:
+                a._x(reg(), ra, reg(), xo, rc)
+            fold(ra)
+            if rc:
+                fold_cr()
+        elif kind < 40:
+            xo = rng.choice([104, 26, 922, 954])  # neg (rD, rA), cntlzw/extsh/extsb (rS, rA)
+            dest = reg()
+            if xo == 104:
+                a._x(dest, reg(), 0, xo, rc)
+            else:
+                a._x(reg(), dest, 0, xo, rc)
+            fold(dest)
+            if rc:
+                fold_cr()
+        elif kind < 44:
+            ra = reg()
+            a._x(reg(), ra, rng.randrange(32), 824, rc)  # srawi
+            fold(ra)
+            fold_spr(1)  # XER (carry)
+            if rc:
+                fold_cr()
+        elif kind < 54:
+            # D-form immediates: mulli, addi, addis (rD, rA); ori..andis. (rS, rA = dest).
+            op = rng.choice([7, 14, 15, 24, 25, 26, 27, 28, 29])
+            imm = rng.getrandbits(16)
+            if op in (7, 14, 15):
+                dest = reg()
+                a._d(op, dest, rng.choice([0] + test_regs) if op != 7 else reg(), imm)
+            else:
+                dest = reg()
+                a._d(op, reg(), dest, imm)
+            fold(dest)
+            if op in (28, 29):
+                fold_cr()
+        elif kind < 59:
+            ra = reg()
+            a.words.append((21 << 26) | (reg() << 21) | (ra << 16) | (rng.randrange(32) << 11) |
+                           (rng.randrange(32) << 6) | (rng.randrange(32) << 1) | rc)
+            fold(ra)
+            if rc:
+                fold_cr()
+        elif kind < 68:
+            # Compares into cr0-cr6.
+            crf = rng.randrange(7)
+            choice = rng.randrange(4)
+            if choice == 0:
+                a._d(11, crf << 2, reg(), rng.getrandbits(16))  # cmpi
+            elif choice == 1:
+                a._d(10, crf << 2, reg(), rng.getrandbits(16))  # cmpli
+            else:
+                a._x(crf << 2, reg(), reg(), 0 if choice == 2 else 32)  # cmp / cmpl
+            fold_cr()
+        elif kind < 82:
+            # Loads and stores within the buffer: D-form, update form, indexed form.
+            size = rng.choice([1, 2, 4])
+            off = rng.randrange(0, 256 - 4, size)
+            store = rng.getrandbits(1)
+            form = rng.randrange(3)
+            op = {4: 36, 1: 38, 2: 44}[size] if store else {4: 32, 1: 34, 2: rng.choice([40, 42])}[size]
+            rt = rng.choice([r for r in test_regs if r != 26])
+            if form == 0:
+                a._d(op, rt, 31, off)
+            elif form == 1:
+                a.addi(30, 31, 0)
+                a._d(op | 1, rt, 30, off)
+                fold(30)
+            else:
+                a.li(26, off)
+                xo = {32: 23, 34: 87, 40: 279, 42: 343, 36: 151, 38: 215, 44: 407}[op]
+                a._x(rt, 31, 26, xo)
+            if store:
+                a.lwz(24, off & ~3, 31)
+                fold(24)
+            else:
+                fold(rt)
+        elif kind < 92:
+            # Forward conditional branch over 1-2 instructions.
+            bo = rng.choice([12, 4, 20, 16, 18, 8, 0, 13, 5])
+            bi = rng.randrange(28)  # not cr7
+            skip = rng.choice([2, 3])
+            a.words.append((16 << 26) | (bo << 21) | (bi << 16) | ((skip * 4) & 0xFFFC))
+            dests = []
+            for _ in range(skip - 1):
+                d = reg()
+                dests.append(d)
+                a.addi(d, reg(), rng.getrandbits(15))
+            for d in dests:
+                fold(d)
+            fold_spr(9)  # CTR
+        elif kind < 95:
+            spr = rng.choice([8, 9])
+            if rng.getrandbits(1):
+                mtspr(spr, reg())
+                fold_spr(spr)
+            else:
+                d = reg()
+                mfspr(d, spr)
+                fold(d)
+        else:
+            # Instructions that still go through the Interpreter: addc, adde (rD), sraw (rA).
+            xo = rng.choice([10, 138, 792])
+            dest = reg()
+            if xo == 792:
+                a._x(reg(), dest, reg(), xo, rc)
+            else:
+                a._x(dest, reg(), reg(), xo, rc)
+            fold(dest)
+            fold_spr(1)
+            if rc:
+                fold_cr()
+
+    # Loop three times (cr7).
+    a.addi(27, 27, -1)
+    a._d(11, 7 << 2, 27, 0)  # cmpwi cr7, r27, 0
+    a.fixups.append((len(a.words), "start", "bc"))
+    a.words.append((16 << 26) | (4 << 21) | (30 << 16))  # bne cr7, start
+
+    # Dump registers and special registers, then flag completion.
+    for r in range(32):
+        a.stw(r, r * 4, 29)
+    a.words.append((31 << 26) | (3 << 21) | (19 << 1))  # mfcr r3
+    a.stw(3, 0x80, 29)
+    mfspr(3, 1)  # XER
+    a.stw(3, 0x84, 29)
+    a.load32(3, SELFTEST_DONE_MAGIC)
+    a.stw(3, SELFTEST_DONE_ADDR - SELFTEST_DUMP_ADDR, 29)
+    a.label("hang")
+    a.b("hang")
+    return a.assemble()
+
+
 def bench_program():
     """CPU benchmark: mixes a 64 KiB buffer forever with an 11-instruction loop (loads, stores,
     adds, rotates, multiplies, shifts). Use the emulation speed to compare CPU cores."""
@@ -333,10 +547,16 @@ def gx_program(command_count_words, red_offset):
 def main() -> None:
     args = sys.argv[1:]
     mode = "cpu"
-    for flag in ("--video", "--gx", "--bench"):
-        if flag in args:
-            mode = flag[2:]
-            args.remove(flag)
+    seed = 1
+    for arg in list(args):
+        if arg in ("--video", "--gx", "--bench"):
+            mode = arg[2:]
+            args.remove(arg)
+        elif arg.startswith("--selftest"):
+            mode = "selftest"
+            if "=" in arg:
+                seed = int(arg.split("=", 1)[1])
+            args.remove(arg)
     if len(args) != 1:
         sys.exit(__doc__)
 
@@ -346,11 +566,13 @@ def main() -> None:
         code = gx_program(len(data) // 4, red_offset)
     elif mode == "bench":
         code = bench_program()
+    elif mode == "selftest":
+        code = selftest_program(seed, 600)
     else:
         code = VIDEO if mode == "video" else CPU_LOOP
     text = b"".join(struct.pack(">I", word) for word in code)
     text += b"\0" * (-len(text) % 32)
-    assert LOAD_ADDR + len(text) <= DATA_ADDR
+    assert not data or LOAD_ADDR + len(text) <= DATA_ADDR
     data += b"\0" * (-len(data) % 32)
 
     header = bytearray(0x100)

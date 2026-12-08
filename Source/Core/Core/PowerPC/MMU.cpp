@@ -2022,9 +2022,11 @@ void MMU::DBATUpdated()
     UpdateFakeMMUBat(m_dbat_table, 0x70000000);
   }
 
-#ifndef _ARCH_32
+  // Besides the fastmem arena (64-bit only), this also updates the BAT page mapping table, which
+  // JITs without fastmem (e.g. the WebAssembly JIT on wasm32) use for inline memory accesses.
   m_memory.UpdateDBATMappings(m_dbat_table);
 
+#ifndef _ARCH_32
   // Calling UpdateDBATMappings removes all fastmem page table mappings, so we have to recreate
   // them. We need to go through them anyway because there may have been a change in which DBATs
   // or memchecks are shadowing which page table mappings.

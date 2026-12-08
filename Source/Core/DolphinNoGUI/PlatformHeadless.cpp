@@ -4,7 +4,9 @@
 #include <cstdio>
 #include <thread>
 
+#include "Common/Swap.h"
 #include "Core/Core.h"
+#include "Core/HW/Memmap.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
@@ -32,6 +34,7 @@ void PlatformHeadless::MainLoop()
   // There's no window to show progress in, so periodically report emulation speed. This is how
   // the Node.js test build shows that emulation is running.
   auto next_status = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  bool selftest_reported = false;
 #endif
   while (m_running.IsSet())
   {
@@ -39,6 +42,26 @@ void PlatformHeadless::MainLoop()
     Core::HostDispatchJobs(Core::System::GetInstance());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 #ifdef __EMSCRIPTEN__
+    // Tools/web/make-test-dol.py --selftest: once the program has finished, print a checksum of
+    // its register dump and buffer so CPU cores can be compared.
+    if (!selftest_reported)
+    {
+      auto& memory = Core::System::GetInstance().GetMemory();
+      const u8* ram = memory.GetRAM();
+      if (ram && Common::swap32(ram + 0x2FF0) == 0xD0D0CAFE)
+      {
+        u32 hash = 2166136261u;
+        auto mix = [&](u32 physical, u32 size) {
+          for (u32 i = 0; i < size; i++)
+            hash = (hash ^ ram[physical + i]) * 16777619u;
+        };
+        mix(0x3000, 0x88);
+        mix(0x100000, 0x100);
+        std::fprintf(stdout, "[selftest] checksum %08x\n", hash);
+        std::fflush(stdout);
+        selftest_reported = true;
+      }
+    }
     if (std::chrono::steady_clock::now() >= next_status)
     {
       next_status += std::chrono::seconds(2);
