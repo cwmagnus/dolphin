@@ -11,7 +11,8 @@
 // Minimal WebAssembly binary encoder for the WebAssembly JIT (JitWasm).
 //
 // A module built here has exactly one defined function, exported as "b". Everything else is
-// imported from module "e": the (shared) linear memory as "m", and functions as "f0", "f1", ...
+// imported from module "e": the (shared) linear memory as "m", the main module's function table
+// as "t", and functions as "f0", "f1", ...
 // The JIT supplies those functions from the main module's function table (see
 // Source/Web/library_dolphin.js), so generated code can call C++ code directly.
 namespace WasmGen
@@ -37,6 +38,7 @@ enum : u8
   BrIf = 0x0D,
   Return = 0x0F,
   Call = 0x10,
+  ReturnCallIndirect = 0x13,  // tail call extension
   Drop = 0x1A,
   Select = 0x1B,
   LocalGet = 0x20,
@@ -123,6 +125,8 @@ public:
   void I32Const(u32 value) { I32Const(static_cast<s32>(value)); }
   void I64Const(s64 value);
   void Call(u32 function_index);
+  // Tail call through the imported function table (table 0); the callee index is on the stack.
+  void ReturnCallIndirect(u32 type_index);
   void LocalGet(u32 index);
   void LocalSet(u32 index);
   void LocalTee(u32 index);

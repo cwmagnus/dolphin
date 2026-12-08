@@ -12,6 +12,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/CoreTiming.h"
 #include "Core/HLE/HLE.h"
+#include "Core/HW/CPU.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -101,6 +102,11 @@ public:
     // BAT page mapping table for inline loads and stores (nullptr: always use the slow path).
     u8* page_mappings;
     bool memcheck;
+    // For block linking (see EndBlock): the block cache's fast lookup table, the CPU state, and
+    // the Cached Interpreter callback that marks a block as compiled to WebAssembly.
+    JitBlock** fast_block_map;
+    const CPU::State* cpu_state;
+    u32 run_wasm_block_callback;
   };
 
   explicit BlockCompiler(const Context& context) : c(context), ppc(context.ppc_state)
@@ -162,7 +168,8 @@ public:
     f.StoreAbs32End(&ppc.downcount);
   }
 
-  // Like CachedInterpreter::EndBlock: continue at npc, account for the cycles, return.
+  // Like CachedInterpreter::EndBlock: continue at npc, account for the cycles, then go to the next
+  // block.
   void EndBlock()
   {
     f.StoreAbs32Begin();
@@ -182,7 +189,75 @@ public:
     f.Call(Import(FunctionPtr(&PowerPC::UpdatePerformanceMonitor), type_iiii));
     f.End();
 
+    LinkToNextBlock();
     f.Return();
+  }
+
+  // Block linking: instead of returning to CachedInterpreter::Run, which would look the next
+  // block up with JitBaseBlockCache::Dispatch, do the same lookup here and tail-call the next
+  // block's function. Only while the timeslice lasts and the CPU keeps running (Run checks both
+  // after every block), and only for blocks already compiled to WebAssembly; anything else
+  // falls through to the return and goes through the dispatcher as usual.
+  void LinkToNextBlock()
+  {
+    if (!c.fast_block_map)
+      return;
+
+    // downcount > 0 && *cpu_state == Running
+    f.LoadAbs32(&ppc.downcount);
+    f.I32Const(0);
+    f.Emit(Op::I32GtS);
+    f.LoadAbs32(c.cpu_state);
+    f.I32Const(static_cast<s32>(CPU::State::Running));
+    f.Emit(Op::I32Eq);
+    f.Emit(Op::I32And);
+    f.If();
+    {
+      // block = fast_block_map[(pc >> 2) & MASK]
+      f.LoadAbs32(&ppc.pc);
+      f.I32Const(2);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK);
+      f.Emit(Op::I32And);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.fast_block_map), 2);
+      f.LocalTee(entry);
+      f.If();
+      {
+        // block->effectiveAddress == pc && block->feature_flags == ppc.feature_flags
+        f.LocalGet(entry);
+        f.Load(Op::I32Load, offsetof(JitBlockData, effectiveAddress), 2);
+        f.LoadAbs32(&ppc.pc);
+        f.Emit(Op::I32Eq);
+        f.LocalGet(entry);
+        f.Load(Op::I32Load, offsetof(JitBlockData, feature_flags), 2);
+        f.LoadAbs32(&ppc.feature_flags);
+        f.Emit(Op::I32Eq);
+        f.Emit(Op::I32And);
+        f.If();
+        {
+          // entry = block->normalEntry; is its first callback RunWasmBlock?
+          f.LocalGet(entry);
+          f.Load(Op::I32Load, offsetof(JitBlockData, normalEntry), 2);
+          f.LocalTee(entry);
+          f.Load(Op::I32Load, 0, 2);
+          f.I32Const(c.run_wasm_block_callback);
+          f.Emit(Op::I32Eq);
+          f.If();
+          {
+            // Tail call the function stored in RunWasmBlockOperands, right after the callback.
+            f.LocalGet(entry);
+            f.Load(Op::I32Load, 4, 2);
+            f.ReturnCallIndirect(type_v);
+          }
+          f.End();
+        }
+        f.End();
+      }
+      f.End();
+    }
+    f.End();
   }
 
   void CheckExceptionsAndReturn(u32 address)
@@ -331,6 +406,218 @@ public:
     StoreGprFromLocal(r, value);
     if (rc)
       UpdateCR0(value);
+  }
+
+  // Calls the Interpreter function for the instruction being compiled.
+  void EmitInterpreterCall(const PPCAnalyst::CodeOp& op)
+  {
+    // The Interpreter function takes the instruction by reference (wasm32 passes the union
+    // indirectly), so point it at a copy that lives as long as the generated function.
+    instructions[current_index] = op.inst;
+    f.I32Const(Ptr(&c.interpreter));
+    f.I32Const(Ptr(&instructions[current_index]));
+    f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
+  }
+
+  // Emits `body` for supervisor mode and the Interpreter (which raises the privileged instruction
+  // exception) for user mode.
+  template <typename Body>
+  void SupervisorOnly(const PPCAnalyst::CodeOp& op, Body body)
+  {
+    UReg_MSR pr{};
+    pr.PR = 1;
+    f.LoadAbs32(&ppc.msr.Hex);
+    f.I32Const(pr.Hex);
+    f.Emit(Op::I32And);
+    f.If();
+    EmitInterpreterCall(op);
+    f.Else();
+    body();
+    f.End();
+  }
+
+  // Pushes XER[CA].
+  void LoadCarry()
+  {
+    f.I32Const(0);
+    f.Load(Op::I32Load8U, Ptr(&ppc.xer_ca), 0);
+  }
+
+  enum class CarryIn
+  {
+    Zero,
+    One,
+    CA,
+  };
+
+  // rD = a + b + carry_in, CA = carry out, like Interpreter::Helper_Add<true, ...>. push_a and
+  // push_b push the i32 operands.
+  template <typename PushA, typename PushB>
+  void AddCarrying(u32 rd, PushA push_a, PushB push_b, CarryIn carry_in, bool rc)
+  {
+    push_a();
+    f.Emit(Op::I64ExtendI32U);
+    push_b();
+    f.Emit(Op::I64ExtendI32U);
+    f.Emit(Op::I64Add);
+    if (carry_in == CarryIn::One)
+    {
+      f.I64Const(1);
+      f.Emit(Op::I64Add);
+    }
+    else if (carry_in == CarryIn::CA)
+    {
+      LoadCarry();
+      f.Emit(Op::I64ExtendI32U);
+      f.Emit(Op::I64Add);
+    }
+    f.LocalTee(cr);
+    f.Emit(Op::I32WrapI64);
+    f.LocalSet(value);
+    f.I32Const(0);
+    f.LocalGet(cr);
+    f.I64Const(32);
+    f.Emit(Op::I64ShrU);
+    f.Emit(Op::I32WrapI64);
+    f.Store(Op::I32Store8, Ptr(&ppc.xer_ca), 0);
+    WriteResult(rd, rc);
+  }
+
+  // SPRs whose mfspr is a plain read (see Interpreter::mfspr).
+  static bool IsPlainMfspr(u32 index)
+  {
+    switch (index)
+    {
+    case SPR_DEC:
+    case SPR_TL:
+    case SPR_TU:
+    case SPR_WPAR:
+    case SPR_XER:
+    case SPR_UPMC1:
+    case SPR_UPMC2:
+    case SPR_UPMC3:
+    case SPR_UPMC4:
+    case SPR_IABR:
+      return false;
+    default:
+      return index < 1024;
+    }
+  }
+
+  // SPRs whose mtspr is a plain write (see Interpreter::mtspr).
+  static bool IsPlainMtspr(u32 index)
+  {
+    if (index >= SPR_GQR0 && index < SPR_GQR0 + 8)
+      return true;
+    switch (index)
+    {
+    case SPR_TL:
+    case SPR_TU:
+    case SPR_TL_W:
+    case SPR_TU_W:
+    case SPR_PVR:
+    case SPR_HID0:
+    case SPR_HID1:
+    case SPR_HID2:
+    case SPR_HID4:
+    case SPR_WPAR:
+    case SPR_DMAL:
+    case SPR_L2CR:
+    case SPR_DEC:
+    case SPR_SDR:
+    case SPR_XER:
+    case SPR_MMCR0:
+    case SPR_MMCR1:
+    case SPR_THRM1:
+    case SPR_THRM2:
+    case SPR_THRM3:
+      return false;
+    default:
+      // BATs have side effects too.
+      if ((index >= SPR_IBAT0U && index <= SPR_DBAT3L) ||
+          (index >= SPR_IBAT4U && index <= SPR_DBAT7L))
+      {
+        return false;
+      }
+      return index < 1024;
+    }
+  }
+
+  // lmw / stmw: a fast path for aligned accesses within one BAT page, otherwise the Interpreter.
+  void EmitLoadStoreMultiple(const PPCAnalyst::CodeOp& op, bool store)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const u32 first = inst.RD;
+    const u32 count = 32 - first;
+    UReg_MSR le{};
+    le.LE = 1;
+
+    ComputeEA(inst.RA, static_cast<s32>(inst.SIMM_16));
+    f.Block();
+    if (c.page_mappings)
+    {
+      // (ea & 3) == 0 && !MSR[LE] && (ea & page mask) <= page size - 4 * count
+      f.LocalGet(ea);
+      f.I32Const(3);
+      f.Emit(Op::I32And);
+      f.Emit(Op::I32Eqz);
+      f.LoadAbs32(&ppc.msr.Hex);
+      f.I32Const(le.Hex);
+      f.Emit(Op::I32And);
+      f.Emit(Op::I32Eqz);
+      f.Emit(Op::I32And);
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+      f.Emit(Op::I32And);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 4 * count);
+      f.Emit(Op::I32LeU);
+      f.Emit(Op::I32And);
+      f.If();
+      {
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+        f.LocalTee(entry);
+        f.If();
+        {
+          // a = host address of the first word
+          f.LocalGet(entry);
+          f.LocalGet(ea);
+          f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+          f.Emit(Op::I32And);
+          f.Emit(Op::I32Add);
+          f.LocalSet(a);
+          for (u32 k = 0; k < count; k++)
+          {
+            if (store)
+            {
+              LoadGpr(first + k);
+              f.LocalSet(value);
+              f.LocalGet(a);
+              ByteSwap32(value);
+              f.Store(Op::I32Store, 4 * k, 0);
+            }
+            else
+            {
+              f.LocalGet(a);
+              f.Load(Op::I32Load, 4 * k, 0);
+              f.LocalSet(value);
+              f.StoreAbs32Begin();
+              ByteSwap32(value);
+              f.StoreAbs32End(&ppc.gpr[first + k]);
+            }
+          }
+          f.Br(2);
+        }
+        f.End();
+      }
+      f.End();
+    }
+    EmitInterpreterCall(op);
+    f.End();
   }
 
   // Integer load. The effective address must be in local ea.
@@ -533,6 +820,26 @@ public:
       f.Emit(Op::I32Mul);
       f.LocalSet(value);
       WriteResult(inst.RD, false);
+      return true;
+    case 8:  // subfic: rD = ~rA + SIMM + 1
+      AddCarrying(
+          inst.RD,
+          [&] {
+            LoadGpr(inst.RA);
+            f.I32Const(-1);
+            f.Emit(Op::I32Xor);
+          },
+          [&] { f.I32Const(static_cast<s32>(inst.SIMM_16)); }, CarryIn::One, false);
+      return true;
+    case 12:  // addic
+    case 13:  // addic.
+      AddCarrying(
+          inst.RD, [&] { LoadGpr(inst.RA); },
+          [&] { f.I32Const(static_cast<s32>(inst.SIMM_16)); }, CarryIn::Zero, inst.OPCD == 13);
+      return true;
+    case 46:  // lmw
+    case 47:  // stmw
+      EmitLoadStoreMultiple(op, inst.OPCD == 47);
       return true;
     case 10:  // cmpli
       LoadGpr(inst.RA);
@@ -808,24 +1115,30 @@ public:
       EmitStore(inst.RS, size, update, inst.RA);
       return true;
     }
+    case 83:  // mfmsr
+      SupervisorOnly(op, [&] {
+        f.StoreAbs32Begin();
+        f.LoadAbs32(&ppc.msr.Hex);
+        f.StoreAbs32End(&ppc.gpr[inst.RD]);
+      });
+      return true;
     case 339:  // mfspr
     case 467:  // mtspr
     {
       const u32 index = ((inst.SPR & 0x1F) << 5) + ((inst.SPR >> 5) & 0x1F);
-      if (index != SPR_LR && index != SPR_CTR)
+      const bool is_read = inst.SUBOP10 == 339;
+      if (is_read ? !IsPlainMfspr(index) : !IsPlainMtspr(index))
         return false;
-      if (inst.SUBOP10 == 339)
-      {
-        f.LoadAbs32(&ppc.spr[index]);
-        f.LocalSet(value);
-        StoreGprFromLocal(inst.RD, value);
-      }
-      else
-      {
+      auto body = [&] {
         f.StoreAbs32Begin();
-        LoadGpr(inst.RD);
-        f.StoreAbs32End(&ppc.spr[index]);
-      }
+        f.LoadAbs32(is_read ? &ppc.spr[index] : &ppc.gpr[inst.RD]);
+        f.StoreAbs32End(is_read ? &ppc.gpr[inst.RD] : &ppc.spr[index]);
+      };
+      // LR and CTR are also accessible in user mode.
+      if (index == SPR_LR || index == SPR_CTR)
+        body();
+      else
+        SupervisorOnly(op, body);
       return true;
     }
     default:
@@ -854,15 +1167,56 @@ public:
       binary(Op::I32Add, inst.RD, inst.RA, inst.RB, inst.Rc);
       return true;
     default:
+      break;
+    }
+
+    // Carrying add/subtract (OE = 0): rD = a + b + carry_in, CA = carry out.
+    auto ra = [&] { LoadGpr(inst.RA); };
+    auto not_ra = [&] {
+      LoadGpr(inst.RA);
+      f.I32Const(-1);
+      f.Emit(Op::I32Xor);
+    };
+    auto rb = [&] { LoadGpr(inst.RB); };
+    auto zero = [&] { f.I32Const(0); };
+    auto minus_one = [&] { f.I32Const(-1); };
+    switch (inst.SUBOP10)
+    {
+    case 10:  // addcx
+      AddCarrying(inst.RD, ra, rb, CarryIn::Zero, inst.Rc);
+      return true;
+    case 138:  // addex
+      AddCarrying(inst.RD, ra, rb, CarryIn::CA, inst.Rc);
+      return true;
+    case 202:  // addzex
+      AddCarrying(inst.RD, ra, zero, CarryIn::CA, inst.Rc);
+      return true;
+    case 234:  // addmex
+      AddCarrying(inst.RD, ra, minus_one, CarryIn::CA, inst.Rc);
+      return true;
+    case 8:  // subfcx
+      AddCarrying(inst.RD, not_ra, rb, CarryIn::One, inst.Rc);
+      return true;
+    case 136:  // subfex
+      AddCarrying(inst.RD, not_ra, rb, CarryIn::CA, inst.Rc);
+      return true;
+    case 200:  // subfzex
+      AddCarrying(inst.RD, not_ra, zero, CarryIn::CA, inst.Rc);
+      return true;
+    case 232:  // subfmex
+      AddCarrying(inst.RD, not_ra, minus_one, CarryIn::CA, inst.Rc);
+      return true;
+    default:
       return false;
     }
   }
 
   // Compiles the block. Returns the function pointer, or 0 on failure.
   u32 Compile(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
-              u32 block_start, u32 next_pc, UGeckoInstruction* instructions,
+              u32 block_start, u32 next_pc, UGeckoInstruction* instruction_storage,
               const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions)
   {
+    instructions = instruction_storage;
     UReg_MSR fp_mask{};
     fp_mask.FP = 1;
 
@@ -905,15 +1259,9 @@ public:
         StoreConst(&ppc.npc, op.address + 4);
       }
 
+      current_index = i;
       if (!EmitInline(op))
-      {
-        // The Interpreter function takes the instruction by reference (wasm32 passes the union
-        // indirectly), so point it at a copy that lives as long as the generated function.
-        instructions[i] = op.inst;
-        f.I32Const(Ptr(&c.interpreter));
-        f.I32Const(Ptr(&instructions[i]));
-        f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
-      }
+        EmitInterpreterCall(op);
 
       // Instruction may cause a DSI or program exception.
       if ((c.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
@@ -981,6 +1329,10 @@ private:
   u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii;
   // Scratch locals.
   u32 ea, value, entry, a, b, cr;
+
+  // Copies of the block's instructions (for Interpreter calls) and the one being compiled.
+  UGeckoInstruction* instructions = nullptr;
+  u32 current_index = 0;
 
   u32 downcount = 0;
   u32 num_load_stores = 0;
@@ -1073,13 +1425,21 @@ void (*JitWasm::CompileBlock(u32 next_pc, std::unique_ptr<UGeckoInstruction[]>& 
       m_ppc_state.msr.DR ? memory.GetLogicalPageMappingsBase() :
                            memory.GetPhysicalPageMappingsBase();
 
+  // Block linking reads JitBlockData and the RunWasmBlock callback + operands from generated code.
+  static_assert(sizeof(void*) == 4 && sizeof(AnyCallback) == 4 &&
+                offsetof(RunWasmBlockOperands, function) == 0);
+  static_assert(sizeof(CPUEmuFeatureFlags) == 4 && sizeof(CPU::State) == 4);
+
   const BlockCompiler::Context context{m_ppc_state,
                                        m_system.GetInterpreter(),
                                        power_pc,
                                        m_system.GetMMU(),
                                        m_system.GetCoreTiming(),
                                        page_mappings,
-                                       jo.memcheck};
+                                       jo.memcheck,
+                                       GetBlockCache()->GetFastBlockMapFallback(),
+                                       m_system.GetCPU().GetStatePtr(),
+                                       FunctionPtr(AnyCallbackCast(RunWasmBlock))};
   BlockCompiler compiler(context);
   const u32 function = compiler.Compile(
       m_code_buffer, num_instructions, code_block.m_broken, js.blockStart, next_pc,

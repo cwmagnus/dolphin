@@ -90,6 +90,13 @@ void FunctionBody::Call(u32 function_index)
   EmitU32(function_index);
 }
 
+void FunctionBody::ReturnCallIndirect(u32 type_index)
+{
+  Emit(Op::ReturnCallIndirect);
+  EmitU32(type_index);
+  EmitU32(0);  // table index
+}
+
 void FunctionBody::LocalGet(u32 index)
 {
   Emit(Op::LocalGet);
@@ -204,16 +211,22 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     WriteSection(out, 1, s);
   }
 
-  // Import section: the shared memory, then the functions.
+  // Import section: the shared memory, the function table, then the functions.
   {
     std::vector<u8> s;
-    WriteU32(s, 1 + static_cast<u32>(m_imported_function_types.size()));
+    WriteU32(s, 2 + static_cast<u32>(m_imported_function_types.size()));
     WriteName(s, "e");
     WriteName(s, "m");
     s.push_back(0x02);  // memory
     s.push_back(0x03);  // limits: has maximum, shared
     WriteU32(s, 0);
     WriteU32(s, 65536);  // 4 GiB
+    WriteName(s, "e");
+    WriteName(s, "t");
+    s.push_back(0x01);  // table
+    s.push_back(0x70);  // funcref
+    s.push_back(0x00);  // limits: minimum only
+    WriteU32(s, 0);
     for (u32 i = 0; i < m_imported_function_types.size(); i++)
     {
       WriteName(s, "e");

@@ -317,7 +317,7 @@ def selftest_program(seed, count):
 
     a.label("start")
     for _ in range(count):
-        kind = rng.randrange(100)
+        kind = rng.randrange(110)
         rc = rng.getrandbits(1)
         if kind < 22:
             # XO-form arithmetic: add, subf, mullw (rD, rA, rB).
@@ -432,14 +432,57 @@ def selftest_program(seed, count):
                 d = reg()
                 mfspr(d, spr)
                 fold(d)
-        else:
-            # Instructions that still go through the Interpreter: addc, adde (rD), sraw (rA).
-            xo = rng.choice([10, 138, 792])
+        elif kind < 98:
+            # Carrying arithmetic: addc, adde, addze, addme, subfc, subfe, subfze, subfme.
+            xo = rng.choice([10, 138, 202, 234, 8, 136, 200, 232])
             dest = reg()
-            if xo == 792:
-                a._x(reg(), dest, reg(), xo, rc)
+            a._x(dest, reg(), reg(), xo, rc)
+            fold(dest)
+            fold_spr(1)
+            if rc:
+                fold_cr()
+        elif kind < 101:
+            # subfic, addic, addic.
+            op = rng.choice([8, 12, 13])
+            dest = reg()
+            a._d(op, dest, reg(), rng.getrandbits(16))
+            fold(dest)
+            fold_spr(1)
+            if op == 13:
+                fold_cr()
+        elif kind < 104:
+            # stmw rN..r31, patch the words for rN..r26, then lmw them back. r27-r31 get their own
+            # values back, so the harness registers survive.
+            first = rng.randrange(18, 27)
+            count = 32 - first
+            off = rng.randrange(0, 256 - 4 * count + 1, 4)
+            a._d(47, first, 31, off)  # stmw
+            for r in range(first, 27):
+                a.load32(24, rng.getrandbits(32))
+                a.stw(24, off + 4 * (r - first), 31)
+            a._d(46, first, 31, off)  # lmw
+            for r in range(first, 27):
+                if r != 24:
+                    fold(r)
+        elif kind < 108:
+            # SPRG0-3, GQR0-7 and mfmsr.
+            choice = rng.randrange(3)
+            spr = rng.choice([272, 273, 274, 275] + list(range(912, 920)))
+            if choice == 0:
+                mtspr(spr, reg())
+                fold_spr(spr)
+            elif choice == 1:
+                d = reg()
+                mfspr(d, spr)
+                fold(d)
             else:
-                a._x(dest, reg(), reg(), xo, rc)
+                d = reg()
+                a.words.append((31 << 26) | (d << 21) | (83 << 1))  # mfmsr
+                fold(d)
+        else:
+            # Still goes through the Interpreter: sraw.
+            dest = reg()
+            a._x(reg(), dest, reg(), 792, rc)
             fold(dest)
             fold_spr(1)
             if rc:
