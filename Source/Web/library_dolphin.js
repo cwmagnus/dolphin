@@ -10,6 +10,36 @@
 // into the visible canvas with Module.dolphinPresentFrame (see Source/Web/main.js).
 
 addToLibrary({
+  // ---- WebAssembly JIT (Source/Core/Core/PowerPC/JitWasm) ----------------------------------------
+  //
+  // Compiles one JIT block (a module built by JitWasm::ModuleBuilder) and returns a function
+  // pointer to it, i.e. its index in this thread's function table, or 0 on failure. The module
+  // imports the shared memory as e.m and the functions given by function pointer as e.f0, e.f1...
+  // Function tables aren't shared between threads; blocks only ever run on the CPU thread, which
+  // is also the thread that installs them.
+  dolphin_jit_wasm_install__deps: ['$addFunction', '$getWasmTableEntry'],
+  dolphin_jit_wasm_install: (code, size, funcs, num_funcs) => {
+    try {
+      // WebAssembly.Module doesn't accept views of shared memory, so copy the bytes.
+      const bytes = HEAPU8.slice(code, code + size);
+      const module = new WebAssembly.Module(bytes);
+      const env = { m: wasmMemory };
+      for (let i = 0; i < num_funcs; i++) {
+        env['f' + i] = getWasmTableEntry(HEAPU32[(funcs >> 2) + i]);
+      }
+      const instance = new WebAssembly.Instance(module, { e: env });
+      return addFunction(instance.exports.b);
+    } catch (e) {
+      err(`JitWasm: failed to install block: ${e}`);
+      return 0;
+    }
+  },
+
+  dolphin_jit_wasm_release__deps: ['$removeFunction'],
+  dolphin_jit_wasm_release: (func) => removeFunction(func),
+
+  // ---- WebGL ------------------------------------------------------------------------------------
+
   dolphin_webgl_create_canvas__deps: ['$GL'],
   dolphin_webgl_create_canvas: (id, width, height) => {
     id = UTF8ToString(id);

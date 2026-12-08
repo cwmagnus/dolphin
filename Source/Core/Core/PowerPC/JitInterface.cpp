@@ -28,6 +28,10 @@
 #include "Core/PowerPC/JitArm64/Jit.h"
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include "Core/PowerPC/JitWasm/JitWasm.h"
+#endif
+
 JitInterface::JitInterface(Core::System& system) : m_system(system)
 {
 }
@@ -62,6 +66,11 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
   case PowerPC::CPUCore::CachedInterpreter:
     m_jit = std::make_unique<CachedInterpreter>(m_system);
     break;
+#ifdef __EMSCRIPTEN__
+  case PowerPC::CPUCore::JITWasm:
+    m_jit = std::make_unique<JitWasm>(m_system);
+    break;
+#endif
 
   default:
     // Under this case the caller overrides the CPU core to the default and logs that

@@ -11,7 +11,9 @@ the XFB can display it.
 --gx program: draws an animated, vertex-colored triangle with the GPU (TEV, EFB, EFB -> XFB
 copy), to test video backends. See gx_command_list().
 
-Usage: make-test-dol.py [--video | --gx] out.dol
+--bench program: CPU benchmark loop (see bench_program()); compare emulation speed.
+
+Usage: make-test-dol.py [--video | --gx | --bench] out.dol
 """
 
 import struct
@@ -202,6 +204,30 @@ class Asm:
     def lwzu(self, rd, d, ra):
         self._d(33, rd, ra, d)
 
+    def lwz(self, rd, d, ra):
+        self._d(32, rd, ra, d)
+
+    def _x(self, rd, ra, rb, xo, rc=0):
+        self.words.append((31 << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc)
+
+    def add(self, rd, ra, rb):
+        self._x(rd, ra, rb, 266)
+
+    def subf(self, rd, ra, rb):
+        self._x(rd, ra, rb, 40)
+
+    def mullw(self, rd, ra, rb):
+        self._x(rd, ra, rb, 235)
+
+    def xor(self, ra, rs, rb):
+        self._x(rs, ra, rb, 316)
+
+    def srawi(self, ra, rs, sh):
+        self._x(rs, ra, sh, 824)
+
+    def rlwinm(self, ra, rs, sh, mb, me):
+        self.words.append((21 << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1))
+
     def load32(self, rd, value):
         self.lis(rd, value >> 16)
         self.ori(rd, rd, value & 0xFFFF)
@@ -223,6 +249,32 @@ class Asm:
             mask = 0xFFFC if kind == "bc" else 0x3FFFFFC
             self.words[index] |= offset & mask
         return self.words
+
+
+def bench_program():
+    """CPU benchmark: mixes a 64 KiB buffer forever with an 11-instruction loop (loads, stores,
+    adds, rotates, multiplies, shifts). Use the emulation speed to compare CPU cores."""
+    a = Asm()
+    a.load32(3, 0x80100000)  # buffer
+    a.load32(4, 0x12345678)  # running hash
+    a.label("outer")
+    a.li(9, 16384)  # words
+    a.mtctr(9)
+    a.addi(5, 3, 0)
+    a.label("inner")
+    a.lwz(6, 0, 5)
+    a.add(6, 6, 4)
+    a.rlwinm(7, 6, 5, 0, 31)
+    a.xor(4, 4, 7)
+    a.mullw(8, 6, 4)
+    a.addi(4, 4, 0x1234)
+    a.srawi(10, 8, 3)
+    a.subf(4, 10, 4)
+    a.stw(4, 0, 5)
+    a.addi(5, 5, 4)
+    a.bdnz("inner")
+    a.b("outer")
+    return a.assemble()
 
 
 def gx_program(command_count_words, red_offset):
@@ -281,7 +333,7 @@ def gx_program(command_count_words, red_offset):
 def main() -> None:
     args = sys.argv[1:]
     mode = "cpu"
-    for flag in ("--video", "--gx"):
+    for flag in ("--video", "--gx", "--bench"):
         if flag in args:
             mode = flag[2:]
             args.remove(flag)
@@ -292,6 +344,8 @@ def main() -> None:
     if mode == "gx":
         data, red_offset = gx_command_list()
         code = gx_program(len(data) // 4, red_offset)
+    elif mode == "bench":
+        code = bench_program()
     else:
         code = VIDEO if mode == "video" else CPU_LOOP
     text = b"".join(struct.pack(">I", word) for word in code)

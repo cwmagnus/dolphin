@@ -80,6 +80,8 @@ if(EMSCRIPTEN)
     -sMAXIMUM_MEMORY=4GB
     -sSTACK_SIZE=4MB
     -sDEFAULT_PTHREAD_STACK_SIZE=2MB
+    # The WebAssembly JIT adds compiled blocks to the function table.
+    -sALLOW_TABLE_GROWTH
     -sMIN_WEBGL_VERSION=2
     -sMAX_WEBGL_VERSION=2
     # Emulates the GLES 3 buffer-mapping functions WebGL 2 lacks (glMapBufferRange for writing,

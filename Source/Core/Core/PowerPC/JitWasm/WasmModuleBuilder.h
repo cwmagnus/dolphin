@@ -1,0 +1,179 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <cstddef>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+
+// Minimal WebAssembly binary encoder for the WebAssembly JIT (JitWasm).
+//
+// A module built here has exactly one defined function, exported as "b". Everything else is
+// imported from module "e": the (shared) linear memory as "m", and functions as "f0", "f1", ...
+// The JIT supplies those functions from the main module's function table (see
+// Source/Web/library_dolphin.js), so generated code can call C++ code directly.
+namespace WasmGen
+{
+enum class ValType : u8
+{
+  I32 = 0x7F,
+  I64 = 0x7E,
+  F32 = 0x7D,
+  F64 = 0x7C,
+};
+
+namespace Op
+{
+enum : u8
+{
+  Block = 0x02,
+  Loop = 0x03,
+  If = 0x04,
+  Else = 0x05,
+  End = 0x0B,
+  Br = 0x0C,
+  BrIf = 0x0D,
+  Return = 0x0F,
+  Call = 0x10,
+  Drop = 0x1A,
+  Select = 0x1B,
+  LocalGet = 0x20,
+  LocalSet = 0x21,
+  LocalTee = 0x22,
+  I32Load = 0x28,
+  I64Load = 0x29,
+  F32Load = 0x2A,
+  F64Load = 0x2B,
+  I32Load8S = 0x2C,
+  I32Load8U = 0x2D,
+  I32Load16S = 0x2E,
+  I32Load16U = 0x2F,
+  I32Store = 0x36,
+  I64Store = 0x37,
+  F32Store = 0x38,
+  F64Store = 0x39,
+  I32Store8 = 0x3A,
+  I32Store16 = 0x3B,
+  I32Const = 0x41,
+  I64Const = 0x42,
+  I32Eqz = 0x45,
+  I32Eq = 0x46,
+  I32Ne = 0x47,
+  I32LtS = 0x48,
+  I32LtU = 0x49,
+  I32GtS = 0x4A,
+  I32GtU = 0x4B,
+  I32LeS = 0x4C,
+  I32LeU = 0x4D,
+  I32GeS = 0x4E,
+  I32GeU = 0x4F,
+  I64Eqz = 0x50,
+  I64Eq = 0x51,
+  I64Ne = 0x52,
+  I32Clz = 0x67,
+  I32Ctz = 0x68,
+  I32Add = 0x6A,
+  I32Sub = 0x6B,
+  I32Mul = 0x6C,
+  I32DivS = 0x6D,
+  I32DivU = 0x6E,
+  I32And = 0x71,
+  I32Or = 0x72,
+  I32Xor = 0x73,
+  I32Shl = 0x74,
+  I32ShrS = 0x75,
+  I32ShrU = 0x76,
+  I32Rotl = 0x77,
+  I32Rotr = 0x78,
+  I64Add = 0x7C,
+  I64Sub = 0x7D,
+  I64Mul = 0x7E,
+  I64And = 0x83,
+  I64Or = 0x84,
+  I64Shl = 0x86,
+  I64ShrS = 0x87,
+  I64ShrU = 0x88,
+  I32WrapI64 = 0xA7,
+  I64ExtendI32S = 0xAC,
+  I64ExtendI32U = 0xAD,
+};
+}  // namespace Op
+
+// Instructions of one function body.
+class FunctionBody
+{
+public:
+  explicit FunctionBody(u32 num_params) : m_num_params(num_params) {}
+
+  // Declares a new local and returns its index.
+  u32 AddLocal(ValType type);
+
+  void Emit(u8 opcode) { m_code.push_back(opcode); }
+  void EmitU32(u32 value);
+  void EmitS32(s32 value);
+  void EmitS64(s64 value);
+
+  void I32Const(s32 value);
+  void I32Const(u32 value) { I32Const(static_cast<s32>(value)); }
+  void I64Const(s64 value);
+  void Call(u32 function_index);
+  void LocalGet(u32 index);
+  void LocalSet(u32 index);
+  void LocalTee(u32 index);
+  void Br(u32 depth);
+  void BrIf(u32 depth);
+  // Structured control without a result value.
+  void If();
+  void Block();
+  void Loop();
+  void Else() { Emit(Op::Else); }
+  void End() { Emit(Op::End); }
+  void Return() { Emit(Op::Return); }
+
+  // Memory access with the address on the stack. log2_align is a hint only.
+  void Load(u8 opcode, u32 offset, u32 log2_align);
+  void Store(u8 opcode, u32 offset, u32 log2_align);
+
+  // Loads the 32-bit value at a fixed address in linear memory.
+  void LoadAbs32(const void* address);
+  // Stores a 32-bit value at a fixed address: call StoreAbs32Begin(), push the value, then
+  // StoreAbs32End(address).
+  void StoreAbs32Begin() { I32Const(0); }
+  void StoreAbs32End(const void* address);
+
+  const std::vector<u8>& GetCode() const { return m_code; }
+  const std::vector<ValType>& GetLocals() const { return m_locals; }
+
+private:
+  u32 m_num_params;
+  std::vector<ValType> m_locals;
+  std::vector<u8> m_code;
+};
+
+class ModuleBuilder
+{
+public:
+  // Returns the index of a function type, adding it if needed.
+  u32 AddFunctionType(const std::vector<ValType>& params, const std::vector<ValType>& results);
+
+  // Adds an imported function ("e"."f<N>") and returns its function index. Imports must all be
+  // added before the module is built; the defined function's index comes after them.
+  u32 ImportFunction(u32 type_index);
+  u32 GetNumImportedFunctions() const { return static_cast<u32>(m_imported_function_types.size()); }
+
+  // Builds the module with the given body as its only defined function (exported as "b").
+  std::vector<u8> Build(const FunctionBody& body, u32 body_type_index) const;
+
+private:
+  struct FunctionType
+  {
+    std::vector<ValType> params;
+    std::vector<ValType> results;
+  };
+  std::vector<FunctionType> m_types;
+  std::vector<u32> m_imported_function_types;
+};
+
+}  // namespace WasmGen

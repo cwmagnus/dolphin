@@ -602,6 +602,15 @@ add_custom_command(
 
 target_sources(core PRIVATE AchievementApprovedHash.h)
 
+if(EMSCRIPTEN)
+  target_sources(core PRIVATE
+    PowerPC/JitWasm/JitWasm.cpp
+    PowerPC/JitWasm/JitWasm.h
+    PowerPC/JitWasm/WasmModuleBuilder.cpp
+    PowerPC/JitWasm/WasmModuleBuilder.h
+  )
+endif()
+
 if(_M_X86_64)
   target_sources(core PRIVATE
     DSP/Jit/x64/DSPEmitter.cpp

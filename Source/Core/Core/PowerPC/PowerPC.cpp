@@ -232,6 +232,8 @@ std::span<const CPUCore> AvailableCPUCores()
       CPUCore::JIT64,
 #elif defined(_M_ARM_64)
       CPUCore::JITARM64,
+#elif defined(__EMSCRIPTEN__)
+      CPUCore::JITWasm,
 #endif
       CPUCore::CachedInterpreter,
       CPUCore::Interpreter,
@@ -246,6 +248,8 @@ CPUCore DefaultCPUCore()
   return CPUCore::JIT64;
 #elif defined(_M_ARM_64)
   return CPUCore::JITARM64;
+#elif defined(__EMSCRIPTEN__)
+  return CPUCore::JITWasm;
 #else
   return CPUCore::CachedInterpreter;
 #endif

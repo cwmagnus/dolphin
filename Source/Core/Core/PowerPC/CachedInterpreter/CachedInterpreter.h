@@ -43,7 +43,11 @@ public:
 
   void Jit(u32 address) override;
   void Jit(u32 address, bool clear_cache_and_retry_on_failure);
-  bool DoJit(u32 address, JitBlock* b, u32 nextPC);
+  // Emits the code for a block. Subclasses (JitWasm) can compile blocks differently.
+  virtual bool DoJit(u32 address, JitBlock* b, u32 nextPC);
+
+  // Called by the block cache right before a block's code is destroyed.
+  virtual void OnBlockDestroyed(const JitBlock& block) {}
 
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;

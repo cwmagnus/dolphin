@@ -38,6 +38,7 @@ enum class CPUCore
   JIT64 = 1,
   JITARM64 = 4,
   CachedInterpreter = 5,
+  JITWasm = 6,  // WebAssembly JIT, browser build only
 };
 
 enum class CoreMode
