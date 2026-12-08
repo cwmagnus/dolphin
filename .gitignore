@@ -49,3 +49,6 @@ CMakeLists.txt.user
 CMakeUserPresets.json
 # Ignore FetchContent source directory
 .FetchContent/
+
+# Python bytecode from Tools/web scripts
+__pycache__/
