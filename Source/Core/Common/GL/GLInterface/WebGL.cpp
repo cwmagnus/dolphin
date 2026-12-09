@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 #include <emscripten/emscripten.h>
 #include <fmt/format.h>
 
 #include "Common/CommonTypes.h"
+#include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/Logging/Log.h"
 
 // Implemented in Source/Web/library_dolphin.js.
@@ -19,6 +22,8 @@ void dolphin_webgl_create_canvas(const char* id, int width, int height);
 void dolphin_webgl_destroy_canvas(const char* id);
 void dolphin_webgl_resize_canvas(const char* id, int width, int height);
 void dolphin_webgl_present(const char* id);
+void dolphin_webgl_capture(const u8* pixels, int width, int height);
+void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context);
 }
 
 namespace
@@ -33,6 +38,9 @@ std::atomic<int> s_frames_in_flight{0};
 constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
 std::atomic<u32> s_next_canvas_id{0};
+
+// Set by the page to get a copy of the next presented frame (dolphin_web_request_capture).
+std::atomic<bool> s_capture_requested{false};
 }  // namespace
 
 extern "C" {
@@ -47,6 +55,14 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_set_display_size(u32 width, u32 height)
 EMSCRIPTEN_KEEPALIVE void dolphin_web_frame_presented()
 {
   s_frames_in_flight.fetch_sub(1);
+}
+
+// Asks for the pixels of the next presented frame, delivered to the page's Module.dolphinCapture
+// (RGBA, bottom row first). Unlike reading the visible canvas, this works while the page isn't
+// being painted (e.g. a background tab), which makes it usable for automated screenshots.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_request_capture()
+{
+  s_capture_requested.store(true);
 }
 }
 
@@ -104,6 +120,10 @@ bool GLContextWebGL::Initialize(const WindowSystemInfo& wsi, bool stereo, bool c
     return false;
   }
 
+  // Debug aid: ?env=DOLPHIN_WEB_GL_PROFILE=1 on the page logs where WebGL time goes.
+  if (std::getenv("DOLPHIN_WEB_GL_PROFILE"))
+    dolphin_webgl_instrument(m_context);
+
   std::fprintf(stderr, "WebGL: created context on %s\n", m_canvas_id.c_str());
   INFO_LOG_FMT(VIDEO, "Created WebGL 2 context on OffscreenCanvas {} ({}x{})", m_canvas_id,
                m_backbuffer_width, m_backbuffer_height);
@@ -135,6 +155,20 @@ void GLContextWebGL::Update()
 
 void GLContextWebGL::Swap()
 {
+  if (s_capture_requested.exchange(false))
+  {
+    // The finished frame is in the default framebuffer until the present below takes it.
+    GLint read_framebuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    std::vector<u8> pixels(size_t{m_backbuffer_width} * m_backbuffer_height * 4);
+    glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixels.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
+    dolphin_webgl_capture(pixels.data(), static_cast<int>(m_backbuffer_width),
+                          static_cast<int>(m_backbuffer_height));
+  }
+
   if (s_frames_in_flight.load() >= MAX_FRAMES_IN_FLIGHT)
     return;
 

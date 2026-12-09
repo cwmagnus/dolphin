@@ -20,6 +20,8 @@
 
 #include "Common/Logging/Log.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/HW/SystemTimers.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
 #include "VideoCommon/PerformanceMetrics.h"
@@ -75,13 +77,17 @@ void PlatformWeb::MainLoop()
     if (std::chrono::steady_clock::now() >= next_status)
     {
       next_status += std::chrono::seconds(5);
-      const PerformanceMetrics& perf = Core::System::GetInstance().GetPerfMetrics();
+      Core::System& system = Core::System::GetInstance();
+      const PerformanceMetrics& perf = system.GetPerfMetrics();
+      // Emulated time, for measuring speed over longer spans than GetSpeed's sample window.
+      const double emulated_seconds = static_cast<double>(system.GetCoreTiming().GetTicks()) /
+                                      system.GetSystemTimers().GetTicksPerSecond();
       MAIN_THREAD_ASYNC_EM_ASM(
           {
             if (Module['dolphinSetStats'])
-              Module['dolphinSetStats']($0, $1, $2);
+              Module['dolphinSetStats']($0, $1, $2, $3);
           },
-          perf.GetVPS(), perf.GetFPS(), perf.GetSpeed());
+          perf.GetVPS(), perf.GetFPS(), perf.GetSpeed(), emulated_seconds);
     }
   }
 }
@@ -121,4 +127,5 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_request_shutdown()
   if (Platform* platform = s_web_platform.load())
     platform->RequestShutdown();
 }
+
 }

@@ -15,16 +15,18 @@
 #include <windows.h>
 #endif
 
-#ifdef DOLPHIN_WEB
+#ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
 #endif
 
+#include "Common/FileUtil.h"
 #include "Common/ScopeGuard.h"
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/Host.h"
+#include "Core/State.h"
 #include "Core/System.h"
 
 #include "UICommon/CommandLineParse.h"
@@ -367,5 +369,22 @@ int main(const int argc, char* argv[])
       },
       result);
   return result;
+}
+#endif
+
+#ifdef __EMSCRIPTEN__
+extern "C" {
+// Saves a state to `path` (e.g. /opfs/User/StateSaves/name.sav). The file is written in the
+// background. Called by the page (dolphinSaveState in Source/Web/main.js) and by Node input
+// scripts (Tools/web/node-pre.js).
+EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
+{
+  Core::QueueHostJob([path = std::string(path)](Core::System& system) {
+    if (!Core::IsRunning(system))
+      return;
+    File::CreateFullPath(path);
+    State::SaveAs(system, path);
+  });
+}
 }
 #endif

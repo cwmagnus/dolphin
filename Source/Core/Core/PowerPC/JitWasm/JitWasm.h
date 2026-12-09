@@ -6,6 +6,7 @@
 #include <iosfwd>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
@@ -27,10 +28,17 @@ public:
   explicit JitWasm(Core::System& system);
   ~JitWasm() override;
 
+  [[nodiscard]] bool Init() override;
+
   bool DoJit(u32 address, JitBlock* b, u32 nextPC) override;
   void OnBlockDestroyed(const JitBlock& block) override;
+  void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
 
   const char* GetName() const override { return "WebAssembly JIT"; }
+
+  // Guest instructions run by generated code so far, if $DOLPHIN_JITWASM_COUNT is set (counted
+  // per block entry, so blocks left early count fully).
+  static u64 GetExecutedInstructions();
 
 private:
   struct RunWasmBlockOperands
@@ -40,13 +48,27 @@ private:
   };
   static s32 RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands);
 
+  // Memory a block's generated code refers to, which must live as long as the function.
+  struct BlockData
+  {
+    // Instruction words passed to Interpreter functions.
+    std::unique_ptr<UGeckoInstruction[]> instructions;
+    // Link slots: function pointers of the blocks that exits with fixed targets go to, or 0
+    // (JitBlock::LinkData::exitPtrs points here).
+    std::unique_ptr<u32[]> link_slots;
+  };
+
   // Compiles the analyzed block (code_block / m_code_buffer) and returns a function pointer to
-  // it, or nullptr. The instruction words the generated code refers to are stored in
-  // instructions, which must live as long as the function.
-  void (*CompileBlock(u32 next_pc, std::unique_ptr<UGeckoInstruction[]>& instructions))();
+  // it, or nullptr. Fills `data` and the block's exits to link.
+  void (*CompileBlock(u32 next_pc, BlockData& data, std::vector<JitBlock::LinkData>& links))();
+
+  // The WebAssembly function of a block compiled by this JIT, or nullptr.
+  static void (*GetWasmFunction(const JitBlock& block))();
 
   bool BlockHasFunctionHooks() const;
 
-  // Installed functions (by function pointer) and the instruction words they reference.
-  std::unordered_map<void (*)(), std::unique_ptr<UGeckoInstruction[]>> m_functions;
+  // Installed functions (by function pointer) and their data.
+  std::unordered_map<void (*)(), BlockData> m_functions;
+  // Link slots of destroyed blocks, kept until the block cache has unlinked them.
+  std::vector<std::unique_ptr<u32[]>> m_link_slots_to_free;
 };

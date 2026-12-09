@@ -129,18 +129,21 @@ void FunctionBody::BrIf(u32 depth)
 
 void FunctionBody::If()
 {
+  m_depth++;
   Emit(Op::If);
   Emit(0x40);  // no result
 }
 
 void FunctionBody::Block()
 {
+  m_depth++;
   Emit(Op::Block);
   Emit(0x40);
 }
 
 void FunctionBody::Loop()
 {
+  m_depth++;
   Emit(Op::Loop);
   Emit(0x40);
 }
@@ -190,7 +193,8 @@ u32 ModuleBuilder::ImportFunction(u32 type_index)
   return static_cast<u32>(m_imported_function_types.size() - 1);
 }
 
-std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_index) const
+std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_index,
+                                     std::string_view function_name) const
 {
   std::vector<u8> out = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
 
@@ -281,6 +285,22 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     WriteU32(s, static_cast<u32>(func.size()));
     s.insert(s.end(), func.begin(), func.end());
     WriteSection(out, 10, s);
+  }
+
+  // Custom "name" section, function names subsection.
+  if (!function_name.empty())
+  {
+    std::vector<u8> names;
+    WriteU32(names, 1);
+    WriteU32(names, static_cast<u32>(m_imported_function_types.size()));
+    WriteName(names, std::string(function_name));
+
+    std::vector<u8> s;
+    WriteName(s, "name");
+    s.push_back(1);
+    WriteU32(s, static_cast<u32>(names.size()));
+    s.insert(s.end(), names.begin(), names.end());
+    WriteSection(out, 0, s);
   }
 
   return out;

@@ -4,6 +4,7 @@
 #include "VideoBackends/OGL/OGLConfig.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -316,6 +317,8 @@ bool PopulateConfig(GLContext* m_main_gl_context)
                         "disabling it.");
     g_backend_info.bSupportsDualSourceBlend = false;
   }
+  if (std::getenv("DOLPHIN_WEB_NO_DUAL_SOURCE"))
+    g_backend_info.bSupportsDualSourceBlend = false;
 #endif
   g_backend_info.bSupportsPrimitiveRestart =
       !DriverDetails::HasBug(DriverDetails::BUG_PRIMITIVE_RESTART) &&

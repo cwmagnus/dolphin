@@ -387,7 +387,8 @@ void OGLGfx::ClearRegion(const MathUtil::Rectangle<int>& target_rc, bool colorEn
   if (zEnable)
   {
     glDepthMask(zEnable ? GL_TRUE : GL_FALSE);
-    glClearDepthf(float(z & 0xFFFFFF) / 16777216.0f);
+    const float depth = float(z & 0xFFFFFF) / 16777216.0f;
+    glClearDepthf(g_backend_info.bSupportsReversedDepthRange ? depth : 1.0f - depth);
     clear_mask |= GL_DEPTH_BUFFER_BIT;
   }
 
@@ -529,14 +530,20 @@ void OGLGfx::ApplyDepthState(const DepthState state)
   if (m_current_depth_state == state)
     return;
 
-  const GLenum glCmpFuncs[8] = {GL_NEVER,   GL_LESS,     GL_EQUAL,  GL_LEQUAL,
-                                GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+  static constexpr GLenum glCmpFuncs[8] = {GL_NEVER,   GL_LESS,     GL_EQUAL,  GL_LEQUAL,
+                                           GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+  // Without a reversed depth range (WebGL), depth values are stored as 1 - z like on D3D, so the
+  // comparisons flip too.
+  static constexpr GLenum glCmpFuncsInverted[8] = {GL_NEVER, GL_GREATER,  GL_EQUAL,  GL_GEQUAL,
+                                                   GL_LESS,  GL_NOTEQUAL, GL_LEQUAL, GL_ALWAYS};
 
   if (state.test_enable)
   {
     glEnable(GL_DEPTH_TEST);
     glDepthMask(state.update_enable ? GL_TRUE : GL_FALSE);
-    glDepthFunc(glCmpFuncs[u32(state.func.Value())]);
+    glDepthFunc((g_backend_info.bSupportsReversedDepthRange ?
+                     glCmpFuncs :
+                     glCmpFuncsInverted)[u32(state.func.Value())]);
   }
   else
   {

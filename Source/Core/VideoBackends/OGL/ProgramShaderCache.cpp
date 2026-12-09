@@ -789,9 +789,12 @@ void ProgramShaderCache::CreateHeader()
   {
     // WebGL 2 has no glBindFragDataLocationIndexed; dual-source outputs must be declared in the
     // shader, which ESSL 3.00 allows for fragment outputs (index needs EXT_blend_func_extended).
-    binding_layout = "#define ATTRIBUTE_LOCATION(x)\n"
-                     "#define FRAGMENT_OUTPUT_LOCATION(x) layout(location = x)\n"
-                     "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y) layout(location = x, index = y)\n"
+    binding_layout = std::string("#define ATTRIBUTE_LOCATION(x)\n"
+                                 "#define FRAGMENT_OUTPUT_LOCATION(x) layout(location = x)\n") +
+                     (g_backend_info.bSupportsDualSourceBlend ?
+                          "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y) "
+                          "layout(location = x, index = y)\n" :
+                          "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y) layout(location = x)\n") +
                      "#define UBO_BINDING(packing, x) layout(packing)\n"
                      "#define SAMPLER_BINDING(x)\n"
                      "#define TEXEL_BUFFER_BINDING(x)\n"

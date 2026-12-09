@@ -349,6 +349,12 @@ std::unique_ptr<StreamBuffer> StreamBuffer::Create(u32 type, u32 size)
   // without basevertex support, only streaming methods whith uploads everything to zero works fine:
   if (!g_ogl_config.bSupportsGLBaseVertex)
   {
+#ifdef __EMSCRIPTEN__
+    // WebGL in Chrome (ANGLE): glBufferSubData into a buffer that queued draws still use copies
+    // the whole buffer first, so BufferSubData, which rewrites offset 0 of a multi-megabyte buffer
+    // for every upload, costs milliseconds per draw. glBufferData gives the data fresh storage.
+    return std::make_unique<BufferData>(type, size);
+#endif
     if (!DriverDetails::HasBug(DriverDetails::BUG_BROKEN_BUFFER_STREAM))
       return std::make_unique<BufferSubData>(type, size);
 

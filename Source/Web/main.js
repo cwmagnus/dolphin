@@ -24,6 +24,9 @@ let runtimeReady = false;
 let running = false;
 let finished = false;
 let selectedGame = null;
+// For measuring speed: frames shown, and emulated vs real time at the last stats update.
+let presentedFrames = 0;
+let emulatedTime = null;
 
 // ---- Logging --------------------------------------------------------------------------------
 
@@ -114,6 +117,7 @@ async function refreshLibrary() {
   updateButtons();
 }
 
+// `file` is a File, or anything with name, size and stream() (see importFromServer).
 async function importGame(file) {
   ui.importButton.disabled = true;
   ui.progress.hidden = false;
@@ -145,6 +149,14 @@ async function importGame(file) {
   }
 }
 
+// Copies a game the development server offers at library/<name> (serve.py --library DIR).
+async function importFromServer(name) {
+  const response = await fetch(`library/${encodeURIComponent(name)}`);
+  if (!response.ok) throw new Error(`library/${name}: ${response.status}`);
+  const size = Number(response.headers.get('Content-Length'));
+  await importGame({ name, size, stream: () => response.body });
+}
+
 // ---- Display ---------------------------------------------------------------------------------
 
 const screenContext = ui.screen.getContext('bitmaprenderer');
@@ -171,8 +183,11 @@ function updateButtons() {
   ui.dualCore.disabled = running || finished;
 }
 
-function boot() {
+// `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
+function boot(state = null) {
   if (!selectedGame || running) return;
+  const states = new URLSearchParams(location.search).getAll('state');
+  if (typeof state === 'string') states.push(state);
   running = true;
   updateButtons();
 
@@ -190,6 +205,8 @@ function boot() {
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
     ...new URLSearchParams(location.search).getAll('config').flatMap((c) => ['--config', c]),
+    // Boot into a save state from User/StateSaves, e.g. ?state=xd-cutscene
+    ...states.flatMap((s) => ['--save_state', `/opfs/User/StateSaves/${s}.sav`]),
     '--exec', `/opfs/${GAMES_DIR}/${selectedGame}`,
   ];
   log(`Starting ${selectedGame} (${ui.backend.value})`);
@@ -216,6 +233,13 @@ function onStopped(code) {
 }
 
 var Module = {
+  // Debug switches for the C++ side, e.g. ?env=DOLPHIN_WEB_NO_DUAL_SOURCE=1 (read with getenv).
+  preRun: [(module) => {
+    for (const entry of new URLSearchParams(location.search).getAll('env')) {
+      const eq = entry.indexOf('=');
+      module.ENV[eq < 0 ? entry : entry.slice(0, eq)] = eq < 0 ? '1' : entry.slice(eq + 1);
+    }
+  }],
   print: (text) => log(text),
   printErr: (text) => log(text, true),
   setStatus: (text) => { if (text) setStatus(text); },
@@ -235,16 +259,22 @@ var Module = {
 
   // Called from the rendering thread via library_dolphin.js.
   dolphinPresentFrame: (bitmap) => {
+    presentedFrames++;
     if (ui.screen.hidden) bitmap.close();
     else screenContext.transferFromImageBitmap(bitmap);
     Module._dolphin_web_frame_presented();
+  },
+  dolphinCapture: (buffer, width, height) => {
+    pendingCapture?.({ buffer, width, height });
+    pendingCapture = null;
   },
   dolphinSetTitle: (title) => {
     ui.title.textContent = title;
     document.title = `${title} — Dolphin`;
   },
-  dolphinSetStats: (vps, fps, speed) => {
+  dolphinSetStats: (vps, fps, speed, emulatedSeconds) => {
     ui.stats.textContent = `${fps.toFixed(0)} FPS · ${vps.toFixed(0)} VPS · ${(speed * 100).toFixed(0)}%`;
+    emulatedTime = { emulated: emulatedSeconds, real: performance.now() / 1000 };
   },
 };
 
@@ -256,8 +286,251 @@ ui.file.addEventListener('change', () => {
   ui.file.value = '';
   if (file) importGame(file);
 });
-ui.boot.addEventListener('click', boot);
+ui.boot.addEventListener('click', () => boot());
 ui.stop.addEventListener('click', stop);
+
+// ---- Input ------------------------------------------------------------------------------------
+//
+// Keyboard events go to Dolphin's "Web/0/Keyboard" device (InputCommon/ControllerInterface/Web).
+// Its key names match the default GameCube controller mapping (see the Controls list in the page).
+
+const NAMED_KEYS = {
+  Enter: 'Return', NumpadEnter: 'Return', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left',
+  ArrowRight: 'Right', ShiftLeft: 'Shift', ShiftRight: 'Shift', ControlLeft: 'Ctrl',
+  ControlRight: 'Ctrl', AltLeft: 'Alt', AltRight: 'Alt', Space: 'space', Escape: 'Escape',
+  Backspace: 'BackSpace', Tab: 'Tab',
+};
+
+function dolphinKeyName(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  return NAMED_KEYS[code] ?? null;
+}
+
+function setKey(name, pressed) {
+  if (runtimeReady) Module.ccall('dolphin_web_set_key', 'number', ['string', 'number'], [name, pressed ? 1 : 0]);
+}
+
+const pressedKeys = new Set();
+
+function onKey(event, pressed) {
+  if (!running || event.target.closest?.('input, select, textarea')) return;
+  const name = dolphinKeyName(event.code);
+  if (!name) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  if (pressed) pressedKeys.add(name);
+  else pressedKeys.delete(name);
+  setKey(name, pressed);
+}
+
+window.addEventListener('keydown', (e) => onKey(e, true));
+window.addEventListener('keyup', (e) => onKey(e, false));
+// Don't leave keys stuck down when the page loses focus.
+window.addEventListener('blur', () => {
+  for (const name of pressedKeys) setKey(name, false);
+  pressedKeys.clear();
+});
+
+// For scripting from the console: dolphinPress('Return'), dolphinPress('X', 500).
+window.dolphinPress = (name, ms = 150) => new Promise((resolve) => {
+  setKey(name, true);
+  setTimeout(() => { setKey(name, false); resolve(); }, ms);
+});
+
+// ---- Screenshots --------------------------------------------------------------------------------
+//
+// dolphinScreenshot(name) grabs the next frame from the rendering thread (glReadPixels, so it works
+// even when the page isn't being painted), encodes a PNG without a canvas, and uploads it to the
+// development server (serve.py saves it as captures/<name>.png). Resolves to the saved path.
+
+let pendingCapture = null;
+
+function crc32(bytes) {
+  let crc = ~0;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xEDB88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+}
+
+async function encodePng(rgba, width, height) {
+  // Rows arrive bottom first (GL); PNG wants top first, each prefixed by filter type 0.
+  const stride = width * 4;
+  const raw = new Uint8Array((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw.set(rgba.subarray((height - 1 - y) * stride, (height - y) * stride), y * (stride + 1) + 1);
+  }
+  const zlib = new Uint8Array(await new Response(
+      new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+
+  const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])];
+  const chunk = (type, data) => {
+    const out = new Uint8Array(12 + data.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, data.length);
+    out.set(new TextEncoder().encode(type), 4);
+    out.set(data, 8);
+    view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    parts.push(out);
+  };
+  const header = new Uint8Array(13);
+  new DataView(header.buffer).setUint32(0, width);
+  new DataView(header.buffer).setUint32(4, height);
+  header.set([8, 6, 0, 0, 0], 8);  // 8-bit RGBA
+  chunk('IHDR', header);
+  chunk('IDAT', zlib);
+  chunk('IEND', new Uint8Array(0));
+  return new Blob(parts, { type: 'image/png' });
+}
+
+window.dolphinScreenshot = async (name = 'screenshot') => {
+  if (!running) throw new Error('Nothing is running.');
+  const frame = await new Promise((resolve, reject) => {
+    pendingCapture = resolve;
+    Module._dolphin_web_request_capture();
+    setTimeout(() => reject(new Error('No frame was rendered.')), 20000);
+  });
+  const png = await encodePng(new Uint8Array(frame.buffer), frame.width, frame.height);
+  return uploadCapture(`${name}.png`, png);
+};
+
+// Uploads a file to the development server (serve.py saves it in captures/). Returns its path.
+async function uploadCapture(fileName, blob) {
+  const response = await fetch(`capture?name=${encodeURIComponent(fileName)}`, { method: 'POST', body: blob });
+  if (!response.ok) throw new Error(`Upload failed: ${response.status}`);
+  return (await response.json()).path;
+}
+
+// dolphinSaveState(name) saves a state to User/StateSaves/<name>.sav (persistent storage) and
+// uploads a copy to the development server, e.g. to load it in the Node.js build with
+// `--save_state`. Resolves to the uploaded path.
+window.dolphinSaveState = async (name = 'state') => {
+  if (!running) throw new Error('Nothing is running.');
+  Module.ccall('dolphin_web_save_state', null, ['string'], [`/opfs/User/StateSaves/${name}.sav`]);
+  // The state is written in the background; wait until the file stops growing.
+  const root = await navigator.storage.getDirectory();
+  let last = -1;
+  for (let i = 0; i < 120; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const dir = await (await root.getDirectoryHandle('User')).getDirectoryHandle('StateSaves');
+      const file = await (await dir.getFileHandle(`${name}.sav`)).getFile();
+      if (file.size > 0 && file.size === last) return uploadCapture(`${name}.sav`, file);
+      last = file.size;
+    } catch {
+      // Not created yet.
+    }
+  }
+  throw new Error('The state was not saved.');
+};
+
+// ---- Remote control (development) ----------------------------------------------------------------
+//
+// With ?remote, the page polls the development server for commands, so tests can drive a browser
+// that has no automation attached. serve.py queues them (POST /control) and collects the results.
+// Only this fixed set of operations exists.
+
+async function copyServerStateToStorage(name) {
+  const response = await fetch(`captures/${encodeURIComponent(name)}.sav`);
+  if (!response.ok) throw new Error(`captures/${name}.sav: ${response.status}`);
+  const root = await navigator.storage.getDirectory();
+  const dir = await (await root.getDirectoryHandle('User', { create: true }))
+    .getDirectoryHandle('StateSaves', { create: true });
+  const writable = await (await dir.getFileHandle(`${name}.sav`, { create: true })).createWritable();
+  await response.body.pipeTo(writable);
+}
+
+const remoteCommands = {
+  async status() {
+    return { status: ui.status.textContent, title: ui.title.textContent, stats: ui.stats.textContent,
+             running, ready: runtimeReady, visible: document.visibilityState,
+             frames: presentedFrames, now: performance.now() / 1000, emulatedTime };
+  },
+  async log({ lines = 30 }) {
+    return [...ui.log.children].slice(-lines).map((line) => line.textContent);
+  },
+  async importGame({ name }) {
+    const dir = await gamesDirectory();
+    const existing = await dir.getFileHandle(name).then((h) => h.getFile(), () => null);
+    const head = await fetch(`library/${encodeURIComponent(name)}`, { method: 'HEAD' });
+    if (existing && existing.size === Number(head.headers.get('Content-Length'))) return 'present';
+    await importFromServer(name);
+    return 'imported';
+  },
+  async importState({ name }) {
+    await copyServerStateToStorage(name);
+    return 'copied';
+  },
+  async boot({ game, state }) {
+    while (!runtimeReady) await new Promise((r) => setTimeout(r, 200));
+    selectedGame = game;
+    await refreshLibrary();
+    if (selectedGame !== game) throw new Error(`${game} is not in the library.`);
+    boot(state ?? null);
+    return 'started';
+  },
+  // Per-game settings that override Data/Sys/GameSettings, e.g. to try dual core in a game that
+  // forces single core. Only User/GameSettings/<GAME ID>.ini can be written.
+  async writeGameSettings({ id, text }) {
+    if (!/^[A-Z0-9]{3,6}$/.test(id)) throw new Error(`Bad game ID ${id}`);
+    const root = await navigator.storage.getDirectory();
+    const dir = await (await root.getDirectoryHandle('User', { create: true }))
+      .getDirectoryHandle('GameSettings', { create: true });
+    const writable = await (await dir.getFileHandle(`${id}.ini`, { create: true })).createWritable();
+    await writable.write(text);
+    await writable.close();
+    return 'written';
+  },
+  // Dolphin can only boot once per page load. The result is reported before reloading. `query`
+  // replaces the URL's query string (it must keep "remote"), e.g. "remote&env=NAME=1".
+  async reload({ query }) {
+    if (query !== undefined && !new URLSearchParams(query).has('remote')) {
+      throw new Error('The query must keep "remote".');
+    }
+    setTimeout(() => {
+      if (query === undefined) location.reload();
+      else location.search = query;
+    }, 500);
+    return 'reloading';
+  },
+  async press({ key, ms = 150 }) {
+    await window.dolphinPress(key, ms);
+    return 'ok';
+  },
+  async screenshot({ name }) {
+    return window.dolphinScreenshot(name);
+  },
+  async saveState({ name }) {
+    return window.dolphinSaveState(name);
+  },
+};
+
+async function runRemoteControl() {
+  const since = Date.now() / 1000;
+  let after = -1;
+  for (;;) {
+    let commands = [];
+    try {
+      commands = await (await fetch(`control?after=${after}&since=${since}`)).json();
+    } catch {
+      // Server restarting; try again.
+    }
+    for (const { id, op, args } of commands) {
+      after = id;
+      let result;
+      try {
+        if (!Object.hasOwn(remoteCommands, op)) throw new Error(`Unknown command ${op}`);
+        result = { ok: true, value: await remoteCommands[op](args ?? {}) };
+      } catch (e) {
+        result = { ok: false, error: String(e) };
+      }
+      await fetch(`control/result?id=${id}`, { method: 'POST', body: JSON.stringify(result) });
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
 
 function checkSupport() {
   const missing = [];
@@ -282,4 +555,9 @@ function checkSupport() {
   script.src = 'dolphin-emu-nogui.js';
   script.onerror = () => showNotice('Could not load dolphin-emu-nogui.js.', true);
   document.body.append(script);
+
+  if (new URLSearchParams(location.search).has('remote')) {
+    log('Remote control on: polling the development server for commands.');
+    runRemoteControl();
+  }
 })();

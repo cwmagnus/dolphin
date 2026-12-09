@@ -1161,14 +1161,14 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
     out.Write("  // Helpers for logic op blending approximations\n"
               "  if (logic_op_enable) {{\n"
               "    switch (logic_op_mode) {{\n");
-    out.Write("      case {}: // Clear\n", static_cast<u32>(LogicOp::Clear));
+    out.Write("      case {}u: // Clear\n", static_cast<u32>(LogicOp::Clear));
     out.Write("        TevResult = int4(0, 0, 0, 0);\n"
               "        break;\n");
-    out.Write("      case {}: // Copy Inverted\n", static_cast<u32>(LogicOp::CopyInverted));
+    out.Write("      case {}u: // Copy Inverted\n", static_cast<u32>(LogicOp::CopyInverted));
     out.Write("        TevResult ^= 0xff;\n"
               "        break;\n");
-    out.Write("      case {}: // Set\n", static_cast<u32>(LogicOp::Set));
-    out.Write("      case {}: // Invert\n", static_cast<u32>(LogicOp::Invert));
+    out.Write("      case {}u: // Set\n", static_cast<u32>(LogicOp::Set));
+    out.Write("      case {}u: // Invert\n", static_cast<u32>(LogicOp::Invert));
     out.Write("        TevResult = int4(255, 255, 255, 255);\n"
               "        break;\n");
     out.Write("      default:\n"

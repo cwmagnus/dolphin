@@ -1,9 +1,47 @@
 // Pre-js for the Node.js test build of dolphin-emu-nogui.
+//
 // Mounts a host directory at /host so files can be passed on the command line, e.g.
 // `node dolphin-emu-nogui.js -p headless -v Null -e /host/game.dol`. The directory is
-// $DOLPHIN_HOST_DIR if set, otherwise the current working directory.
+// $DOLPHIN_HOST_DIR if set, otherwise the current working directory. $DOLPHIN_HOST_DIR2, if set,
+// is mounted at /host2 (e.g. `-s /host2/state.sav` with a state saved by the page).
+//
+// $DOLPHIN_INPUT_SCRIPT replays keyboard input on the Web keyboard device (which the default
+// GameCube controller mapping uses: X = A, Z = B, Return = Start, Up/Down/Left/Right = stick...).
+// It's a comma-separated list of `time_ms:key[:hold_ms]`, times counted from startup, e.g.
+// `8000:Return,12000:X,13000:Up:2000`. Hold time defaults to 150 ms. `time_ms:@save:/path.sav`
+// saves a state instead, e.g. `90000:@save:/host2/after-intro.sav`.
 Module['preRun'] = Module['preRun'] || [];
 Module['preRun'].push(function () {
   FS.mkdir('/host');
   FS.mount(NODEFS, { root: process.env.DOLPHIN_HOST_DIR || process.cwd() }, '/host');
+  // Optional second directory, e.g. for save states kept apart from the game.
+  if (process.env.DOLPHIN_HOST_DIR2) {
+    FS.mkdir('/host2');
+    FS.mount(NODEFS, { root: process.env.DOLPHIN_HOST_DIR2 }, '/host2');
+  }
+
+  // Pass DOLPHIN_* variables through to getenv() (e.g. DOLPHIN_JITWASM_DUMP).
+  for (const [name, value] of Object.entries(process.env)) {
+    if (name.startsWith('DOLPHIN_')) ENV[name] = value;
+  }
+
+  const script = process.env.DOLPHIN_INPUT_SCRIPT;
+  if (!script) return;
+  for (const entry of script.split(',')) {
+    const [time, key, hold] = entry.trim().split(':');
+    if (!key) continue;
+    if (key === '@save') {
+      setTimeout(() => {
+        Module['ccall']('dolphin_web_save_state', null, ['string'], [hold]);
+        console.log(`[input] ${(performance.now() / 1000).toFixed(1)}s save state ${hold}`);
+      }, Number(time));
+      continue;
+    }
+    const press = (pressed) => {
+      Module['ccall']('dolphin_web_set_key', 'number', ['string', 'number'], [key, pressed]);
+      console.log(`[input] ${(performance.now() / 1000).toFixed(1)}s ${key} ${pressed ? 'down' : 'up'}`);
+    };
+    setTimeout(() => press(1), Number(time));
+    setTimeout(() => press(0), Number(time) + Number(hold || 150));
+  }
 });

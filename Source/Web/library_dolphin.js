@@ -63,6 +63,63 @@ addToLibrary({
     info.offscreenCanvas.height = height;
   },
 
+  // Profiling aid ($DOLPHIN_WEB_GL_PROFILE): wraps every method of the context to count calls and
+  // the time spent in them, and logs the totals every 5 seconds. Synchronous calls (readPixels,
+  // getError, getBufferSubData...) wait for the browser's GPU process and show up here.
+  dolphin_webgl_instrument__deps: ['$GL'],
+  dolphin_webgl_instrument: (handle) => {
+    const ctx = GL.getContext(handle)?.GLctx;
+    if (!ctx) return;
+    const stats = new Map();
+    const proto = Object.getPrototypeOf(ctx);
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const desc = Object.getOwnPropertyDescriptor(proto, name);
+      if (typeof desc.value !== 'function' || name === 'constructor') continue;
+      const original = desc.value;
+      const entry = { calls: 0, ms: 0 };
+      stats.set(name, entry);
+      ctx[name] = function (...args) {
+        const start = performance.now();
+        try {
+          return original.apply(ctx, args);
+        } finally {
+          entry.calls++;
+          entry.ms += performance.now() - start;
+        }
+      };
+    }
+    let last = performance.now();
+    const report = () => {
+      const now = performance.now();
+      if (now - last < 5000) return;
+      const elapsed = now - last;
+      last = now;
+      const sorted = [...stats].filter(([, e]) => e.calls).sort((x, y) => y[1].ms - x[1].ms);
+      const total = sorted.reduce((sum, [, e]) => sum + e.ms, 0);
+      err(`[gl] ${(100 * total / elapsed).toFixed(0)}% of ${(elapsed / 1000).toFixed(1)}s in WebGL calls; top: ` +
+          sorted.slice(0, 12).map(([n, e]) => `${n} ${e.calls}x ${e.ms.toFixed(0)}ms`).join(', '));
+      for (const [, e] of stats) { e.calls = 0; e.ms = 0; }
+    };
+    // Report from a cheap, frequent call (the thread never returns to its event loop).
+    const drawElements = ctx.drawElements;
+    ctx.drawElements = function (...args) { report(); return drawElements.apply(ctx, args); };
+    const present = ctx.flush;
+    ctx.flush = function (...args) { report(); return present.apply(ctx, args); };
+  },
+
+  // Copies a frame read with glReadPixels (RGBA, bottom row first) to the page's
+  // Module.dolphinCapture(buffer, width, height); see dolphin_web_request_capture.
+  dolphin_webgl_capture__deps: ['$CMD_CALL_HANDLER'],
+  dolphin_webgl_capture: (pixels, width, height) => {
+    const buffer = HEAPU8.slice(pixels, pixels + width * height * 4).buffer;
+    if (ENVIRONMENT_IS_PTHREAD) {
+      postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinCapture', args: [buffer, width, height] },
+                  [buffer]);
+    } else {
+      Module['dolphinCapture']?.(buffer, width, height);
+    }
+  },
+
   dolphin_webgl_present__deps: ['$GL', '$CMD_CALL_HANDLER', 'dolphin_web_frame_presented'],
   dolphin_webgl_present: (id) => {
     const info = GL.offscreenCanvases?.[UTF8ToString(id)];

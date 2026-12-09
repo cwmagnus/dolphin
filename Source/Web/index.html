@@ -80,6 +80,14 @@
       image-rendering: auto;
     }
     #notice { color: var(--muted); text-align: center; max-width: 460px; }
+    #controls { color: var(--muted); font-size: 12px; line-height: 1.9; }
+    #controls span { margin-left: 4px; }
+    #controls span:first-child { margin-left: 0; }
+    kbd {
+      font: 11px ui-monospace, Consolas, monospace; color: var(--text);
+      border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
+      padding: 0 4px; margin-left: 3px; background: #20242c;
+    }
     #notice.error { color: #f08a8a; }
   </style>
 </head>
@@ -110,6 +118,15 @@
       <div class="row" style="margin-top:8px">
         <input id="dual-core" type="checkbox" checked>
         <label for="dual-core">Dual core (CPU and GPU on separate threads)</label>
+      </div>
+    </section>
+    <section>
+      <h2>Controls (GameCube pad)</h2>
+      <div id="controls">
+        <span>A</span><kbd>X</kbd> <span>B</span><kbd>Z</kbd> <span>X</span><kbd>C</kbd>
+        <span>Y</span><kbd>S</kbd> <span>Z</span><kbd>D</kbd> <span>Start</span><kbd>Enter</kbd><br>
+        <span>Stick</span><kbd>Arrows</kbd> (<kbd>Shift</kbd> half) <span>C-stick</span><kbd>I J K L</kbd><br>
+        <span>D-pad</span><kbd>T F G H</kbd> <span>L / R</span><kbd>Q</kbd> <kbd>W</kbd>
       </div>
     </section>
     <pre id="log"></pre>

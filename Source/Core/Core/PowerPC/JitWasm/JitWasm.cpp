@@ -4,11 +4,19 @@
 #include "Core/PowerPC/JitWasm/JitWasm.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
+#include <fmt/format.h>
+
+#include "Common/BitSet.h"
 #include "Common/Logging/Log.h"
 #include "Core/CoreTiming.h"
 #include "Core/HLE/HLE.h"
@@ -88,10 +96,38 @@ u32 FunctionPtr(F function)
   return static_cast<u32>(reinterpret_cast<uintptr_t>(function));
 }
 
+// With $DOLPHIN_JITWASM_DUMP set to a file path, every compiled block is listed there: its address,
+// instruction count and instructions (* marks Interpreter calls). Profiles name each block's
+// function blk_<address>, so the two can be matched up.
+// Debug aid: with $DOLPHIN_JITWASM_COUNT set, blocks add their instruction count here on entry
+// (JitWasm::GetExecutedInstructions).
+u64 s_executed_instructions = 0;
+bool CountInstructions()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_COUNT") != nullptr;
+  return enabled;
+}
+
+std::FILE* GetDumpFile()
+{
+  static std::FILE* const file = [] {
+    const char* path = std::getenv("DOLPHIN_JITWASM_DUMP");
+    return path ? std::fopen(path, "w") : nullptr;
+  }();
+  return file;
+}
+
 // Generates the WebAssembly function for one block.
 class BlockCompiler
 {
 public:
+  // How generated code leaves a block (see EmitExitCode).
+  enum class ExitKind : u32
+  {
+    Next = 0,
+    CheckExceptions = 1,
+  };
+
   struct Context
   {
     PowerPC::PowerPCState& ppc_state;
@@ -102,10 +138,9 @@ public:
     // BAT page mapping table for inline loads and stores (nullptr: always use the slow path).
     u8* page_mappings;
     bool memcheck;
-    // For block linking (see EndBlock): the block cache's fast lookup table, the CPU state, and
+    // For block linking (see LinkToNextBlock): the block cache's fast lookup table and
     // the Cached Interpreter callback that marks a block as compiled to WebAssembly.
     JitBlock** fast_block_map;
-    const CPU::State* cpu_state;
     u32 run_wasm_block_callback;
   };
 
@@ -121,6 +156,9 @@ public:
 
     ea = f.AddLocal(ValType::I32);
     value = f.AddLocal(ValType::I32);
+    exit_kind = f.AddLocal(ValType::I32);
+    exit_cycles = f.AddLocal(ValType::I32);
+    exit_link_slot = f.AddLocal(ValType::I32);
     entry = f.AddLocal(ValType::I32);
     a = f.AddLocal(ValType::I32);
     b = f.AddLocal(ValType::I32);
@@ -143,7 +181,16 @@ public:
     f.StoreAbs32End(address);
   }
 
-  void LoadGpr(u32 r) { f.LoadAbs32(&ppc.gpr[r]); }
+  // GPRs are cached in locals for the whole block (see Compile): loaded on entry, written back in
+  // the shared exit code, and around Interpreter calls. Registers outside the cached set (none,
+  // unless the analyzer missed one) are accessed in memory.
+  void LoadGpr(u32 r)
+  {
+    if (cached_gprs[r])
+      f.LocalGet(gpr_locals[r]);
+    else
+      f.LoadAbs32(&ppc.gpr[r]);
+  }
   // rA, or 0 for r0 (as in effective address calculations and addi/addis).
   void LoadGprOrZero(u32 r)
   {
@@ -154,35 +201,101 @@ public:
   }
   void StoreGprFromLocal(u32 r, u32 local)
   {
+    if (cached_gprs[r])
+    {
+      f.LocalGet(local);
+      f.LocalSet(gpr_locals[r]);
+      written_gprs[r] = true;
+      return;
+    }
     f.StoreAbs32Begin();
     f.LocalGet(local);
     f.StoreAbs32End(&ppc.gpr[r]);
   }
 
-  void SubtractDowncount()
+  // Writes cached registers in `gprs` back to PowerPCState.
+  void FlushGprs(BitSet32 gprs)
   {
-    f.StoreAbs32Begin();
-    f.LoadAbs32(&ppc.downcount);
+    for (const int r : gprs & cached_gprs)
+    {
+      f.StoreAbs32Begin();
+      f.LocalGet(gpr_locals[r]);
+      f.StoreAbs32End(&ppc.gpr[r]);
+    }
+  }
+
+  // Reloads cached registers in `gprs` from PowerPCState.
+  void ReloadGprs(BitSet32 gprs)
+  {
+    for (const int r : gprs & cached_gprs)
+    {
+      f.LoadAbs32(&ppc.gpr[r]);
+      f.LocalSet(gpr_locals[r]);
+    }
+  }
+
+  // Leaves the block through the shared exit code in Compile, with `cycles` taken off downcount.
+  void ExitBlock(ExitKind kind, u32 link_slot = 0)
+  {
+    f.I32Const(static_cast<u32>(kind));
+    f.LocalSet(exit_kind);
+    f.I32Const(link_slot);
+    f.LocalSet(exit_link_slot);
     f.I32Const(downcount);
-    f.Emit(Op::I32Sub);
-    f.StoreAbs32End(&ppc.downcount);
+    f.LocalSet(exit_cycles);
+    f.Br(f.Depth() - exit_depth);
   }
 
   // Like CachedInterpreter::EndBlock: continue at npc, account for the cycles, then go to the next
-  // block.
-  void EndBlock()
+  // block (see EmitExitCode).
+  // `target`: the address npc is known to hold, if it's fixed. Such exits get a link slot that the
+  // block cache points at the target block's function (direct block linking, see WriteLinkBlock).
+  void EndBlock(std::optional<u32> target = std::nullopt)
   {
     f.StoreAbs32Begin();
     f.LoadAbs32(&ppc.npc);
     f.StoreAbs32End(&ppc.pc);
-    SubtractDowncount();
+    ExitBlock(ExitKind::Next, target ? AddLinkSlot(*target) : 0);
+  }
 
-    // UpdatePerformanceMonitor only does anything if a performance counter is enabled.
+  // Returns the address of a new link slot for an exit to `target`.
+  u32 AddLinkSlot(u32 target)
+  {
+    u32* const slot = &link_slots[links.size()];
+    *slot = 0;
+    links.push_back({.exitPtrs = reinterpret_cast<u8*>(slot),
+                     .exitAddress = target,
+                     .linkStatus = false,
+                     .call = false});
+    return Ptr(slot);
+  }
+
+  // The code all exits branch to: writes back the registers, takes the cycles off downcount, then
+  // either handles exceptions and returns, or goes on to the next block.
+  void EmitExitCode()
+  {
+    FlushGprs(written_gprs);
+
+    f.StoreAbs32Begin();
+    f.LoadAbs32(&ppc.downcount);
+    f.LocalGet(exit_cycles);
+    f.Emit(Op::I32Sub);
+    f.StoreAbs32End(&ppc.downcount);
+
+    f.LocalGet(exit_kind);
+    f.If();
+    f.I32Const(Ptr(&c.power_pc));
+    f.Call(Import(FunctionPtr(&HelperCheckExceptions), type_i));
+    f.Return();
+    f.End();
+
+    // UpdatePerformanceMonitor only does anything if a performance counter is enabled. It gets the
+    // whole block's counts, also when the block is left early.
     f.LoadAbs32(&ppc.spr[SPR_MMCR0]);
     f.LoadAbs32(&ppc.spr[SPR_MMCR1]);
     f.Emit(Op::I32Or);
     f.If();
-    f.I32Const(downcount);
+    f.LocalGet(exit_cycles);
     f.I32Const(num_load_stores);
     f.I32Const(num_fp);
     f.I32Const(Ptr(&ppc));
@@ -190,29 +303,37 @@ public:
     f.End();
 
     LinkToNextBlock();
-    f.Return();
   }
 
   // Block linking: instead of returning to CachedInterpreter::Run, which would look the next
   // block up with JitBaseBlockCache::Dispatch, do the same lookup here and tail-call the next
-  // block's function. Only while the timeslice lasts and the CPU keeps running (Run checks both
-  // after every block), and only for blocks already compiled to WebAssembly; anything else
-  // falls through to the return and goes through the dispatcher as usual.
+  // block's function. Only while the timeslice lasts, and only for blocks already compiled to
+  // WebAssembly; anything else falls through to the return and goes through the dispatcher as
+  // usual. Like the native JITs, linked blocks don't check the CPU state: a pause or stop takes
+  // effect when the timeslice ends.
   void LinkToNextBlock()
   {
     if (!c.fast_block_map)
       return;
 
-    // downcount > 0 && *cpu_state == Running
+    // downcount > 0
     f.LoadAbs32(&ppc.downcount);
     f.I32Const(0);
     f.Emit(Op::I32GtS);
-    f.LoadAbs32(c.cpu_state);
-    f.I32Const(static_cast<s32>(CPU::State::Running));
-    f.Emit(Op::I32Eq);
-    f.Emit(Op::I32And);
     f.If();
     {
+      // A linked exit: tail call the function in its slot.
+      f.LocalGet(exit_link_slot);
+      f.If();
+      f.LocalGet(exit_link_slot);
+      f.Load(Op::I32Load, 0, 2);
+      f.LocalTee(entry);
+      f.If();
+      f.LocalGet(entry);
+      f.ReturnCallIndirect(type_v);
+      f.End();
+      f.End();
+
       // block = fast_block_map[(pc >> 2) & MASK]
       f.LoadAbs32(&ppc.pc);
       f.I32Const(2);
@@ -263,10 +384,7 @@ public:
   void CheckExceptionsAndReturn(u32 address)
   {
     StoreConst(&ppc.pc, address);
-    SubtractDowncount();
-    f.I32Const(Ptr(&c.power_pc));
-    f.Call(Import(FunctionPtr(&HelperCheckExceptions), type_i));
-    f.Return();
+    ExitBlock(ExitKind::CheckExceptions);
   }
 
   // Pushes 1 if the DSI exception flag is set.
@@ -411,12 +529,40 @@ public:
   // Calls the Interpreter function for the instruction being compiled.
   void EmitInterpreterCall(const PPCAnalyst::CodeOp& op)
   {
+    // The Interpreter works on PowerPCState: write back the cached registers it reads or writes
+    // (also the ones it writes, in case it raises an exception before writing them), and reload
+    // the ones it writes. Load/store multiple and string instructions use more registers than the
+    // analyzer lists.
+    const bool all_registers = UsesRegisterRange(op.inst);
+    FlushGprs(all_registers ? written_gprs : written_gprs & (op.regsIn | op.regsOut));
+
     // The Interpreter function takes the instruction by reference (wasm32 passes the union
     // indirectly), so point it at a copy that lives as long as the generated function.
     instructions[current_index] = op.inst;
     f.I32Const(Ptr(&c.interpreter));
     f.I32Const(Ptr(&instructions[current_index]));
     f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
+
+    ReloadGprs(all_registers ? cached_gprs : op.regsOut);
+  }
+
+  // lmw, stmw, lswi, lswx, stswi, stswx.
+  static bool UsesRegisterRange(UGeckoInstruction inst)
+  {
+    if (inst.OPCD == 46 || inst.OPCD == 47)
+      return true;
+    if (inst.OPCD != 31)
+      return false;
+    switch (inst.SUBOP10)
+    {
+    case 533:
+    case 597:
+    case 661:
+    case 725:
+      return true;
+    default:
+      return false;
+    }
   }
 
   // Emits `body` for supervisor mode and the Interpreter (which raises the privileged instruction
@@ -605,9 +751,9 @@ public:
               f.LocalGet(a);
               f.Load(Op::I32Load, 4 * k, 0);
               f.LocalSet(value);
-              f.StoreAbs32Begin();
               ByteSwap32(value);
-              f.StoreAbs32End(&ppc.gpr[first + k]);
+              f.LocalSet(value);
+              StoreGprFromLocal(first + k, value);
             }
           }
           f.Br(2);
@@ -675,11 +821,24 @@ public:
     const auto read = size == 1 ? &HelperRead8 : size == 2 ? &HelperRead16 : &HelperRead32;
     f.Call(Import(FunctionPtr(read), type_ii_i));
     f.LocalSet(value);
+    // Only the slow path can raise a DSI; leave the block for it right here.
     TestDSI();
-    f.Emit(Op::I32Eqz);
-    f.If();
-    finish();
-    f.End();
+    if (c.memcheck)
+    {
+      f.If();
+      CheckExceptionsAndReturn(current_address);
+      f.Else();
+      finish();
+      f.End();
+      exceptions_checked = true;
+    }
+    else
+    {
+      f.Emit(Op::I32Eqz);
+      f.If();
+      finish();
+      f.End();
+    }
     f.End();
   }
 
@@ -734,7 +893,21 @@ public:
     f.LocalGet(ea);
     const auto write = size == 1 ? &HelperWrite8 : size == 2 ? &HelperWrite16 : &HelperWrite32;
     f.Call(Import(FunctionPtr(write), type_iii));
-    if (update)
+    if (c.memcheck)
+    {
+      // Only the slow path can raise a DSI; leave the block for it right here.
+      TestDSI();
+      f.If();
+      CheckExceptionsAndReturn(current_address);
+      if (update)
+      {
+        f.Else();
+        StoreGprFromLocal(ra, ea);
+      }
+      f.End();
+      exceptions_checked = true;
+    }
+    else if (update)
     {
       TestDSI();
       f.Emit(Op::I32Eqz);
@@ -1117,9 +1290,9 @@ public:
     }
     case 83:  // mfmsr
       SupervisorOnly(op, [&] {
-        f.StoreAbs32Begin();
         f.LoadAbs32(&ppc.msr.Hex);
-        f.StoreAbs32End(&ppc.gpr[inst.RD]);
+        f.LocalSet(value);
+        StoreGprFromLocal(inst.RD, value);
       });
       return true;
     case 339:  // mfspr
@@ -1130,9 +1303,18 @@ public:
       if (is_read ? !IsPlainMfspr(index) : !IsPlainMtspr(index))
         return false;
       auto body = [&] {
-        f.StoreAbs32Begin();
-        f.LoadAbs32(is_read ? &ppc.spr[index] : &ppc.gpr[inst.RD]);
-        f.StoreAbs32End(is_read ? &ppc.gpr[inst.RD] : &ppc.spr[index]);
+        if (is_read)
+        {
+          f.LoadAbs32(&ppc.spr[index]);
+          f.LocalSet(value);
+          StoreGprFromLocal(inst.RD, value);
+        }
+        else
+        {
+          f.StoreAbs32Begin();
+          LoadGpr(inst.RD);
+          f.StoreAbs32End(&ppc.spr[index]);
+        }
       };
       // LR and CTR are also accessible in user mode.
       if (index == SPR_LR || index == SPR_CTR)
@@ -1211,17 +1393,79 @@ public:
     }
   }
 
+  // The taken target of b and bc, which is fixed (bclr and bcctr branch to a register).
+  static std::optional<u32> FixedBranchTarget(const PPCAnalyst::CodeOp& op)
+  {
+    const UGeckoInstruction inst = op.inst;
+    if (inst.OPCD == 18)
+      return (inst.AA ? 0 : op.address) + SignExt26(inst.LI << 2);
+    if (inst.OPCD == 16)
+      return (inst.AA ? 0 : op.address) + SignExt16(s16(inst.BD << 2));
+    return std::nullopt;
+  }
+
+  static const PPCAnalyst::CodeOp* LastCompiledOp(const PPCAnalyst::CodeBuffer& code_buffer,
+                                                  u32 num_instructions)
+  {
+    for (u32 i = num_instructions; i-- > 0;)
+    {
+      if (!code_buffer[i].skip)
+        return &code_buffer[i];
+    }
+    return nullptr;
+  }
+
+  // The block's exits with fixed targets, for JitBlock::linkData.
+  std::vector<JitBlock::LinkData> TakeLinks() { return std::move(links); }
+
   // Compiles the block. Returns the function pointer, or 0 on failure.
   u32 Compile(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
               u32 block_start, u32 next_pc, UGeckoInstruction* instruction_storage,
+              u32* link_slot_storage,
               const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions)
   {
     instructions = instruction_storage;
+    link_slots = link_slot_storage;
     UReg_MSR fp_mask{};
     fp_mask.FP = 1;
 
+    // Cache every GPR the block uses in a local, loaded here.
+    for (u32 i = 0; i < num_instructions; i++)
+    {
+      const PPCAnalyst::CodeOp& op = code_buffer[i];
+      if (op.skip)
+        continue;
+      cached_gprs |= op.regsIn | op.regsOut;
+      if (op.inst.OPCD == 46 || op.inst.OPCD == 47)  // lmw, stmw
+      {
+        for (u32 r = op.inst.RD; r < 32; r++)
+          cached_gprs[r] = true;
+      }
+    }
+    for (const int r : cached_gprs)
+    {
+      gpr_locals[r] = f.AddLocal(ValType::I32);
+      f.LoadAbs32(&ppc.gpr[r]);
+      f.LocalSet(gpr_locals[r]);
+    }
+
+    if (CountInstructions())
+    {
+      f.I32Const(0);
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&s_executed_instructions), 3);
+      f.I64Const(num_instructions);
+      f.Emit(Op::I64Add);
+      f.Store(Op::I64Store, Ptr(&s_executed_instructions), 3);
+    }
+
+    // Every exit branches out of this block to the exit code (ExitBlock).
+    f.Block();
+    exit_depth = f.Depth();
+
     bool first_fp_instruction_found = false;
     bool ended = false;
+    const PPCAnalyst::CodeOp* last_branch = nullptr;
     for (u32 i = 0; i < num_instructions && !ended; i++)
     {
       const PPCAnalyst::CodeOp& op = code_buffer[i];
@@ -1260,11 +1504,19 @@ public:
       }
 
       current_index = i;
-      if (!EmitInline(op))
+      current_address = op.address;
+      exceptions_checked = false;
+      const bool inlined = EmitInline(op);
+      if (!inlined)
         EmitInterpreterCall(op);
+      if (GetDumpFile())
+      {
+        listing += inlined ? " " : " *";
+        listing += PPCTables::GetInstructionName(op.inst, op.address);
+      }
 
-      // Instruction may cause a DSI or program exception.
-      if ((c.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
+      // Instruction may cause a DSI or program exception (unless the inline code checked already).
+      if ((c.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0 && !exceptions_checked) ||
           (!op.canEndBlock && should_check_fp_exceptions(op)))
       {
         f.LoadAbs32(&ppc.Exceptions);
@@ -1295,8 +1547,9 @@ public:
           f.I32Const(op.address + 4);
           f.Emit(Op::I32Ne);
           f.If();
-          EndBlock();
+          EndBlock(FixedBranchTarget(op));
           f.End();
+          last_branch = &op;
         }
         else
         {
@@ -1309,12 +1562,38 @@ public:
 
     if (!ended)
     {
+      // The block runs on into the next instruction: after the last one, or after a branch that
+      // wasn't taken.
+      std::optional<u32> target;
       if (broken)
+      {
         StoreConst(&ppc.npc, next_pc);
-      EndBlock();
+        target = next_pc;
+      }
+      else if (last_branch && last_branch == LastCompiledOp(code_buffer, num_instructions))
+      {
+        target = last_branch->address + 4;
+      }
+      EndBlock(target);
     }
+    f.End();
+    EmitExitCode();
 
-    const std::vector<u8> bytes = module.Build(f, type_v);
+    if (std::FILE* dump = GetDumpFile())
+    {
+      fmt::print(dump, "{:08x} n={}:{}\n", block_start, num_instructions, listing);
+      std::fflush(dump);
+    }
+    const std::vector<u8> bytes = module.Build(f, type_v, fmt::format("blk_{:08x}", block_start));
+    // Debug aid: $DOLPHIN_JITWASM_DUMP_DIR gets each block's module as blk_<address>.wasm.
+    if (const char* dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR"))
+    {
+      if (std::FILE* file = std::fopen(fmt::format("{}/blk_{:08x}.wasm", dir, block_start).c_str(), "wb"))
+      {
+        std::fwrite(bytes.data(), 1, bytes.size(), file);
+        std::fclose(file);
+      }
+    }
     return dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
                                     static_cast<u32>(imports.size()));
   }
@@ -1330,9 +1609,33 @@ private:
   // Scratch locals.
   u32 ea, value, entry, a, b, cr;
 
+  // Cached GPRs (see LoadGpr), their locals, and the ones the block may write.
+  BitSet32 cached_gprs;
+  BitSet32 written_gprs;
+  std::array<u32, 32> gpr_locals{};
+
+  // How the block is left (ExitBlock): the exit code's depth, and locals for the ExitKind and the
+  // cycles to take off downcount.
+  u32 exit_depth = 0;
+  u32 exit_kind = 0;
+  u32 exit_cycles = 0;
+  // Local: the link slot of the exit taken, or 0.
+  u32 exit_link_slot = 0;
+
+  // Link slots (one per exit with a fixed target at most, so num_instructions + 1) and the
+  // block's exits for the block cache.
+  u32* link_slots = nullptr;
+  std::vector<JitBlock::LinkData> links;
+
   // Copies of the block's instructions (for Interpreter calls) and the one being compiled.
   UGeckoInstruction* instructions = nullptr;
   u32 current_index = 0;
+  u32 current_address = 0;
+  // Set by inline code that already leaves the block on a DSI (the generic check is skipped).
+  bool exceptions_checked = false;
+
+  // The block's instructions, * marking Interpreter calls (for GetDumpFile).
+  std::string listing;
 
   u32 downcount = 0;
   u32 num_load_stores = 0;
@@ -1346,8 +1649,23 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
 
 JitWasm::~JitWasm()
 {
-  for (const auto& [function, instructions] : m_functions)
+  for (const auto& [function, data] : m_functions)
     dolphin_jit_wasm_release(FunctionPtr(function));
+}
+
+u64 JitWasm::GetExecutedInstructions()
+{
+  return s_executed_instructions;
+}
+
+bool JitWasm::Init()
+{
+  if (!CachedInterpreter::Init())
+    return false;
+  // Generated code links exits with fixed targets straight to the next block (WriteLinkBlock).
+  // $DOLPHIN_JITWASM_NO_LINK turns that off, for comparisons.
+  jo.enableBlocklink = std::getenv("DOLPHIN_JITWASM_NO_LINK") == nullptr;
+  return true;
 }
 
 s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands)
@@ -1369,6 +1687,9 @@ bool JitWasm::BlockHasFunctionHooks() const
 
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
 {
+  // Link slots of destroyed blocks are freed here, once the block cache is done unlinking them.
+  m_link_slots_to_free.clear();
+
   // The debugger and profiler rely on Cached Interpreter code, and HLE hooks are rare.
   if (IsDebuggingEnabled() || IsProfilingEnabled() || BlockHasFunctionHooks())
     return CachedInterpreter::DoJit(em_address, b, next_pc);
@@ -1376,8 +1697,9 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   js.blockStart = em_address;
   js.curBlock = b;
 
-  std::unique_ptr<UGeckoInstruction[]> instructions;
-  void (*const function)() = CompileBlock(next_pc, instructions);
+  BlockData data;
+  std::vector<JitBlock::LinkData> links;
+  void (*const function)() = CompileBlock(next_pc, data, links);
   if (!function)
     return CachedInterpreter::DoJit(em_address, b, next_pc);
 
@@ -1388,30 +1710,57 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
     return false;
   }
 
-  m_functions.emplace(function, std::move(instructions));
+  b->linkData = std::move(links);
+  m_functions.emplace(function, std::move(data));
   return true;
 }
 
-void JitWasm::OnBlockDestroyed(const JitBlock& block)
+void (*JitWasm::GetWasmFunction(const JitBlock& block))()
 {
   if (block.normalEntry == nullptr || block.near_begin == block.near_end)
-    return;
+    return nullptr;
 
   AnyCallback callback;
   std::memcpy(&callback, block.normalEntry, sizeof(callback));
   if (callback != AnyCallbackCast(RunWasmBlock))
-    return;
+    return nullptr;
 
   RunWasmBlockOperands operands;
   std::memcpy(&operands, block.normalEntry + sizeof(callback), sizeof(operands));
-  if (m_functions.erase(operands.function) != 0)
-    dolphin_jit_wasm_release(FunctionPtr(operands.function));
+  return operands.function;
 }
 
-void (*JitWasm::CompileBlock(u32 next_pc, std::unique_ptr<UGeckoInstruction[]>& instructions))()
+void JitWasm::OnBlockDestroyed(const JitBlock& block)
+{
+  void (*const function)() = GetWasmFunction(block);
+  const auto it = function ? m_functions.find(function) : m_functions.end();
+  if (it == m_functions.end())
+    return;
+
+  // The block cache unlinks the block's exits after this, which writes to its link slots.
+  m_link_slots_to_free.push_back(std::move(it->second.link_slots));
+  m_functions.erase(it);
+  dolphin_jit_wasm_release(FunctionPtr(function));
+}
+
+void JitWasm::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest)
+{
+  // Only Cached Interpreter blocks run by the WebAssembly code have no slots. A destination that
+  // isn't compiled to WebAssembly stays unlinked (0): the exit goes through the dispatcher.
+  if (source.exitPtrs == nullptr)
+    return;
+  void (*const function)() = dest ? GetWasmFunction(*dest) : nullptr;
+  const u32 slot = function ? FunctionPtr(function) : 0;
+  std::memcpy(source.exitPtrs, &slot, sizeof(slot));
+}
+
+void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
+                             std::vector<JitBlock::LinkData>& links))()
 {
   const u32 num_instructions = code_block.m_num_instructions;
-  instructions = std::make_unique<UGeckoInstruction[]>(std::max<u32>(num_instructions, 1));
+  data.instructions = std::make_unique<UGeckoInstruction[]>(std::max<u32>(num_instructions, 1));
+  // At most one exit with a fixed target per instruction, plus the end of the block.
+  data.link_slots = std::make_unique<u32[]>(num_instructions + 1);
 
   auto& power_pc = m_system.GetPowerPC();
   auto& memory = m_system.GetMemory();
@@ -1428,7 +1777,7 @@ void (*JitWasm::CompileBlock(u32 next_pc, std::unique_ptr<UGeckoInstruction[]>& 
   // Block linking reads JitBlockData and the RunWasmBlock callback + operands from generated code.
   static_assert(sizeof(void*) == 4 && sizeof(AnyCallback) == 4 &&
                 offsetof(RunWasmBlockOperands, function) == 0);
-  static_assert(sizeof(CPUEmuFeatureFlags) == 4 && sizeof(CPU::State) == 4);
+  static_assert(sizeof(CPUEmuFeatureFlags) == 4);
 
   const BlockCompiler::Context context{m_ppc_state,
                                        m_system.GetInterpreter(),
@@ -1438,13 +1787,13 @@ void (*JitWasm::CompileBlock(u32 next_pc, std::unique_ptr<UGeckoInstruction[]>& 
                                        page_mappings,
                                        jo.memcheck,
                                        GetBlockCache()->GetFastBlockMapFallback(),
-                                       m_system.GetCPU().GetStatePtr(),
                                        FunctionPtr(AnyCallbackCast(RunWasmBlock))};
   BlockCompiler compiler(context);
   const u32 function = compiler.Compile(
       m_code_buffer, num_instructions, code_block.m_broken, js.blockStart, next_pc,
-      instructions.get(),
+      data.instructions.get(), data.link_slots.get(),
       [this](const PPCAnalyst::CodeOp& op) { return ShouldHandleFPExceptionForInstruction(&op); });
+  links = compiler.TakeLinks();
   if (function == 0)
   {
     WARN_LOG_FMT(DYNA_REC, "JitWasm: failed to compile block at {:08x}", js.blockStart);

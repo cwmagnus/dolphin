@@ -48,6 +48,9 @@ public:
 
   // Called by the block cache right before a block's code is destroyed.
   virtual void OnBlockDestroyed(const JitBlock& block) {}
+  // Called by the block cache to point an exit at another block (dest), or unlink it (nullptr).
+  // Cached Interpreter code doesn't link blocks; subclasses that generate code can.
+  virtual void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) {}
 
   void EraseSingleBlock(const JitBlock& block) override;
   std::vector<MemoryStats> GetMemoryStats() const override;

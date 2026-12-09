@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string_view>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -137,7 +138,14 @@ public:
   void Block();
   void Loop();
   void Else() { Emit(Op::Else); }
-  void End() { Emit(Op::End); }
+  void End()
+  {
+    Emit(Op::End);
+    m_depth--;
+  }
+  // Number of enclosing blocks (If/Block/Loop) at this point. A block opened at depth d is the
+  // branch target Depth() - (d + 1) from inside it.
+  u32 Depth() const { return m_depth; }
   void Return() { Emit(Op::Return); }
 
   // Memory access with the address on the stack. log2_align is a hint only.
@@ -156,6 +164,7 @@ public:
 
 private:
   u32 m_num_params;
+  u32 m_depth = 0;
   std::vector<ValType> m_locals;
   std::vector<u8> m_code;
 };
@@ -172,7 +181,9 @@ public:
   u32 GetNumImportedFunctions() const { return static_cast<u32>(m_imported_function_types.size()); }
 
   // Builds the module with the given body as its only defined function (exported as "b").
-  std::vector<u8> Build(const FunctionBody& body, u32 body_type_index) const;
+  // A non-empty name goes in the "name" section, where browser and Node profilers show it.
+  std::vector<u8> Build(const FunctionBody& body, u32 body_type_index,
+                        std::string_view function_name = {}) const;
 
 private:
   struct FunctionType

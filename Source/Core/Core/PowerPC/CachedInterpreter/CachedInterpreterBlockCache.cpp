@@ -36,6 +36,7 @@ void CachedInterpreterBlockCache::ClearRangesToFree()
 void CachedInterpreterBlockCache::WriteLinkBlock(const JitBlock::LinkData& source,
                                                  const JitBlock* dest)
 {
+  static_cast<CachedInterpreter&>(m_jit).WriteLinkBlock(source, dest);
 }
 
 void CachedInterpreterBlockCache::WriteDestroyBlock(const JitBlock& block)

@@ -179,6 +179,13 @@ if(UNIX AND NOT EMSCRIPTEN)
   )
 endif()
 
+if(EMSCRIPTEN)
+  target_sources(inputcommon PRIVATE
+    ControllerInterface/Web/Web.cpp
+    ControllerInterface/Web/Web.h
+  )
+endif()
+
 if(ENABLE_SDL)
   target_sources(inputcommon PRIVATE
     ControllerInterface/SDL/SDL.cpp

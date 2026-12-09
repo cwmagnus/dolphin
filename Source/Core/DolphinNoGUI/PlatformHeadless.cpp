@@ -6,7 +6,10 @@
 
 #include "Common/Swap.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/SystemTimers.h"
+#include "Core/PowerPC/JitWasm/JitWasm.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
@@ -67,8 +70,15 @@ void PlatformHeadless::MainLoop()
       next_status += std::chrono::seconds(2);
       auto& system = Core::System::GetInstance();
       const PerformanceMetrics& perf = system.GetPerfMetrics();
-      std::fprintf(stdout, "[status] VPS %.1f  FPS %.1f  speed %.0f%%  PC %08x\n", perf.GetVPS(),
-                   perf.GetFPS(), perf.GetSpeed() * 100.0, system.GetPPCState().pc);
+      // Emulated seconds since boot; its rate of change against real time is the actual speed.
+      const double emulated = static_cast<double>(system.GetCoreTiming().GetTicks()) /
+                              system.GetSystemTimers().GetTicksPerSecond();
+      std::fprintf(stdout,
+                   "[status] VPS %.1f  FPS %.1f  speed %.0f%%  emulated %.3fs  instructions %.1fM  "
+                   "PC %08x\n",
+                   perf.GetVPS(), perf.GetFPS(), perf.GetSpeed() * 100.0, emulated,
+                   static_cast<double>(JitWasm::GetExecutedInstructions()) / 1e6,
+                   system.GetPPCState().pc);
       std::fflush(stdout);
     }
 #endif
