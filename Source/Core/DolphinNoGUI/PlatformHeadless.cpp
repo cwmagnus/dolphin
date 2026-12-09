@@ -75,10 +75,17 @@ void PlatformHeadless::MainLoop()
                               system.GetSystemTimers().GetTicksPerSecond();
       std::fprintf(stdout,
                    "[status] VPS %.1f  FPS %.1f  speed %.0f%%  emulated %.3fs  instructions %.1fM  "
-                   "PC %08x\n",
+                   "blocks %.1fM  PC %08x\n",
                    perf.GetVPS(), perf.GetFPS(), perf.GetSpeed() * 100.0, emulated,
                    static_cast<double>(JitWasm::GetExecutedInstructions()) / 1e6,
+                   static_cast<double>(JitWasm::GetExecutedBlocks()) / 1e6,
                    system.GetPPCState().pc);
+      if (JitWasm::GetExecutedBlocks() != 0)
+      {
+        const auto exits = JitWasm::GetExitCounts();
+        std::fprintf(stdout, "[exits] linked %.1fM  map %.1fM  returned %.1fM  dispatcher entries %.1fM\n",
+                     exits[0] / 1e6, exits[1] / 1e6, exits[2] / 1e6, exits[3] / 1e6);
+      }
       std::fflush(stdout);
     }
 #endif

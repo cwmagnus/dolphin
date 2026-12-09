@@ -24,6 +24,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/JitWasm/WasmModuleBuilder.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -79,6 +80,17 @@ void HelperWrite16(PowerPC::MMU* mmu, u32 value, u32 address)
   mmu->Write<u16>(value, address);
 }
 
+// The rare cases of the FP load/store conversions (subnormals).
+u64 HelperConvertToDouble(u32 value)
+{
+  return ConvertToDouble(value);
+}
+
+u32 HelperConvertToSingle(u64 value)
+{
+  return ConvertToSingle(value);
+}
+
 void HelperWrite32(PowerPC::MMU* mmu, u32 value, u32 address)
 {
   mmu->Write<u32>(value, address);
@@ -102,6 +114,11 @@ u32 FunctionPtr(F function)
 // Debug aid: with $DOLPHIN_JITWASM_COUNT set, blocks add their instruction count here on entry
 // (JitWasm::GetExecutedInstructions).
 u64 s_executed_instructions = 0;
+u64 s_executed_blocks = 0;
+// How blocks were left: linked slot, fast block map, back to the dispatcher, exception check.
+std::array<u64, 4> s_exit_counts{};
+// Entries from the dispatcher (RunWasmBlock).
+u64 s_dispatcher_entries = 0;
 bool CountInstructions()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_COUNT") != nullptr;
@@ -142,6 +159,8 @@ public:
     // the Cached Interpreter callback that marks a block as compiled to WebAssembly.
     JitBlock** fast_block_map;
     u32 run_wasm_block_callback;
+    // FEATURE_FLAG_PERFMON: call UpdatePerformanceMonitor at the end of the block.
+    bool perfmon;
   };
 
   explicit BlockCompiler(const Context& context) : c(context), ppc(context.ppc_state)
@@ -159,10 +178,21 @@ public:
     exit_kind = f.AddLocal(ValType::I32);
     exit_cycles = f.AddLocal(ValType::I32);
     exit_link_slot = f.AddLocal(ValType::I32);
+    exit_target = f.AddLocal(ValType::I32);
     entry = f.AddLocal(ValType::I32);
     a = f.AddLocal(ValType::I32);
     b = f.AddLocal(ValType::I32);
     cr = f.AddLocal(ValType::I64);
+    bits0 = f.AddLocal(ValType::I64);
+    bits1 = f.AddLocal(ValType::I64);
+    fa = f.AddLocal(ValType::F64);
+    fb = f.AddLocal(ValType::F64);
+    fr0 = f.AddLocal(ValType::F64);
+    fr1 = f.AddLocal(ValType::F64);
+    fc = f.AddLocal(ValType::F64);
+    slow = f.AddLocal(ValType::I32);
+    type_i_l = module.AddFunctionType({ValType::I32}, {ValType::I64});
+    type_l_i = module.AddFunctionType({ValType::I64}, {ValType::I32});
   }
 
   u32 Import(u32 function_ptr, u32 type)
@@ -248,14 +278,28 @@ public:
 
   // Like CachedInterpreter::EndBlock: continue at npc, account for the cycles, then go to the next
   // block (see EmitExitCode).
-  // `target`: the address npc is known to hold, if it's fixed. Such exits get a link slot that the
-  // block cache points at the target block's function (direct block linking, see WriteLinkBlock).
-  void EndBlock(std::optional<u32> target = std::nullopt)
+  // Leaving the block for the next one: the address to continue at goes in local exit_target.
+  // pc and npc are only written when going back to the dispatcher (see LinkToNextBlock); linked
+  // blocks don't need them. Exits to a fixed address get a link slot that the block cache points
+  // at the target block's function (direct block linking, see WriteLinkBlock).
+  void EndBlockTo(u32 target)
   {
-    f.StoreAbs32Begin();
+    f.I32Const(target);
+    f.LocalSet(exit_target);
+    ExitBlock(ExitKind::Next, AddLinkSlot(target));
+  }
+  void EndBlockToLocal(u32 local)
+  {
+    f.LocalGet(local);
+    f.LocalSet(exit_target);
+    ExitBlock(ExitKind::Next);
+  }
+  // After an Interpreter instruction that set npc.
+  void EndBlockFromNpc()
+  {
     f.LoadAbs32(&ppc.npc);
-    f.StoreAbs32End(&ppc.pc);
-    ExitBlock(ExitKind::Next, target ? AddLinkSlot(*target) : 0);
+    f.LocalSet(exit_target);
+    ExitBlock(ExitKind::Next);
   }
 
   // Returns the address of a new link slot for an exit to `target`.
@@ -275,6 +319,7 @@ public:
   void EmitExitCode()
   {
     FlushGprs(written_gprs);
+    FlushCRs(written_crs);
 
     f.StoreAbs32Begin();
     f.LoadAbs32(&ppc.downcount);
@@ -284,25 +329,33 @@ public:
 
     f.LocalGet(exit_kind);
     f.If();
+    CountExit(3);
     f.I32Const(Ptr(&c.power_pc));
     f.Call(Import(FunctionPtr(&HelperCheckExceptions), type_i));
     f.Return();
     f.End();
 
-    // UpdatePerformanceMonitor only does anything if a performance counter is enabled. It gets the
-    // whole block's counts, also when the block is left early.
-    f.LoadAbs32(&ppc.spr[SPR_MMCR0]);
-    f.LoadAbs32(&ppc.spr[SPR_MMCR1]);
-    f.Emit(Op::I32Or);
-    f.If();
-    f.LocalGet(exit_cycles);
-    f.I32Const(num_load_stores);
-    f.I32Const(num_fp);
-    f.I32Const(Ptr(&ppc));
-    f.Call(Import(FunctionPtr(&PowerPC::UpdatePerformanceMonitor), type_iiii));
-    f.End();
+    // Performance counters: blocks are compiled per FEATURE_FLAG_PERFMON, like Jit64. The monitor
+    // gets the whole block's counts, also when the block is left early.
+    if (c.perfmon)
+    {
+      f.LocalGet(exit_cycles);
+      f.I32Const(num_load_stores);
+      f.I32Const(num_fp);
+      f.I32Const(Ptr(&ppc));
+      f.Call(Import(FunctionPtr(&PowerPC::UpdatePerformanceMonitor), type_iiii));
+    }
 
     LinkToNextBlock();
+
+    // Back to the dispatcher, which continues at pc (and interrupts return to npc).
+    CountExit(2);
+    f.StoreAbs32Begin();
+    f.LocalGet(exit_target);
+    f.StoreAbs32End(&ppc.pc);
+    f.StoreAbs32Begin();
+    f.LocalGet(exit_target);
+    f.StoreAbs32End(&ppc.npc);
   }
 
   // Block linking: instead of returning to CachedInterpreter::Run, which would look the next
@@ -311,6 +364,19 @@ public:
   // WebAssembly; anything else falls through to the return and goes through the dispatcher as
   // usual. Like the native JITs, linked blocks don't check the CPU state: a pause or stop takes
   // effect when the timeslice ends.
+  // Counts an exit of kind `kind` in s_exit_counts (with $DOLPHIN_JITWASM_COUNT).
+  void CountExit(u32 kind)
+  {
+    if (!CountInstructions())
+      return;
+    f.I32Const(0);
+    f.I32Const(0);
+    f.Load(Op::I64Load, Ptr(&s_exit_counts[kind]), 3);
+    f.I64Const(1);
+    f.Emit(Op::I64Add);
+    f.Store(Op::I64Store, Ptr(&s_exit_counts[kind]), 3);
+  }
+
   void LinkToNextBlock()
   {
     if (!c.fast_block_map)
@@ -329,13 +395,14 @@ public:
       f.Load(Op::I32Load, 0, 2);
       f.LocalTee(entry);
       f.If();
+      CountExit(0);
       f.LocalGet(entry);
       f.ReturnCallIndirect(type_v);
       f.End();
       f.End();
 
-      // block = fast_block_map[(pc >> 2) & MASK]
-      f.LoadAbs32(&ppc.pc);
+      // block = fast_block_map[(target >> 2) & MASK]
+      f.LocalGet(exit_target);
       f.I32Const(2);
       f.Emit(Op::I32ShrU);
       f.I32Const(JitBaseBlockCache::FAST_BLOCK_MAP_FALLBACK_MASK);
@@ -346,10 +413,10 @@ public:
       f.LocalTee(entry);
       f.If();
       {
-        // block->effectiveAddress == pc && block->feature_flags == ppc.feature_flags
+        // block->effectiveAddress == target && block->feature_flags == ppc.feature_flags
         f.LocalGet(entry);
         f.Load(Op::I32Load, offsetof(JitBlockData, effectiveAddress), 2);
-        f.LoadAbs32(&ppc.pc);
+        f.LocalGet(exit_target);
         f.Emit(Op::I32Eq);
         f.LocalGet(entry);
         f.Load(Op::I32Load, offsetof(JitBlockData, feature_flags), 2);
@@ -368,6 +435,7 @@ public:
           f.If();
           {
             // Tail call the function stored in RunWasmBlockOperands, right after the callback.
+            CountExit(1);
             f.LocalGet(entry);
             f.Load(Op::I32Load, 4, 2);
             f.ReturnCallIndirect(type_v);
@@ -446,9 +514,159 @@ public:
     f.Emit(Op::I64Shl);
     f.Emit(Op::I64Or);
     f.LocalSet(cr);
+    StoreCRField(0, cr);
+  }
+
+  // CR fields are cached in i64 locals like GPRs (see LoadGpr), using the analyzer's crIn/crOut.
+  void PushCRField(u32 field)
+  {
+    if (cached_crs[field])
+    {
+      f.LocalGet(cr_locals[field]);
+      return;
+    }
     f.I32Const(0);
+    f.Load(Op::I64Load, Ptr(&ppc.cr.fields[field]), 3);
+  }
+
+  // Stores the i64 local `local` to a CR field.
+  void StoreCRField(u32 field, u32 local)
+  {
+    if (cached_crs[field])
+    {
+      f.LocalGet(local);
+      f.LocalSet(cr_locals[field]);
+      written_crs[field] = true;
+      return;
+    }
+    f.I32Const(0);
+    f.LocalGet(local);
+    f.Store(Op::I64Store, Ptr(&ppc.cr.fields[field]), 3);
+  }
+
+  void FlushCRs(BitSet8 fields)
+  {
+    for (const int field : fields & cached_crs)
+    {
+      f.I32Const(0);
+      f.LocalGet(cr_locals[field]);
+      f.Store(Op::I64Store, Ptr(&ppc.cr.fields[field]), 3);
+    }
+  }
+
+  void ReloadCRs(BitSet8 fields)
+  {
+    for (const int field : fields & cached_crs)
+    {
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&ppc.cr.fields[field]), 3);
+      f.LocalSet(cr_locals[field]);
+    }
+  }
+
+  // Pushes the 4-bit PowerPC value of a CR field, like ConditionRegister::GetField.
+  void PushCRField4(u32 field)
+  {
+    PushCRField(field);
+    f.LocalSet(cr);
+    // LT and SO
+    static_assert(PowerPC::CR_EMU_LT_BIT - PowerPC::CR_EMU_SO_BIT ==
+                  PowerPC::CR_LT_BIT - PowerPC::CR_SO_BIT);
     f.LocalGet(cr);
-    f.Store(Op::I64Store, Ptr(&ppc.cr.fields[0]), 3);
+    f.I64Const(PowerPC::CR_EMU_SO_BIT);
+    f.Emit(Op::I64ShrU);
+    f.Emit(Op::I32WrapI64);
+    f.I32Const(PowerPC::CR_LT | PowerPC::CR_SO);
+    f.Emit(Op::I32And);
+    // EQ
+    f.LocalGet(cr);
+    f.Emit(Op::I32WrapI64);
+    f.Emit(Op::I32Eqz);
+    f.I32Const(PowerPC::CR_EQ_BIT);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+    // GT
+    f.LocalGet(cr);
+    f.I64Const(0);
+    f.Emit(Op::I64GtS);
+    f.I32Const(PowerPC::CR_GT_BIT);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+  }
+
+  // Sets a CR field from the 4-bit PowerPC value on the stack, like ConditionRegister::SetField.
+  void SetCRField4(u32 field)
+  {
+    f.I32Const(3);
+    f.Emit(Op::I32Shl);
+    f.Load(Op::I64Load, Ptr(PowerPC::ConditionRegister::s_crTable.data()), 3);
+    f.LocalSet(cr);
+    StoreCRField(field, cr);
+  }
+
+  // crand, crandc, creqv, crnand, crnor, cror, crorc, crxor (by subop10), like the Interpreter:
+  // GetBit of both inputs, then SetBit.
+  bool EmitCRLogical(UGeckoInstruction inst)
+  {
+    bool invert_b = false, invert_result = false;
+    u8 combine = Op::I32And;
+    switch (inst.SUBOP10)
+    {
+    case 257:  // crand
+      break;
+    case 129:  // crandc
+      invert_b = true;
+      break;
+    case 289:  // creqv
+      combine = Op::I32Xor;
+      invert_result = true;
+      break;
+    case 225:  // crnand
+      invert_result = true;
+      break;
+    case 33:  // crnor
+      combine = Op::I32Or;
+      invert_result = true;
+      break;
+    case 449:  // cror
+      combine = Op::I32Or;
+      break;
+    case 417:  // crorc
+      combine = Op::I32Or;
+      invert_b = true;
+      break;
+    case 193:  // crxor
+      combine = Op::I32Xor;
+      break;
+    default:
+      return false;
+    }
+    LoadCRBit(inst.CRBA);
+    LoadCRBit(inst.CRBB);
+    if (invert_b)
+    {
+      f.I32Const(1);
+      f.Emit(Op::I32Xor);
+    }
+    f.Emit(combine);
+    if (invert_result)
+    {
+      f.I32Const(1);
+      f.Emit(Op::I32Xor);
+    }
+    f.LocalSet(value);
+
+    // field = (field & ~mask) | (result << (3 - (bit & 3)))
+    const u32 shift = 3 - (inst.CRBD & 3);
+    PushCRField4(inst.CRBD >> 2);
+    f.I32Const(~(1u << shift));
+    f.Emit(Op::I32And);
+    f.LocalGet(value);
+    f.I32Const(static_cast<s32>(shift));
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+    SetCRField4(inst.CRBD >> 2);
+    return true;
   }
 
   // Pushes XER[SO] (0 or 1).
@@ -463,8 +681,7 @@ public:
   // Pushes CR bit `bit` (0 or 1); see ConditionRegister::GetBit.
   void LoadCRBit(u32 bit)
   {
-    f.I32Const(0);
-    f.Load(Op::I64Load, Ptr(&ppc.cr.fields[bit >> 2]), 3);
+    PushCRField(bit >> 2);
     switch (bit & 3)
     {
     case 0:  // LT
@@ -512,10 +729,10 @@ public:
     f.I32Const(3);
     f.Emit(Op::I32Shl);
     f.LocalSet(value);
-    f.I32Const(0);
     f.LocalGet(value);
     f.Load(Op::I64Load, Ptr(PowerPC::ConditionRegister::s_crTable.data()), 3);
-    f.Store(Op::I64Store, Ptr(&ppc.cr.fields[field]), 3);
+    f.LocalSet(cr);
+    StoreCRField(field, cr);
   }
 
   // Stores local `value` to rD (and CR0 if rc).
@@ -535,6 +752,7 @@ public:
     // analyzer lists.
     const bool all_registers = UsesRegisterRange(op.inst);
     FlushGprs(all_registers ? written_gprs : written_gprs & (op.regsIn | op.regsOut));
+    FlushCRs(written_crs & (op.crIn | op.crOut));
 
     // The Interpreter function takes the instruction by reference (wasm32 passes the union
     // indirectly), so point it at a copy that lives as long as the generated function.
@@ -544,6 +762,7 @@ public:
     f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
 
     ReloadGprs(all_registers ? cached_gprs : op.regsOut);
+    ReloadCRs(op.crOut);
   }
 
   // lmw, stmw, lswi, lswx, stswi, stswx.
@@ -939,15 +1158,135 @@ public:
     f.LocalSet(ea);
   }
 
-  // Taken-branch tail: set LR if linking, set npc and leave the block.
-  void BranchTaken(const PPCAnalyst::CodeOp& op, bool link)
+  // Calls HelperIdle for an idle loop (a branch back to the start of the block), if the branch
+  // target in local `value` (or `fixed_target`) is the block's start.
+  void EmitIdle(const PPCAnalyst::CodeOp& op, u32 block_start, std::optional<u32> fixed_target)
   {
-    if (link)
-      StoreConst(&ppc.spr[SPR_LR], op.address + 4);
-    // npc must be in local `value`.
-    f.StoreAbs32Begin();
+    if (op.branchAction != PPCAnalyst::BranchAction::IdleLoop)
+      return;
+    if (fixed_target)
+    {
+      if (*fixed_target != block_start)
+        return;
+      f.I32Const(Ptr(&c.core_timing));
+      f.Call(Import(FunctionPtr(&HelperIdle), type_i));
+      return;
+    }
     f.LocalGet(value);
-    f.StoreAbs32End(&ppc.npc);
+    f.I32Const(block_start);
+    f.Emit(Op::I32Eq);
+    f.If();
+    f.I32Const(Ptr(&c.core_timing));
+    f.Call(Import(FunctionPtr(&HelperIdle), type_i));
+    f.End();
+  }
+
+  // mtmsr ends the block. Inline when it's in supervisor mode, leaves the address translation
+  // (feature flags), FE0 and FE1 alone, and no exception is pending (the Interpreter's mtmsr
+  // would take it right away): then it only writes MSR, and the block links to the next
+  // instruction. Otherwise the Interpreter runs it.
+  void EmitMtmsr(const PPCAnalyst::CodeOp& op)
+  {
+    UReg_MSR pr{};
+    pr.PR = 1;
+    UReg_MSR side_effects{};
+    side_effects.DR = 1;
+    side_effects.IR = 1;
+    side_effects.FE0 = 1;
+    side_effects.FE1 = 1;
+
+    LoadGpr(op.inst.RS);
+    f.LocalSet(value);
+    f.LoadAbs32(&ppc.msr.Hex);
+    f.LocalTee(a);
+    f.I32Const(pr.Hex);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    f.LocalGet(a);
+    f.LocalGet(value);
+    f.Emit(Op::I32Xor);
+    f.I32Const(side_effects.Hex);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.LoadAbs32(&ppc.Exceptions);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.If();
+    {
+      f.StoreAbs32Begin();
+      f.LocalGet(value);
+      f.StoreAbs32End(&ppc.msr.Hex);
+      EndBlockTo(op.address + 4);
+    }
+    f.Else();
+    {
+      StoreConst(&ppc.pc, op.address);
+      StoreConst(&ppc.npc, op.address + 4);
+      EmitInterpreterCall(op);
+      EndBlockFromNpc();
+    }
+    f.End();
+  }
+
+  // b, bc, bclr and bcctr: leave the block directly if the branch is taken (with the target in a
+  // local, without going through pc and npc). Returns false for other instructions.
+  // `unconditional` is set for b, after which nothing in the block runs. `next_address` is the
+  // address of the next instruction compiled in the block, if any: when the analyzer follows a
+  // branch (OPTION_BRANCH_FOLLOW), the block goes on with the branch target, and the branch only
+  // sets LR.
+  bool EmitBranch(const PPCAnalyst::CodeOp& op, u32 block_start, std::optional<u32> next_address,
+                  bool& unconditional)
+  {
+    const UGeckoInstruction inst = op.inst;
+    unconditional = false;
+    if (inst.OPCD == 18 || inst.OPCD == 16)
+    {
+      const u32 target = *FixedBranchTarget(op);
+      const bool link = inst.LK;
+      const bool always = inst.OPCD == 18 || ((inst.BO & BO_DONT_DECREMENT_FLAG) != 0 &&
+                                              (inst.BO & BO_DONT_CHECK_CONDITION) != 0);
+      if (always && next_address == target && op.branchAction != PPCAnalyst::BranchAction::IdleLoop)
+      {
+        if (link)
+          StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+        return true;
+      }
+      if (inst.OPCD == 18)
+      {
+        unconditional = true;
+      }
+      else
+      {
+        BranchCondition(inst.BO, inst.BI, true);
+        f.If();
+      }
+      if (link)
+        StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+      EmitIdle(op, block_start, target);
+      EndBlockTo(target);
+      if (inst.OPCD == 16)
+        f.End();
+      return true;
+    }
+    if (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528))
+    {
+      const bool is_lr = inst.SUBOP10 == 16;
+      // The target is read before LR is updated.
+      f.LoadAbs32(&ppc.spr[is_lr ? SPR_LR : SPR_CTR]);
+      f.I32Const(~3);
+      f.Emit(Op::I32And);
+      f.LocalSet(value);
+      BranchCondition(inst.BO_2, inst.BI_2, is_lr);
+      f.If();
+      if (inst.LK_3)
+        StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+      EmitIdle(op, block_start, std::nullopt);
+      EndBlockToLocal(value);
+      f.End();
+      return true;
+    }
+    return false;
   }
 
   // Pushes the condition of a conditional branch (1 = taken). Decrements CTR if needed.
@@ -981,9 +1320,1021 @@ public:
       f.I32Const(1);
   }
 
+  // ---- Floating point ---------------------------------------------------------------------
+  //
+  // Fast paths for the common cases. Anything unusual runs the Interpreter's implementation of
+  // the instruction instead, which is exact: NaN results (NaN propagation), results the FPSCR[NI]
+  // flush would touch, division by zero (FPSCR[ZX]), quantized types, and unaligned or unmapped
+  // memory. Like Dolphin's native JITs, the fast paths don't maintain FPRF or the inexact and
+  // FI/FR bits of FPSCR. Rounding is always to nearest (WebAssembly has no rounding modes, which
+  // is also all the Interpreter can do here).
+
+  static constexpr u64 DOUBLE_SIGN = 0x8000'0000'0000'0000;
+  // The smallest normal single and double as doubles (bits).
+  static constexpr u64 SINGLE_MIN_NORMAL = 0x3810'0000'0000'0000;
+  static constexpr u64 DOUBLE_MIN_NORMAL = 0x0010'0000'0000'0000;
+
+  u32 PSAddress(u32 r, u32 lane) const { return Ptr(&ppc.ps[r]) + 8 * lane; }
+  void LoadPS(u32 r, u32 lane)
+  {
+    f.I32Const(0);
+    f.Load(Op::F64Load, PSAddress(r, lane), 3);
+  }
+  void LoadPSBits(u32 r, u32 lane)
+  {
+    f.I32Const(0);
+    f.Load(Op::I64Load, PSAddress(r, lane), 3);
+  }
+  // Stores the i64 local `bits` to a register half.
+  void StorePSBits(u32 r, u32 lane, u32 bits)
+  {
+    f.I32Const(0);
+    f.LocalGet(bits);
+    f.Store(Op::I64Store, PSAddress(r, lane), 3);
+  }
+  // Stores the f64 local `value` to a register half.
+  void StorePS(u32 r, u32 lane, u32 value)
+  {
+    f.I32Const(0);
+    f.LocalGet(value);
+    f.Store(Op::F64Store, PSAddress(r, lane), 3);
+  }
+
+  // Pushes 1 if the f64 local is a NaN.
+  void PushIsNaN(u32 local)
+  {
+    f.LocalGet(local);
+    f.LocalGet(local);
+    f.Emit(Op::F64Ne);
+  }
+  // Pushes 1 if 0 < |x| < bound, with bound given as the bits of a positive double.
+  void PushIsTiny(u32 local, u64 bound)
+  {
+    f.LocalGet(local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.I64Const(1);
+    f.Emit(Op::I64Sub);
+    f.I64Const(static_cast<s64>(bound - 1));
+    f.Emit(Op::I64LtU);
+  }
+  // Pushes 1 if the f64 local is +-0.
+  void PushIsZero(u32 local)
+  {
+    f.LocalGet(local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.Emit(Op::I64Eqz);
+  }
+  void RoundToSingle(u32 local)
+  {
+    f.LocalGet(local);
+    f.Emit(Op::F32DemoteF64);
+    f.Emit(Op::F64PromoteF32);
+    f.LocalSet(local);
+  }
+  // Force25Bit (frC of single multiplies) on the f64 local, in place. Pushes 1 if the value was a
+  // double subnormal, which Force25Bit rounds differently (left to the Interpreter).
+  void Force25Bit(u32 local)
+  {
+    f.LocalGet(local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.LocalTee(bits0);
+    f.I64Const(static_cast<s64>(0xFFFF'FFFF'F800'0000));
+    f.Emit(Op::I64And);
+    f.LocalGet(bits0);
+    f.I64Const(0x800'0000);
+    f.Emit(Op::I64And);
+    f.Emit(Op::I64Add);
+    f.Emit(Op::F64ReinterpretI64);
+    f.LocalSet(local);
+    // Subnormal: exponent 0, fraction != 0.
+    f.LocalGet(bits0);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.I64Const(1);
+    f.Emit(Op::I64Sub);
+    f.I64Const(static_cast<s64>(DOUBLE_MIN_NORMAL - 1));
+    f.Emit(Op::I64LtU);
+  }
+
+  // The slow-path condition is on the stack: runs the Interpreter if it's set, `fast` otherwise.
+  template <typename Fast>
+  void FastOrInterpreter(const PPCAnalyst::CodeOp& op, Fast fast)
+  {
+    f.If();
+    EmitInterpreterCall(op);
+    f.Else();
+    fast();
+    f.End();
+  }
+
+  enum class FPArith
+  {
+    Add,
+    Sub,
+    Mul,
+    Div,
+  };
+
+  // result = a (op) b for f64 locals; pushes the slow-path condition. Single results are rounded.
+  void FPArithmetic(FPArith arith, u32 a_local, u32 b_local, u32 result, bool single)
+  {
+    f.LocalGet(a_local);
+    f.LocalGet(b_local);
+    switch (arith)
+    {
+    case FPArith::Add:
+      f.Emit(Op::F64Add);
+      break;
+    case FPArith::Sub:
+      f.Emit(Op::F64Sub);
+      break;
+    case FPArith::Mul:
+      f.Emit(Op::F64Mul);
+      break;
+    case FPArith::Div:
+      f.Emit(Op::F64Div);
+      break;
+    }
+    f.LocalSet(result);
+    PushIsNaN(result);
+    PushIsTiny(result, single ? SINGLE_MIN_NORMAL : DOUBLE_MIN_NORMAL);
+    f.Emit(Op::I32Or);
+    if (arith == FPArith::Div)
+    {
+      PushIsZero(b_local);
+      f.Emit(Op::I32Or);
+    }
+    if (single)
+      RoundToSingle(result);
+  }
+
+  // Sets CR field `crf` and FPSCR[FPCC] from comparing f64 locals a and b (neither a NaN), like
+  // Helper_FloatCompareOrdered/Unordered.
+  void FPCompare(u32 crf, u32 a_local, u32 b_local)
+  {
+    // value = a < b ? FL : a > b ? FG : FE
+    f.I32Const(static_cast<u32>(FPCC::FL));
+    f.I32Const(static_cast<u32>(FPCC::FG));
+    f.I32Const(static_cast<u32>(FPCC::FE));
+    f.LocalGet(a_local);
+    f.LocalGet(b_local);
+    f.Emit(Op::F64Gt);
+    f.Emit(Op::Select);
+    f.LocalGet(a_local);
+    f.LocalGet(b_local);
+    f.Emit(Op::F64Lt);
+    f.Emit(Op::Select);
+    f.LocalSet(value);
+
+    f.LocalGet(value);
+    f.I32Const(3);
+    f.Emit(Op::I32Shl);
+    f.Load(Op::I64Load, Ptr(PowerPC::ConditionRegister::s_crTable.data()), 3);
+    f.LocalSet(bits1);
+    StoreCRField(crf, bits1);
+
+    // FPCC is FPSCR bits 12-15 (the low bits of FPRF).
+    f.StoreAbs32Begin();
+    f.LoadAbs32(&ppc.fpscr.Hex);
+    f.I32Const(~(0xFu << 12));
+    f.Emit(Op::I32And);
+    f.LocalGet(value);
+    f.I32Const(12);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+    f.StoreAbs32End(&ppc.fpscr.Hex);
+  }
+
+  // ConvertToDouble: the u32 in local `value` to the i64 local `result` (lfs, psq_l floats).
+  void ConvertToDouble(u32 result)
+  {
+    // Subnormals take the Interpreter's helper.
+    f.LocalGet(value);
+    f.I32Const(0x7FFF'FFFF);
+    f.Emit(Op::I32And);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    f.I32Const(0x7F'FFFF);
+    f.Emit(Op::I32LtU);
+    f.If();
+    f.LocalGet(value);
+    f.Call(Import(FunctionPtr(&HelperConvertToDouble), type_i_l));
+    f.LocalSet(result);
+    f.Else();
+    // ((x & 0xC0000000) << 32) | (y ? 7 << 59 : 0) | ((x & 0x3FFFFFFF) << 29), where y is the
+    // inverted top exponent bit for normal numbers and the top exponent bit for 0, inf and NaN.
+    f.LocalGet(value);
+    f.I32Const(static_cast<s32>(0xC000'0000));
+    f.Emit(Op::I32And);
+    f.Emit(Op::I64ExtendI32U);
+    f.I64Const(32);
+    f.Emit(Op::I64Shl);
+    f.I64Const(static_cast<s64>(0x3800'0000'0000'0000));
+    f.I64Const(0);
+    // y = (exponent >> 7) ^ (exponent is neither 0 nor 255)
+    f.LocalGet(value);
+    f.I32Const(30);
+    f.Emit(Op::I32ShrU);
+    f.I32Const(1);
+    f.Emit(Op::I32And);
+    f.LocalGet(value);
+    f.I32Const(23);
+    f.Emit(Op::I32ShrU);
+    f.I32Const(0xFF);
+    f.Emit(Op::I32And);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    f.I32Const(254);
+    f.Emit(Op::I32LtU);
+    f.Emit(Op::I32Xor);
+    f.Emit(Op::Select);
+    f.Emit(Op::I64Or);
+    f.LocalGet(value);
+    f.I32Const(0x3FFF'FFFF);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I64ExtendI32U);
+    f.I64Const(29);
+    f.Emit(Op::I64Shl);
+    f.Emit(Op::I64Or);
+    f.LocalSet(result);
+    f.End();
+  }
+
+  // ConvertToSingle (stfs) or ConvertToSingleFTZ (psq_st floats): the i64 local `bits` to the
+  // u32 local `value`.
+  void ConvertToSingle(u32 bits, bool flush_to_zero)
+  {
+    // exponent > 896 || (x & ~sign) == 0: plain truncation.
+    f.LocalGet(bits);
+    f.I64Const(52);
+    f.Emit(Op::I64ShrU);
+    f.I64Const(0x7FF);
+    f.Emit(Op::I64And);
+    f.I64Const(896);
+    f.Emit(Op::I64GtU);
+    f.LocalGet(bits);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.Emit(Op::I64Eqz);
+    f.Emit(Op::I32Or);
+    f.If();
+    {
+      f.LocalGet(bits);
+      f.I64Const(32);
+      f.Emit(Op::I64ShrU);
+      f.I64Const(0xC000'0000);
+      f.Emit(Op::I64And);
+      f.LocalGet(bits);
+      f.I64Const(29);
+      f.Emit(Op::I64ShrU);
+      f.I64Const(0x3FFF'FFFF);
+      f.Emit(Op::I64And);
+      f.Emit(Op::I64Or);
+      f.Emit(Op::I32WrapI64);
+      f.LocalSet(value);
+    }
+    f.Else();
+    if (flush_to_zero)
+    {
+      // The sign only.
+      f.LocalGet(bits);
+      f.I64Const(32);
+      f.Emit(Op::I64ShrU);
+      f.Emit(Op::I32WrapI64);
+      f.I32Const(static_cast<s32>(0x8000'0000));
+      f.Emit(Op::I32And);
+      f.LocalSet(value);
+    }
+    else
+    {
+      f.LocalGet(bits);
+      f.Call(Import(FunctionPtr(&HelperConvertToSingle), type_l_i));
+      f.LocalSet(value);
+    }
+    f.End();
+  }
+
+  // Loads the big-endian u32 at local `a` + offset into local `value`.
+  void LoadHost32(u32 offset)
+  {
+    f.LocalGet(a);
+    f.Load(Op::I32Load, offset, 0);
+    f.LocalSet(value);
+    ByteSwap32(value);
+    f.LocalSet(value);
+  }
+  // Stores local `value` big-endian at local `a` + offset.
+  void StoreHost32(u32 offset)
+  {
+    f.LocalGet(a);
+    ByteSwap32(value);
+    f.Store(Op::I32Store, offset, 0);
+  }
+
+  // An FP / paired single memory access at local ea: runs `fast` (with the host address in local
+  // a) if `extra_check` (pushing an i32 condition, or nullptr) passes and the access is aligned
+  // and within one BAT page, and the Interpreter otherwise.
+  template <typename Fast>
+  void FPMemoryAccess(const PPCAnalyst::CodeOp& op, u32 size,
+                      const std::function<void()>& extra_check, Fast fast)
+  {
+    f.Block();
+    f.LocalGet(ea);
+    f.I32Const(3);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    if (size > 4)
+    {
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+      f.Emit(Op::I32And);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - size);
+      f.Emit(Op::I32LeU);
+      f.Emit(Op::I32And);
+    }
+    if (extra_check)
+    {
+      extra_check();
+      f.Emit(Op::I32And);
+    }
+    f.If();
+    {
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+      f.LocalTee(entry);
+      f.If();
+      {
+        f.LocalGet(entry);
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Add);
+        f.LocalSet(a);
+        fast();
+        f.Br(2);
+      }
+      f.End();
+    }
+    f.End();
+    EmitInterpreterCall(op);
+    f.End();
+  }
+
+  // lfs, lfsu, lfd, lfdu and the indexed forms. The effective address is computed already.
+  void EmitFPLoad(const PPCAnalyst::CodeOp& op, bool double_precision, bool update)
+  {
+    const u32 fd = op.inst.FD;
+    FPMemoryAccess(op, double_precision ? 8 : 4, nullptr, [&] {
+      if (double_precision)
+      {
+        LoadHost32(0);
+        f.LocalGet(value);
+        f.Emit(Op::I64ExtendI32U);
+        f.I64Const(32);
+        f.Emit(Op::I64Shl);
+        LoadHost32(4);
+        f.LocalGet(value);
+        f.Emit(Op::I64ExtendI32U);
+        f.Emit(Op::I64Or);
+        f.LocalSet(bits0);
+        StorePSBits(fd, 0, bits0);
+      }
+      else
+      {
+        LoadHost32(0);
+        ConvertToDouble(bits0);
+        StorePSBits(fd, 0, bits0);
+        StorePSBits(fd, 1, bits0);
+      }
+      if (update)
+        StoreGprFromLocal(op.inst.RA, ea);
+    });
+  }
+
+  // stfs, stfsu, stfd, stfdu, the indexed forms, and stfiwx (`integer`).
+  void EmitFPStore(const PPCAnalyst::CodeOp& op, bool double_precision, bool update, bool integer)
+  {
+    const u32 fs = op.inst.FS;
+    FPMemoryAccess(op, double_precision ? 8 : 4, nullptr, [&] {
+      LoadPSBits(fs, 0);
+      f.LocalSet(bits0);
+      if (double_precision)
+      {
+        f.LocalGet(bits0);
+        f.I64Const(32);
+        f.Emit(Op::I64ShrU);
+        f.Emit(Op::I32WrapI64);
+        f.LocalSet(value);
+        StoreHost32(0);
+        f.LocalGet(bits0);
+        f.Emit(Op::I32WrapI64);
+        f.LocalSet(value);
+        StoreHost32(4);
+      }
+      else
+      {
+        if (integer)
+        {
+          f.LocalGet(bits0);
+          f.Emit(Op::I32WrapI64);
+          f.LocalSet(value);
+        }
+        else
+        {
+          ConvertToSingle(bits0, false);
+        }
+        StoreHost32(0);
+      }
+      if (update)
+        StoreGprFromLocal(op.inst.RA, ea);
+    });
+  }
+
+  // Pushes 1 if paired single loads and stores are enabled (HID2[LSQE]) and GQR `gqr` has the
+  // float type for loads (type_shift 16) or stores (type_shift 0).
+  void PushFloatQuantization(u32 gqr, u32 type_shift)
+  {
+    f.LoadAbs32(&ppc.spr[SPR_HID2]);
+    f.I32Const(31);
+    f.Emit(Op::I32ShrU);
+    f.LoadAbs32(&ppc.spr[SPR_GQR0 + gqr]);
+    f.I32Const(7 << type_shift);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+  }
+
+  // psq_l, psq_lu, psq_st, psq_stu with float quantization (other types use the Interpreter).
+  void EmitPairedLoadStore(const PPCAnalyst::CodeOp& op, bool store, bool update)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const bool single = inst.W != 0;
+    const u32 fr = inst.RS;
+    FPMemoryAccess(
+        op, single ? 4 : 8, [&] { PushFloatQuantization(inst.I, store ? 0 : 16); },
+        [&] {
+          if (store)
+          {
+            LoadPSBits(fr, 0);
+            f.LocalSet(bits0);
+            ConvertToSingle(bits0, true);
+            StoreHost32(0);
+            if (!single)
+            {
+              LoadPSBits(fr, 1);
+              f.LocalSet(bits0);
+              ConvertToSingle(bits0, true);
+              StoreHost32(4);
+            }
+          }
+          else
+          {
+            LoadHost32(0);
+            ConvertToDouble(bits0);
+            if (single)
+            {
+              f.I64Const(static_cast<s64>(0x3FF0'0000'0000'0000));  // 1.0
+              f.LocalSet(bits1);
+            }
+            else
+            {
+              LoadHost32(4);
+              ConvertToDouble(bits1);
+            }
+            StorePSBits(fr, 0, bits0);
+            StorePSBits(fr, 1, bits1);
+          }
+          if (update)
+            StoreGprFromLocal(inst.RA, ea);
+        });
+  }
+
+  // Scalar arithmetic: fadd(s), fsub(s), fmul(s), fdiv(s).
+  void EmitScalarArithmetic(const PPCAnalyst::CodeOp& op, FPArith arith, bool single)
+  {
+    const UGeckoInstruction inst = op.inst;
+    LoadPS(inst.FA, 0);
+    f.LocalSet(fa);
+    LoadPS(arith == FPArith::Mul ? inst.FC : inst.FB, 0);
+    f.LocalSet(fb);
+    if (arith == FPArith::Mul && single)
+    {
+      Force25Bit(fb);
+      f.LocalSet(value);
+    }
+    FPArithmetic(arith, fa, fb, fr0, single);
+    if (arith == FPArith::Mul && single)
+    {
+      f.LocalGet(value);
+      f.Emit(Op::I32Or);
+    }
+    FastOrInterpreter(op, [&] {
+      StorePS(inst.FD, 0, fr0);
+      if (single)
+        StorePS(inst.FD, 1, fr0);
+    });
+  }
+
+  // Paired arithmetic: ps_add, ps_sub, ps_mul, ps_div, ps_muls0, ps_muls1. `c_lane` selects the
+  // frC lane both lanes multiply by (ps_muls0/1), or -1 for lane by lane.
+  void EmitPairedArithmetic(const PPCAnalyst::CodeOp& op, FPArith arith, int c_lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const u32 b_reg = arith == FPArith::Mul ? inst.FC : inst.FB;
+    for (u32 lane = 0; lane < 2; lane++)
+    {
+      LoadPS(inst.FA, lane);
+      f.LocalSet(fa);
+      LoadPS(b_reg, c_lane >= 0 ? static_cast<u32>(c_lane) : lane);
+      f.LocalSet(fb);
+      if (arith == FPArith::Mul)
+        Force25Bit(fb);
+      FPArithmetic(arith, fa, fb, lane == 0 ? fr0 : fr1, true);
+      if (arith == FPArith::Mul)
+        f.Emit(Op::I32Or);
+      if (lane == 1)
+        f.Emit(Op::I32Or);
+    }
+    FastOrInterpreter(op, [&] {
+      StorePS(inst.FD, 0, fr0);
+      StorePS(inst.FD, 1, fr1);
+    });
+  }
+
+  // ps_sum0 / ps_sum1: one lane a.ps0 + b.ps1, the other frC's lane, both rounded to single.
+  void EmitPairedSum(const PPCAnalyst::CodeOp& op, u32 sum_lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const u32 sum = sum_lane == 0 ? fr0 : fr1;
+    const u32 other = sum_lane == 0 ? fr1 : fr0;
+    LoadPS(inst.FA, 0);
+    f.LocalSet(fa);
+    LoadPS(inst.FB, 1);
+    f.LocalSet(fb);
+    FPArithmetic(FPArith::Add, fa, fb, sum, true);
+    LoadPS(inst.FC, 1 - sum_lane);
+    f.LocalSet(other);
+    PushIsTiny(other, SINGLE_MIN_NORMAL);
+    f.Emit(Op::I32Or);
+    RoundToSingle(other);
+    FastOrInterpreter(op, [&] {
+      StorePS(inst.FD, 0, fr0);
+      StorePS(inst.FD, 1, fr1);
+    });
+  }
+
+  // Fused multiply-add: result = (a * c) +- b, rounded once (negated if `negate`), like
+  // NI_madd_msub. ORs the slow-path condition into local `slow`. The fast path needs the product
+  // to be exact in double precision: frA has at most 27 significant bits (always true for
+  // singles), and frC at most 26 (single precision rounds it to that with Force25Bit). Then one
+  // addition rounds like the FMA. Products that underflow, NaN or subnormal results and, for
+  // single precision, exact rounding ties (where NI_madd_msub corrects the rounding direction)
+  // are left to the Interpreter.
+  void FPMultiplyAdd(u32 a_local, u32 c_local, u32 b_local, bool sub, bool negate, bool single,
+                     u32 result)
+  {
+    if (single)
+    {
+      Force25Bit(c_local);
+    }
+    else
+    {
+      f.LocalGet(c_local);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(0x7FF'FFFF);
+      f.Emit(Op::I64And);
+      f.I64Const(0);
+      f.Emit(Op::I64Ne);
+    }
+    f.LocalGet(a_local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(0x3FF'FFFF);
+    f.Emit(Op::I64And);
+    f.I64Const(0);
+    f.Emit(Op::I64Ne);
+    f.Emit(Op::I32Or);
+
+    // The product, and whether it underflowed (tiny, or zero although neither factor is).
+    f.LocalGet(a_local);
+    f.LocalGet(c_local);
+    f.Emit(Op::F64Mul);
+    f.LocalSet(result);
+    PushIsTiny(result, DOUBLE_MIN_NORMAL);
+    f.Emit(Op::I32Or);
+    PushIsZero(result);
+    PushIsZero(a_local);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    PushIsZero(c_local);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Or);
+
+    f.LocalGet(result);
+    f.LocalGet(b_local);
+    f.Emit(sub ? Op::F64Sub : Op::F64Add);
+    f.LocalSet(result);
+    PushIsNaN(result);
+    f.Emit(Op::I32Or);
+    if (single)
+    {
+      // (bits & 0x1FFFFFFF) == 0x10000000: a tie when rounding to single precision.
+      f.LocalGet(result);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(0x1FFF'FFFF);
+      f.Emit(Op::I64And);
+      f.I64Const(0x1000'0000);
+      f.Emit(Op::I64Eq);
+      f.Emit(Op::I32Or);
+    }
+    PushIsTiny(result, single ? SINGLE_MIN_NORMAL : DOUBLE_MIN_NORMAL);
+    f.Emit(Op::I32Or);
+    f.LocalGet(slow);
+    f.Emit(Op::I32Or);
+    f.LocalSet(slow);
+
+    if (single)
+      RoundToSingle(result);
+    if (negate)
+    {
+      f.LocalGet(result);
+      f.Emit(Op::F64Neg);
+      f.LocalSet(result);
+    }
+  }
+
+  // fmadd(s), fmsub(s), fnmadd(s), fnmsub(s) (subop5 28-31).
+  void EmitScalarMultiplyAdd(const PPCAnalyst::CodeOp& op, bool single)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const bool sub = (inst.SUBOP5 & 1) == 0;
+    const bool negate = (inst.SUBOP5 & 2) != 0;
+    f.I32Const(0);
+    f.LocalSet(slow);
+    LoadPS(inst.FA, 0);
+    f.LocalSet(fa);
+    LoadPS(inst.FC, 0);
+    f.LocalSet(fc);
+    LoadPS(inst.FB, 0);
+    f.LocalSet(fb);
+    FPMultiplyAdd(fa, fc, fb, sub, negate, single, fr0);
+    f.LocalGet(slow);
+    FastOrInterpreter(op, [&] {
+      StorePS(inst.FD, 0, fr0);
+      if (single)
+        StorePS(inst.FD, 1, fr0);
+    });
+  }
+
+  // ps_madd, ps_msub, ps_nmadd, ps_nmsub, and ps_madds0/1 (`c_lane` 0 or 1: both lanes multiply
+  // by that lane of frC; -1: lane by lane).
+  void EmitPairedMultiplyAdd(const PPCAnalyst::CodeOp& op, bool sub, bool negate, int c_lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    f.I32Const(0);
+    f.LocalSet(slow);
+    for (u32 lane = 0; lane < 2; lane++)
+    {
+      LoadPS(inst.FA, lane);
+      f.LocalSet(fa);
+      LoadPS(inst.FC, c_lane >= 0 ? static_cast<u32>(c_lane) : lane);
+      f.LocalSet(fc);
+      LoadPS(inst.FB, lane);
+      f.LocalSet(fb);
+      FPMultiplyAdd(fa, fc, fb, sub, negate, true, lane == 0 ? fr0 : fr1);
+    }
+    f.LocalGet(slow);
+    FastOrInterpreter(op, [&] {
+      StorePS(inst.FD, 0, fr0);
+      StorePS(inst.FD, 1, fr1);
+    });
+  }
+
+  // fcmpu, fcmpo, ps_cmpu0/1, ps_cmpo0/1.
+  void EmitFPCompare(const PPCAnalyst::CodeOp& op, u32 lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    LoadPS(inst.FA, lane);
+    f.LocalSet(fa);
+    LoadPS(inst.FB, lane);
+    f.LocalSet(fb);
+    PushIsNaN(fa);
+    PushIsNaN(fb);
+    f.Emit(Op::I32Or);
+    FastOrInterpreter(op, [&] { FPCompare(inst.CRFD, fa, fb); });
+  }
+
+  // Bit operations on one or both halves: moves, negation, absolute values (`op_bits`: 0 copy,
+  // 1 flip the sign, 2 clear it, 3 set it).
+  void EmitFPSignOp(u32 fd, u32 fb_reg, u32 lanes, u32 op_bits)
+  {
+    for (u32 lane = 0; lane < lanes; lane++)
+    {
+      LoadPSBits(fb_reg, lane);
+      switch (op_bits)
+      {
+      case 1:
+        f.I64Const(static_cast<s64>(DOUBLE_SIGN));
+        f.Emit(Op::I64Xor);
+        break;
+      case 2:
+        f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+        f.Emit(Op::I64And);
+        break;
+      case 3:
+        f.I64Const(static_cast<s64>(DOUBLE_SIGN));
+        f.Emit(Op::I64Or);
+        break;
+      default:
+        break;
+      }
+      f.LocalSet(lane == 0 ? bits0 : bits1);
+    }
+    for (u32 lane = 0; lane < lanes; lane++)
+      StorePSBits(fd, lane, lane == 0 ? bits0 : bits1);
+  }
+
+  // fsel / ps_sel lanes: frD = frA >= -0.0 ? frC : frB (NaN frA: frB).
+  void EmitFPSelect(const UGeckoInstruction inst, u32 lanes)
+  {
+    for (u32 lane = 0; lane < lanes; lane++)
+    {
+      LoadPSBits(inst.FC, lane);
+      LoadPSBits(inst.FB, lane);
+      LoadPS(inst.FA, lane);
+      f.I64Const(0);
+      f.Emit(Op::F64ReinterpretI64);
+      f.Emit(Op::F64Ge);
+      f.Emit(Op::Select);
+      f.LocalSet(lane == 0 ? bits0 : bits1);
+    }
+    for (u32 lane = 0; lane < lanes; lane++)
+      StorePSBits(inst.FD, lane, lane == 0 ? bits0 : bits1);
+  }
+
+  // Floating point and paired single instructions. Returns false to use the Interpreter.
+  bool EmitInlineFP(const PPCAnalyst::CodeOp& op)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const bool memory = c.page_mappings != nullptr;
+    switch (inst.OPCD)
+    {
+    case 48:  // lfs
+    case 49:  // lfsu
+    case 50:  // lfd
+    case 51:  // lfdu
+    case 52:  // stfs
+    case 53:  // stfsu
+    case 54:  // stfd
+    case 55:  // stfdu
+    {
+      const bool update = (inst.OPCD & 1) != 0;
+      if (!memory || (update && inst.RA == 0))
+        return false;
+      ComputeEA(update ? inst.RA : inst.RA, static_cast<s32>(inst.SIMM_16));
+      const bool double_precision = (inst.OPCD & 2) != 0;
+      if (inst.OPCD < 52)
+        EmitFPLoad(op, double_precision, update);
+      else
+        EmitFPStore(op, double_precision, update, false);
+      return true;
+    }
+    case 56:  // psq_l
+    case 57:  // psq_lu
+    case 60:  // psq_st
+    case 61:  // psq_stu
+    {
+      const bool update = (inst.OPCD & 1) != 0;
+      if (!memory || (update && inst.RA == 0))
+        return false;
+      ComputeEA(inst.RA, static_cast<s32>(inst.SIMM_12));
+      EmitPairedLoadStore(op, inst.OPCD >= 60, update);
+      return true;
+    }
+    case 31:
+    {
+      bool double_precision = false, store = false, update = false, integer = false;
+      switch (inst.SUBOP10)
+      {
+      case 535:  // lfsx
+        break;
+      case 567:  // lfsux
+        update = true;
+        break;
+      case 599:  // lfdx
+        double_precision = true;
+        break;
+      case 631:  // lfdux
+        double_precision = update = true;
+        break;
+      case 663:  // stfsx
+        store = true;
+        break;
+      case 695:  // stfsux
+        store = update = true;
+        break;
+      case 727:  // stfdx
+        store = double_precision = true;
+        break;
+      case 759:  // stfdux
+        store = double_precision = update = true;
+        break;
+      case 983:  // stfiwx
+        store = integer = true;
+        break;
+      default:
+        return false;
+      }
+      if (!memory || (update && inst.RA == 0))
+        return false;
+      ComputeEAIndexed(inst.RA, inst.RB);
+      if (store)
+        EmitFPStore(op, double_precision, update, integer);
+      else
+        EmitFPLoad(op, double_precision, update);
+      return true;
+    }
+    case 59:  // single precision
+    case 63:  // double precision
+    {
+      if (inst.Rc)
+        return false;
+      const bool single = inst.OPCD == 59;
+      if (inst.SUBOP5 >= 16)
+      {
+        switch (inst.SUBOP5)
+        {
+        case 18:
+          EmitScalarArithmetic(op, FPArith::Div, single);
+          return true;
+        case 20:
+          EmitScalarArithmetic(op, FPArith::Sub, single);
+          return true;
+        case 21:
+          EmitScalarArithmetic(op, FPArith::Add, single);
+          return true;
+        case 25:
+          EmitScalarArithmetic(op, FPArith::Mul, single);
+          return true;
+        case 28:  // fmsub
+        case 29:  // fmadd
+        case 30:  // fnmsub
+        case 31:  // fnmadd
+          EmitScalarMultiplyAdd(op, single);
+          return true;
+        case 23:  // fsel
+          if (single)
+            return false;
+          EmitFPSelect(inst, 1);
+          return true;
+        default:
+          return false;
+        }
+      }
+      if (single)
+        return false;
+      switch (inst.SUBOP10)
+      {
+      case 0:   // fcmpu
+      case 32:  // fcmpo
+        EmitFPCompare(op, 0);
+        return true;
+      case 12:  // frsp
+        LoadPS(inst.FB, 0);
+        f.LocalSet(fr0);
+        PushIsNaN(fr0);
+        PushIsTiny(fr0, SINGLE_MIN_NORMAL);
+        f.Emit(Op::I32Or);
+        RoundToSingle(fr0);
+        FastOrInterpreter(op, [&] {
+          StorePS(inst.FD, 0, fr0);
+          StorePS(inst.FD, 1, fr0);
+        });
+        return true;
+      case 72:  // fmr
+        EmitFPSignOp(inst.FD, inst.FB, 1, 0);
+        return true;
+      case 40:  // fneg
+        EmitFPSignOp(inst.FD, inst.FB, 1, 1);
+        return true;
+      case 264:  // fabs
+        EmitFPSignOp(inst.FD, inst.FB, 1, 2);
+        return true;
+      case 136:  // fnabs
+        EmitFPSignOp(inst.FD, inst.FB, 1, 3);
+        return true;
+      default:
+        return false;
+      }
+    }
+    case 4:  // paired singles
+    {
+      if (inst.Rc)
+        return false;
+      switch (inst.SUBOP10)
+      {
+      case 0:   // ps_cmpu0
+      case 32:  // ps_cmpo0
+        EmitFPCompare(op, 0);
+        return true;
+      case 64:  // ps_cmpu1
+      case 96:  // ps_cmpo1
+        EmitFPCompare(op, 1);
+        return true;
+      case 72:  // ps_mr
+        EmitFPSignOp(inst.FD, inst.FB, 2, 0);
+        return true;
+      case 40:  // ps_neg
+        EmitFPSignOp(inst.FD, inst.FB, 2, 1);
+        return true;
+      case 264:  // ps_abs
+        EmitFPSignOp(inst.FD, inst.FB, 2, 2);
+        return true;
+      case 136:  // ps_nabs
+        EmitFPSignOp(inst.FD, inst.FB, 2, 3);
+        return true;
+      case 528:  // ps_merge00
+      case 560:  // ps_merge01
+      case 592:  // ps_merge10
+      case 624:  // ps_merge11
+      {
+        const u32 which = (inst.SUBOP10 - 528) / 32;
+        LoadPSBits(inst.FA, which >> 1);
+        f.LocalSet(bits0);
+        LoadPSBits(inst.FB, which & 1);
+        f.LocalSet(bits1);
+        StorePSBits(inst.FD, 0, bits0);
+        StorePSBits(inst.FD, 1, bits1);
+        return true;
+      }
+      default:
+        break;
+      }
+      switch (inst.SUBOP5)
+      {
+      case 10:  // ps_sum0
+        EmitPairedSum(op, 0);
+        return true;
+      case 11:  // ps_sum1
+        EmitPairedSum(op, 1);
+        return true;
+      case 12:  // ps_muls0
+        EmitPairedArithmetic(op, FPArith::Mul, 0);
+        return true;
+      case 13:  // ps_muls1
+        EmitPairedArithmetic(op, FPArith::Mul, 1);
+        return true;
+      case 18:  // ps_div
+        EmitPairedArithmetic(op, FPArith::Div, -1);
+        return true;
+      case 20:  // ps_sub
+        EmitPairedArithmetic(op, FPArith::Sub, -1);
+        return true;
+      case 21:  // ps_add
+        EmitPairedArithmetic(op, FPArith::Add, -1);
+        return true;
+      case 23:  // ps_sel
+        EmitFPSelect(inst, 2);
+        return true;
+      case 25:  // ps_mul
+        EmitPairedArithmetic(op, FPArith::Mul, -1);
+        return true;
+      case 14:  // ps_madds0
+        EmitPairedMultiplyAdd(op, false, false, 0);
+        return true;
+      case 15:  // ps_madds1
+        EmitPairedMultiplyAdd(op, false, false, 1);
+        return true;
+      case 28:  // ps_msub
+      case 29:  // ps_madd
+      case 30:  // ps_nmsub
+      case 31:  // ps_nmadd
+        EmitPairedMultiplyAdd(op, (inst.SUBOP5 & 1) == 0, (inst.SUBOP5 & 2) != 0, -1);
+        return true;
+      default:
+        return false;
+      }
+    }
+    default:
+      return false;
+    }
+  }
+
   // Emits the instruction inline if supported. Returns false to fall back to the Interpreter.
   bool EmitInline(const PPCAnalyst::CodeOp& op)
   {
+    // $DOLPHIN_JITWASM_NO_FP leaves floating point to the Interpreter, for comparisons.
+    static const bool inline_fp = std::getenv("DOLPHIN_JITWASM_NO_FP") == nullptr;
+    if (inline_fp && EmitInlineFP(op))
+      return true;
     const UGeckoInstruction inst = op.inst;
     switch (inst.OPCD)
     {
@@ -1037,47 +2388,32 @@ public:
       f.LocalSet(value);
       WriteResult(inst.RD, false);
       return true;
-    case 16:  // bcx
-    {
-      const u32 target =
-          u32(SignExt16(s16(inst.BD << 2))) + (inst.AA ? 0 : op.address);
-      BranchCondition(inst.BO, inst.BI, true);
-      f.If();
-      f.I32Const(target);
-      f.LocalSet(value);
-      BranchTaken(op, inst.LK);
-      f.End();
-      return true;
-    }
-    case 18:  // bx
-    {
-      const u32 target = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : op.address);
-      f.I32Const(target);
-      f.LocalSet(value);
-      BranchTaken(op, inst.LK);
-      return true;
-    }
     case 19:
       switch (inst.SUBOP10)
       {
-      case 16:   // bclrx
-      case 528:  // bcctrx
-      {
-        const bool is_lr = inst.SUBOP10 == 16;
-        // The target is read before LR is updated.
-        f.LoadAbs32(&ppc.spr[is_lr ? SPR_LR : SPR_CTR]);
-        f.I32Const(~3);
-        f.Emit(Op::I32And);
-        f.LocalSet(value);
-        BranchCondition(inst.BO_2, inst.BI_2, is_lr);
-        f.If();
-        BranchTaken(op, inst.LK_3);
-        f.End();
+      case 0:  // mcrf
+        PushCRField4(inst.CRFS);
+        SetCRField4(inst.CRFD);
         return true;
-      }
       default:
-        return false;
+        return EmitCRLogical(inst);
       }
+    case 20:  // rlwimix: rA = (rA & ~mask) | (rotl(rS, SH) & mask)
+    {
+      const u32 mask = MakeRotationMask(inst.MB, inst.ME);
+      LoadGpr(inst.RA);
+      f.I32Const(~mask);
+      f.Emit(Op::I32And);
+      LoadGpr(inst.RS);
+      f.I32Const(static_cast<s32>(inst.SH));
+      f.Emit(Op::I32Rotl);
+      f.I32Const(mask);
+      f.Emit(Op::I32And);
+      f.Emit(Op::I32Or);
+      f.LocalSet(value);
+      WriteResult(inst.RA, inst.Rc);
+      return true;
+    }
     case 21:  // rlwinmx
       LoadGpr(inst.RS);
       f.I32Const(static_cast<s32>(inst.SH));
@@ -1332,6 +2668,63 @@ public:
       return false;
     switch (inst.SUBOP10 & 0x1FF)
     {
+    case 11:  // mulhwux
+    case 75:  // mulhwx
+    {
+      const bool is_signed = (inst.SUBOP10 & 0x1FF) == 75;
+      LoadGpr(inst.RA);
+      f.Emit(is_signed ? Op::I64ExtendI32S : Op::I64ExtendI32U);
+      LoadGpr(inst.RB);
+      f.Emit(is_signed ? Op::I64ExtendI32S : Op::I64ExtendI32U);
+      f.Emit(Op::I64Mul);
+      f.I64Const(32);
+      f.Emit(Op::I64ShrU);
+      f.Emit(Op::I32WrapI64);
+      f.LocalSet(value);
+      WriteResult(inst.RD, inst.Rc);
+      return true;
+    }
+    case 459:  // divwux: rB == 0 gives 0
+    case 491:  // divwx: rB == 0 or 0x80000000 / -1 give rA < 0 ? -1 : 0
+    {
+      const bool is_signed = (inst.SUBOP10 & 0x1FF) == 491;
+      LoadGpr(inst.RA);
+      f.LocalSet(a);
+      LoadGpr(inst.RB);
+      f.LocalTee(b);
+      f.Emit(Op::I32Eqz);
+      if (is_signed)
+      {
+        f.LocalGet(a);
+        f.I32Const(static_cast<s32>(0x8000'0000));
+        f.Emit(Op::I32Eq);
+        f.LocalGet(b);
+        f.I32Const(-1);
+        f.Emit(Op::I32Eq);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Or);
+      }
+      f.If();
+      if (is_signed)
+      {
+        f.LocalGet(a);
+        f.I32Const(31);
+        f.Emit(Op::I32ShrS);
+      }
+      else
+      {
+        f.I32Const(0);
+      }
+      f.LocalSet(value);
+      f.Else();
+      f.LocalGet(a);
+      f.LocalGet(b);
+      f.Emit(is_signed ? Op::I32DivS : Op::I32DivU);
+      f.LocalSet(value);
+      f.End();
+      WriteResult(inst.RD, inst.Rc);
+      return true;
+    }
     case 40:  // subfx: rD = rB - rA
       binary(Op::I32Sub, inst.RD, inst.RB, inst.RA, inst.Rc);
       return true;
@@ -1404,6 +2797,18 @@ public:
     return std::nullopt;
   }
 
+  // The next instruction after code_buffer[index] that gets compiled (not skipped), or nullptr.
+  static const PPCAnalyst::CodeOp* NextCompiledOp(const PPCAnalyst::CodeBuffer& code_buffer,
+                                                  u32 num_instructions, u32 index)
+  {
+    for (u32 i = index + 1; i < num_instructions; i++)
+    {
+      if (!code_buffer[i].skip)
+        return &code_buffer[i];
+    }
+    return nullptr;
+  }
+
   static const PPCAnalyst::CodeOp* LastCompiledOp(const PPCAnalyst::CodeBuffer& code_buffer,
                                                   u32 num_instructions)
   {
@@ -1436,6 +2841,7 @@ public:
       if (op.skip)
         continue;
       cached_gprs |= op.regsIn | op.regsOut;
+      cached_crs |= op.crIn | op.crOut;
       if (op.inst.OPCD == 46 || op.inst.OPCD == 47)  // lmw, stmw
       {
         for (u32 r = op.inst.RD; r < 32; r++)
@@ -1448,6 +2854,13 @@ public:
       f.LoadAbs32(&ppc.gpr[r]);
       f.LocalSet(gpr_locals[r]);
     }
+    for (const int field : cached_crs)
+    {
+      cr_locals[field] = f.AddLocal(ValType::I64);
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&ppc.cr.fields[field]), 3);
+      f.LocalSet(cr_locals[field]);
+    }
 
     if (CountInstructions())
     {
@@ -1457,6 +2870,12 @@ public:
       f.I64Const(num_instructions);
       f.Emit(Op::I64Add);
       f.Store(Op::I64Store, Ptr(&s_executed_instructions), 3);
+      f.I32Const(0);
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&s_executed_blocks), 3);
+      f.I64Const(1);
+      f.Emit(Op::I64Add);
+      f.Store(Op::I64Store, Ptr(&s_executed_blocks), 3);
     }
 
     // Every exit branches out of this block to the exit code (ExitBlock).
@@ -1497,13 +2916,44 @@ public:
         first_fp_instruction_found = true;
       }
 
+      current_index = i;
+
+      // Inline branches leave the block themselves.
+      if (op.canEndBlock && op.opinfo->type == OpType::Branch)
+      {
+        bool unconditional = false;
+        const PPCAnalyst::CodeOp* next = NextCompiledOp(code_buffer, num_instructions, i);
+        if (EmitBranch(op, block_start, next ? std::optional<u32>(next->address) : std::nullopt,
+                       unconditional))
+        {
+          if (GetDumpFile())
+          {
+            listing += ' ';
+            listing += PPCTables::GetInstructionName(op.inst, op.address);
+          }
+          last_branch = &op;
+          if (unconditional)
+            ended = true;
+          continue;
+        }
+      }
+
+      // mtmsr: usually just enables or disables interrupts.
+      if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 146)
+      {
+        EmitMtmsr(op);
+        if (GetDumpFile())
+          listing += " mtmsr";
+        ended = true;
+        continue;
+      }
+
       if (op.canEndBlock)
       {
         StoreConst(&ppc.pc, op.address);
         StoreConst(&ppc.npc, op.address + 4);
       }
 
-      current_index = i;
       current_address = op.address;
       exceptions_checked = false;
       const bool inlined = EmitInline(op);
@@ -1547,14 +2997,17 @@ public:
           f.I32Const(op.address + 4);
           f.Emit(Op::I32Ne);
           f.If();
-          EndBlock(FixedBranchTarget(op));
+          if (const std::optional<u32> target = FixedBranchTarget(op))
+            EndBlockTo(*target);
+          else
+            EndBlockFromNpc();
           f.End();
           last_branch = &op;
         }
         else
         {
           // Other block-ending instructions (rfi, sc, mtmsr...) can change anything.
-          EndBlock();
+          EndBlockFromNpc();
           ended = true;
         }
       }
@@ -1564,17 +3017,12 @@ public:
     {
       // The block runs on into the next instruction: after the last one, or after a branch that
       // wasn't taken.
-      std::optional<u32> target;
       if (broken)
-      {
-        StoreConst(&ppc.npc, next_pc);
-        target = next_pc;
-      }
+        EndBlockTo(next_pc);
       else if (last_branch && last_branch == LastCompiledOp(code_buffer, num_instructions))
-      {
-        target = last_branch->address + 4;
-      }
-      EndBlock(target);
+        EndBlockTo(last_branch->address + 4);
+      else
+        EndBlockFromNpc();
     }
     f.End();
     EmitExitCode();
@@ -1608,19 +3056,29 @@ private:
   u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii;
   // Scratch locals.
   u32 ea, value, entry, a, b, cr;
+  // Floating point scratch locals: i64 bit patterns and f64 operands / results.
+  u32 bits0, bits1, fa, fb, fc, fr0, fr1;
+  // Slow-path condition accumulated over several results.
+  u32 slow;
+  u32 type_i_l, type_l_i;
 
   // Cached GPRs (see LoadGpr), their locals, and the ones the block may write.
   BitSet32 cached_gprs;
   BitSet32 written_gprs;
   std::array<u32, 32> gpr_locals{};
+  // The same for CR fields.
+  BitSet8 cached_crs;
+  BitSet8 written_crs;
+  std::array<u32, 8> cr_locals{};
 
   // How the block is left (ExitBlock): the exit code's depth, and locals for the ExitKind and the
   // cycles to take off downcount.
   u32 exit_depth = 0;
   u32 exit_kind = 0;
   u32 exit_cycles = 0;
-  // Local: the link slot of the exit taken, or 0.
+  // Locals: the link slot of the exit taken (or 0), and the address to continue at.
   u32 exit_link_slot = 0;
+  u32 exit_target = 0;
 
   // Link slots (one per exit with a fixed target at most, so num_instructions + 1) and the
   // block's exits for the block cache.
@@ -1658,10 +3116,27 @@ u64 JitWasm::GetExecutedInstructions()
   return s_executed_instructions;
 }
 
+u64 JitWasm::GetExecutedBlocks()
+{
+  return s_executed_blocks;
+}
+
+std::array<u64, 4> JitWasm::GetExitCounts()
+{
+  return {s_exit_counts[0], s_exit_counts[1], s_exit_counts[2], s_dispatcher_entries};
+}
+
 bool JitWasm::Init()
 {
   if (!CachedInterpreter::Init())
     return false;
+  // Longer blocks: go on after conditional branches that aren't taken, and follow unconditional
+  // branches and calls (like Jit64). $DOLPHIN_JITWASM_NO_CONTINUE / _NO_FOLLOW turn them off, for
+  // comparisons.
+  if (std::getenv("DOLPHIN_JITWASM_NO_CONTINUE") == nullptr)
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+  if (std::getenv("DOLPHIN_JITWASM_NO_FOLLOW") == nullptr)
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   // Generated code links exits with fixed targets straight to the next block (WriteLinkBlock).
   // $DOLPHIN_JITWASM_NO_LINK turns that off, for comparisons.
   jo.enableBlocklink = std::getenv("DOLPHIN_JITWASM_NO_LINK") == nullptr;
@@ -1670,6 +3145,8 @@ bool JitWasm::Init()
 
 s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands)
 {
+  if (CountInstructions())
+    s_dispatcher_entries++;
   operands.function();
   // Generated code always ends the block itself.
   return 0;
@@ -1787,7 +3264,8 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                        page_mappings,
                                        jo.memcheck,
                                        GetBlockCache()->GetFastBlockMapFallback(),
-                                       FunctionPtr(AnyCallbackCast(RunWasmBlock))};
+                                       FunctionPtr(AnyCallbackCast(RunWasmBlock)),
+                                       (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0};
   BlockCompiler compiler(context);
   const u32 function = compiler.Compile(
       m_code_buffer, num_instructions, code_block.m_broken, js.blockStart, next_pc,

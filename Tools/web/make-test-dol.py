@@ -12,12 +12,13 @@ the XFB can display it.
 copy), to test video backends. See gx_command_list().
 
 --bench program: CPU benchmark loop (see bench_program()); compare emulation speed.
+--bench-blocks: the same loop split into short blocks (see bench_blocks_program()).
 
 --selftest[=SEED] program: random integer instruction sequence that dumps the registers and sets
 a done flag (see selftest_program()). The headless build prints a checksum when it finishes;
 compare it across CPU cores (-C Dolphin.Core.CPUCore=0/5/6).
 
-Usage: make-test-dol.py [--video | --gx | --bench | --selftest[=SEED]] out.dol
+Usage: make-test-dol.py [--video | --gx | --bench | --bench-blocks | --selftest[=SEED]] out.dol
 """
 
 import struct
@@ -261,6 +262,38 @@ SELFTEST_DUMP_ADDR = 0x80003000
 SELFTEST_BUFFER_ADDR = 0x80100000
 
 
+def selftest_fp_values(rng):
+    """64-bit patterns for the floating-point registers: special values, single and double
+    subnormals, values that round in interesting ways, and random singles and doubles."""
+    import struct
+
+    def d(x):
+        return struct.unpack(">Q", struct.pack(">d", x))[0]
+
+    def s(x):
+        return d(struct.unpack(">f", struct.pack(">f", x))[0])
+
+    values = [
+        0, 1 << 63, d(1.0), d(-2.5), d(0.1), s(0.1), s(3.14159), d(1e30), s(-1e30), d(1e300),
+        d(-1e-300), d(1e-40), s(1e-40), d(1e-310), d(float("inf")), d(float("-inf")),
+        0x7FF8000000000000, 0x7FF8000000000123, 0xFFF4000000000001, 0x7FF0000000000001,
+        s(3.4028234663852886e38), d(3.5e38), s(1.17549435e-38), d(1.1754942e-38), d(5e-324),
+        d(1.0 + 2.0 ** -30), d(1.0 + 2.0 ** -24), d(1.0 + 3 * 2.0 ** -25), s(-0.75), s(65536.5),
+        # fmadds operands from Mario Strikers Charged whose result is a rounding tie (see
+        # NI_madd_msub): 50.0, -0.0166989..., 1.2941e-22.
+        s(50.0), d(struct.unpack(">f", bytes.fromhex("bc88cc38"))[0]),
+        d(struct.unpack(">f", bytes.fromhex("1b1c72a0"))[0]),
+    ]
+    # Mostly full-precision doubles: single multiplies round frC to 25 bits, which only shows
+    # with low mantissa bits set.
+    while len(values) < 64:
+        if rng.randrange(3) == 0:
+            values.append(s(rng.uniform(-1e6, 1e6) * 2.0 ** rng.randrange(-40, 40)))
+        else:
+            values.append(d(rng.uniform(-1e6, 1e6) * 2.0 ** rng.randrange(-300, 300)))
+    return values
+
+
 def selftest_program(seed, count):
     """Random integer instruction sequence for comparing CPU cores (see --selftest).
 
@@ -271,6 +304,11 @@ def selftest_program(seed, count):
     Registers: r31 = buffer base, r30 = scratch base for update forms, r29 = dump base,
     r28 = hash, r27 = loop counter (cr7 is reserved for the loop), r24 = scratch for folding,
     r26 = shift amounts / indices. Everything else is fair game.
+
+    Floating point: f0-f30 are tested, f31 is scratch for folding ps1. Buffer + 0x400 holds 64
+    test values, buffer + 0x600 is scratch for folding FP registers (stfd, then two lwz). FPSCR
+    isn't folded: the JITs, like Dolphin's native ones, don't maintain FPRF and the inexact and
+    FI/FR bits that the Interpreter keeps, and for the same reason no FP instruction has Rc set.
     """
     import random
 
@@ -301,6 +339,31 @@ def selftest_program(seed, count):
         mfspr(24, spr)
         fold(24)
 
+    FP_DATA = 0x400
+    FP_SCRATCH = 0x600
+
+    def freg():
+        return rng.randrange(31)
+
+    def fp_d(op, frt, ra, d):
+        a.words.append((op << 26) | (frt << 21) | (ra << 16) | (d & 0xFFFF))
+
+    def fp_a(op, xo, frt, fra=0, frb=0, frc=0):
+        a.words.append((op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1))
+
+    def fp_x(op, xo, frt, fra, frb):
+        a.words.append((op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (xo << 1))
+
+    def fold_fp(fr, paired=False):
+        fp_d(54, fr, 31, FP_SCRATCH)  # stfd
+        a.lwz(24, FP_SCRATCH, 31)
+        fold(24)
+        a.lwz(24, FP_SCRATCH + 4, 31)
+        fold(24)
+        if paired:
+            fp_x(4, 624, 31, fr, fr)  # ps_merge11 f31, fr, fr
+            fold_fp(31)
+
     a.load32(31, SELFTEST_BUFFER_ADDR)
     a.load32(29, SELFTEST_DUMP_ADDR)
     for r in test_regs:
@@ -310,6 +373,23 @@ def selftest_program(seed, count):
     for off in range(0, 256, 4):
         a.load32(3, rng.getrandbits(32))
         a.stw(3, off, 31)
+    # MSR[FP], and HID2[LSQE, WPE, PSE] for psq_l / psq_st and paired singles.
+    a.words.append((31 << 26) | (24 << 21) | (83 << 1))  # mfmsr r24
+    a.ori(24, 24, 0x2000)
+    a.words.append((31 << 26) | (24 << 21) | (146 << 1))  # mtmsr r24
+    mfspr(24, 920)
+    a.words.append((25 << 26) | (24 << 21) | (24 << 16) | 0xE000)  # oris r24, r24, 0xE000
+    mtspr(920, 24)
+    fp_values = selftest_fp_values(rng)
+    for i, v in enumerate(fp_values):
+        a.load32(24, v >> 32)
+        a.stw(24, FP_DATA + 8 * i, 31)
+        a.load32(24, v & 0xFFFFFFFF)
+        a.stw(24, FP_DATA + 8 * i + 4, 31)
+    for fr in range(32):
+        fp_d(50, fr, 31, FP_DATA + 8 * rng.randrange(64))  # lfd
+    for fr in range(31):
+        fp_x(4, 528, fr, fr, rng.randrange(31))  # ps_merge00: ps1 from another register
     a.load32(3, rng.getrandbits(32))
     a.load32(4, 0x55)
     a.mtctr(4)
@@ -317,12 +397,52 @@ def selftest_program(seed, count):
 
     a.label("start")
     for _ in range(count):
-        kind = rng.randrange(110)
+        kind = rng.randrange(184)
         rc = rng.getrandbits(1)
-        if kind < 22:
-            # XO-form arithmetic: add, subf, mullw (rD, rA, rB).
+        if kind >= 178:
+            # Calls and computed jumps: bl to a subroutine that returns with blr, or a jump
+            # through CTR (bctr) to an address computed with bl / mflr.
+            unique = len(a.words)
+            d = reg()
+            if rng.getrandbits(1):
+                a.fixups.append((len(a.words), f"sub{unique}", "b"))
+                a.words.append((18 << 26) | 1)  # bl sub
+                a.b(f"after{unique}")
+                a.label(f"sub{unique}")
+                a.addi(d, reg(), rng.getrandbits(15))
+                a.words.append(0x4E800020)  # blr
+                a.label(f"after{unique}")
+            else:
+                a.words.append(0x48000005)  # bl +4: LR = the next instruction's address
+                mfspr(24, 8)  # mflr r24
+                a.addi(24, 24, 20)  # the target, 5 instructions after the mflr
+                a.mtctr(24)
+                a.words.append(0x4E800420)  # bctr
+                a.addi(d, d, 1)  # skipped
+            fold(d)
+            fold_spr(8)  # LR
+            fold_spr(9)  # CTR
+        elif kind >= 170:
+            # CR logical operations and mcrf, on cr0-cr6.
+            if rng.randrange(4) == 0:
+                a.words.append((19 << 26) | (rng.randrange(7) << 23) | (rng.randrange(7) << 18))
+            else:
+                xo = rng.choice([257, 129, 289, 225, 33, 449, 417, 193])
+                a.words.append((19 << 26) | (rng.randrange(28) << 21) | (rng.randrange(28) << 16) |
+                               (rng.randrange(28) << 11) | (xo << 1))
+            fold_cr()
+        elif kind < 22:
+            # XO-form arithmetic: add, subf, mullw, mulhwu, mulhw, divwu, divw (rD, rA, rB).
             rd = reg()
-            a._x(rd, reg(), reg(), rng.choice([266, 40, 235]), rc)
+            xo = rng.choice([266, 40, 235, 11, 75, 459, 491])
+            if xo in (459, 491) and rng.randrange(3) == 0:
+                # Division edge cases: by zero, and 0x80000000 / -1.
+                ra, rb = rng.sample([r for r in test_regs if r != 26], 2)
+                a.load32(ra, rng.choice([0x80000000, 5, 0xFFFFFFF0]))
+                a.li(rb, rng.choice([0, -1]))
+                a._x(rd, ra, rb, xo, rc)
+            else:
+                a._x(rd, reg(), reg(), xo, rc)
             fold(rd)
             if rc:
                 fold_cr()
@@ -370,7 +490,8 @@ def selftest_program(seed, count):
                 fold_cr()
         elif kind < 59:
             ra = reg()
-            a.words.append((21 << 26) | (reg() << 21) | (ra << 16) | (rng.randrange(32) << 11) |
+            a.words.append((rng.choice([20, 21]) << 26) | (reg() << 21) | (ra << 16) |
+                           (rng.randrange(32) << 11) |
                            (rng.randrange(32) << 6) | (rng.randrange(32) << 1) | rc)
             fold(ra)
             if rc:
@@ -479,7 +600,7 @@ def selftest_program(seed, count):
                 d = reg()
                 a.words.append((31 << 26) | (d << 21) | (83 << 1))  # mfmsr
                 fold(d)
-        else:
+        elif kind < 110:
             # Still goes through the Interpreter: sraw.
             dest = reg()
             a._x(reg(), dest, reg(), 792, rc)
@@ -487,6 +608,132 @@ def selftest_program(seed, count):
             fold_spr(1)
             if rc:
                 fold_cr()
+        elif kind < 120:
+            # FP loads: lfs, lfsu, lfd, lfdu and the indexed forms, from the value table or from
+            # the integer buffer (random bit patterns).
+            double = rng.getrandbits(1)
+            off = FP_DATA + 8 * rng.randrange(64) + (0 if double else 4 * rng.getrandbits(1))
+            if rng.randrange(4) == 0:
+                off = rng.randrange(0, 256 - 8, 4)
+            frt = freg()
+            form = rng.randrange(3)
+            if form == 0:
+                fp_d(50 if double else 48, frt, 31, off)
+            elif form == 1:
+                a.addi(30, 31, 0)
+                fp_d(51 if double else 49, frt, 30, off)
+                fold(30)
+            else:
+                a.li(26, off)
+                if rng.getrandbits(1):
+                    a._x(frt, 31, 26, 599 if double else 535)  # lfdx / lfsx
+                else:
+                    a.addi(30, 31, 0)
+                    a._x(frt, 30, 26, 631 if double else 567)  # lfdux / lfsux
+                    fold(30)
+            fold_fp(frt, paired=not double)
+        elif kind < 128:
+            # FP stores: stfs, stfsu, stfd, stfdu, the indexed forms, stfiwx.
+            choice = rng.randrange(5)
+            frs = freg()
+            off = rng.randrange(0, 256 - 8, 4)
+            if choice == 0:
+                fp_d(rng.choice([52, 54]), frs, 31, off)
+            elif choice == 1:
+                a.addi(30, 31, 0)
+                fp_d(rng.choice([53, 55]), frs, 30, off)
+                fold(30)
+            elif choice == 2:
+                a.li(26, off)
+                a._x(frs, 31, 26, rng.choice([663, 727]))
+            elif choice == 3:
+                a.li(26, off)
+                a._x(frs, 31, 26, 983)  # stfiwx
+            else:
+                a.li(26, off)
+                a.addi(30, 31, 0)
+                a._x(frs, 30, 26, rng.choice([695, 759]))
+                fold(30)
+            a.lwz(24, off, 31)
+            fold(24)
+            a.lwz(24, off + 4, 31)
+            fold(24)
+        elif kind < 140:
+            # Scalar arithmetic, single (59) and double (63): fadd, fsub, fmul, fdiv, the fused
+            # multiply-adds, fsel, frsp, moves.
+            op = rng.choice([59, 63])
+            xo = rng.choice([21, 20, 25, 18, 29, 28, 31, 30, 23, 12, 72, 40, 264, 136])
+            frt = freg()
+            if xo in (12, 72, 40, 264, 136):
+                fp_x(63, xo, frt, 0, freg())
+            elif xo == 23:
+                fp_a(63, 23, frt, freg(), freg(), freg())
+            elif xo == 25:
+                fp_a(op, 25, frt, freg(), 0, freg())
+            elif xo in (21, 20, 18):
+                fp_a(op, xo, frt, freg(), freg())
+            else:
+                fp_a(op, xo, frt, freg(), freg(), freg())
+            fold_fp(frt, paired=op == 59 and xo not in (12, 72, 40, 264, 136, 23))
+        elif kind < 144:
+            # fcmpu / fcmpo into cr0-cr6.
+            crf = rng.randrange(7)
+            fp_x(63, rng.choice([0, 32]), crf << 2, freg(), freg())
+            fold_cr()
+        elif kind < 158:
+            # Paired singles: arithmetic, sums, scalar-lane multiplies, moves, merges, select.
+            choice = rng.randrange(4)
+            frt = freg()
+            if choice == 0:
+                xo = rng.choice([21, 20, 18, 25, 12, 13, 29, 28, 31, 30, 14, 15, 10, 11, 23])
+                if xo in (25, 12, 13):
+                    fp_a(4, xo, frt, freg(), 0, freg())
+                elif xo in (21, 20, 18):
+                    fp_a(4, xo, frt, freg(), freg())
+                else:
+                    fp_a(4, xo, frt, freg(), freg(), freg())
+            elif choice == 1:
+                fp_x(4, rng.choice([40, 72, 136, 264]), frt, 0, freg())
+            else:
+                fp_x(4, rng.choice([528, 560, 592, 624]), frt, freg(), freg())
+            fold_fp(frt, paired=True)
+        elif kind < 162:
+            # ps_cmpu0/ps_cmpo0/ps_cmpu1/ps_cmpo1.
+            crf = rng.randrange(7)
+            fp_x(4, rng.choice([0, 32, 64, 96]), crf << 2, freg(), freg())
+            fold_cr()
+        else:
+            # psq_l / psq_lu / psq_st / psq_stu, usually with a float GQR (type 0). The GQR is
+            # always set first: types 1-3 are reserved (and earlier mtsprs write random values).
+            gqr = rng.randrange(8)
+            if rng.randrange(3) != 0:
+                a.li(24, 0)
+            else:
+                ld_type, st_type = rng.choice([0, 4, 5, 6, 7]), rng.choice([0, 4, 5, 6, 7])
+                a.load32(24, (rng.randrange(64) << 24) | (ld_type << 16) |
+                         (rng.randrange(64) << 8) | st_type)
+            mtspr(912 + gqr, 24)
+            w = rng.getrandbits(1)
+            fr = freg()
+            store = rng.getrandbits(1)
+            update = rng.getrandbits(1)
+            off = rng.choice([FP_DATA + 8 * rng.randrange(64), rng.randrange(0, 256 - 8, 4)])
+            base = 31
+            if update:
+                a.addi(30, 31, 0)
+                base = 30
+            op = (60 if store else 56) + update
+            a.words.append((op << 26) | (fr << 21) | (base << 16) | (w << 15) | (gqr << 12) |
+                           (off & 0xFFF))
+            if update:
+                fold(30)
+            if store:
+                a.lwz(24, off & ~3, 31)
+                fold(24)
+                a.lwz(24, (off & ~3) + 4, 31)
+                fold(24)
+            else:
+                fold_fp(fr, paired=True)
 
     # Loop three times (cr7).
     a.addi(27, 27, -1)
@@ -527,6 +774,41 @@ def bench_program():
     a.addi(4, 4, 0x1234)
     a.srawi(10, 8, 3)
     a.subf(4, 10, 4)
+    a.stw(4, 0, 5)
+    a.addi(5, 5, 4)
+    a.bdnz("inner")
+    a.b("outer")
+    return a.assemble()
+
+
+def bench_blocks_program():
+    """Like bench_program, but the loop body is split into short blocks by unconditional branches
+    (11 instructions plus 4 branches in 5 blocks), to measure the cost of going from block to
+    block."""
+    a = Asm()
+    a.load32(3, 0x80100000)  # buffer
+    a.load32(4, 0x12345678)  # running hash
+    a.label("outer")
+    a.li(9, 16384)  # words
+    a.mtctr(9)
+    a.addi(5, 3, 0)
+    a.label("inner")
+    a.lwz(6, 0, 5)
+    a.add(6, 6, 4)
+    a.b("i1")
+    a.label("i1")
+    a.rlwinm(7, 6, 5, 0, 31)
+    a.xor(4, 4, 7)
+    a.b("i2")
+    a.label("i2")
+    a.mullw(8, 6, 4)
+    a.addi(4, 4, 0x1234)
+    a.b("i3")
+    a.label("i3")
+    a.srawi(10, 8, 3)
+    a.subf(4, 10, 4)
+    a.b("i4")
+    a.label("i4")
     a.stw(4, 0, 5)
     a.addi(5, 5, 4)
     a.bdnz("inner")
@@ -592,7 +874,7 @@ def main() -> None:
     mode = "cpu"
     seed = 1
     for arg in list(args):
-        if arg in ("--video", "--gx", "--bench"):
+        if arg in ("--video", "--gx", "--bench", "--bench-blocks"):
             mode = arg[2:]
             args.remove(arg)
         elif arg.startswith("--selftest"):
@@ -609,6 +891,8 @@ def main() -> None:
         code = gx_program(len(data) // 4, red_offset)
     elif mode == "bench":
         code = bench_program()
+    elif mode == "bench-blocks":
+        code = bench_blocks_program()
     elif mode == "selftest":
         code = selftest_program(seed, 600)
     else:

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <iosfwd>
 #include <memory>
 #include <unordered_map>
@@ -39,6 +40,10 @@ public:
   // Guest instructions run by generated code so far, if $DOLPHIN_JITWASM_COUNT is set (counted
   // per block entry, so blocks left early count fully).
   static u64 GetExecutedInstructions();
+  static u64 GetExecutedBlocks();
+  // Block exits so far: through a link slot, the fast block map, back to the dispatcher, and to
+  // the exception check.
+  static std::array<u64, 4> GetExitCounts();
 
 private:
   struct RunWasmBlockOperands
