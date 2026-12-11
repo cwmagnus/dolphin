@@ -2670,6 +2670,76 @@ public:
     };
     // Like QuantizeStore / DequantizeLoad, with the host address in local a.
     const auto emit_inline = [&] {
+      if (UseSimd())
+      {
+        const auto scale_const = [&](float factor) {
+          const u64 bits = std::bit_cast<u32>(factor);
+          SimdConst(bits | (bits << 32));
+        };
+        // Swaps the bytes of the 16-bit lanes of the v128 on the stack.
+        const auto swap16 = [&] {
+          f.LocalTee(vr);
+          f.LocalGet(vr);
+          EmitSimd(I8x16Shuffle);
+          for (u32 i = 0; i < 16; i++)
+            f.Emit(static_cast<u8>(i ^ 1));
+        };
+        if (store)
+        {
+          // Truncating to integers saturates, and so does narrowing them, to the type's range:
+          // the same as clamping to it first (NaN becomes 0 either way).
+          f.LocalGet(a);
+          LoadPSVector(inst.RS, -1);
+          EmitSimd(F32x4DemoteF64x2Zero);
+          scale_const(s_quantize_table[scale]);
+          EmitSimd(F32x4Mul);
+          EmitSimd(I32x4TruncSatF32x4S);
+          f.LocalTee(vr);
+          f.LocalGet(vr);
+          EmitSimd(quantize_type == QUANTIZE_U16 ? I16x8NarrowI32x4U : I16x8NarrowI32x4S);
+          if (wide)
+          {
+            swap16();
+          }
+          else
+          {
+            f.LocalTee(vr);
+            f.LocalGet(vr);
+            EmitSimd(is_signed ? I8x16NarrowI16x8S : I8x16NarrowI16x8U);
+          }
+          EmitSimd(I32x4ExtractLane);
+          f.Emit(0);
+          const u32 bytes = lanes * (wide ? 2 : 1);
+          f.Store(bytes == 4 ? Op::I32Store : bytes == 2 ? Op::I32Store16 : Op::I32Store8, 0, 0);
+        }
+        else
+        {
+          // Four bytes are read whatever the size: the access was checked to be that far from
+          // the end of the page.
+          f.I32Const(0);
+          f.LocalGet(a);
+          EmitSimd(V128Load32Zero);
+          f.EmitU32(0);
+          f.EmitU32(0);
+          if (wide)
+            swap16();
+          else
+            EmitSimd(is_signed ? I16x8ExtendLowI8x16S : I16x8ExtendLowI8x16U);
+          EmitSimd(is_signed ? I32x4ExtendLowI16x8S : I32x4ExtendLowI16x8U);
+          EmitSimd(F32x4ConvertI32x4S);
+          scale_const(s_dequantize_table[scale]);
+          EmitSimd(F32x4Mul);
+          EmitSimd(F64x2PromoteLowF32x4);
+          if (inst.W)
+          {
+            F64Const(1.0);
+            EmitSimd(F64x2ReplaceLane);
+            f.Emit(1);
+          }
+          StorePSVector(inst.RS);
+        }
+        return;
+      }
       if (store)
       {
         const float min = is_signed ? (wide ? -32768.0f : -128.0f) : 0.0f;
@@ -3079,7 +3149,10 @@ public:
     V128Load = 0x00,
     V128Store = 0x0B,
     V128Const = 0x0C,
+    I8x16Shuffle = 0x0D,
     F64x2Splat = 0x14,
+    I32x4ExtractLane = 0x1B,
+    F64x2ReplaceLane = 0x22,
     F64x2Eq = 0x47,
     F64x2Ne = 0x48,
     F64x2Ge = 0x4C,
@@ -3087,9 +3160,19 @@ public:
     V128AndNot = 0x4F,
     V128Or = 0x50,
     V128AnyTrue = 0x53,
+    V128Load32Zero = 0x5C,
     F32x4DemoteF64x2Zero = 0x5E,
     F64x2PromoteLowF32x4 = 0x5F,
+    I8x16NarrowI16x8S = 0x65,
+    I8x16NarrowI16x8U = 0x66,
+    I16x8NarrowI32x4S = 0x85,
+    I16x8NarrowI32x4U = 0x86,
+    I16x8ExtendLowI8x16S = 0x87,
+    I16x8ExtendLowI8x16U = 0x89,
+    I32x4ExtendLowI16x8S = 0xA7,
+    I32x4ExtendLowI16x8U = 0xA9,
     I64x2Add = 0xCE,
+    F32x4Mul = 0xE6,
     I64x2Eq = 0xD6,
     I64x2Ne = 0xD7,
     F64x2Abs = 0xEC,
@@ -3098,6 +3181,8 @@ public:
     F64x2Sub = 0xF1,
     F64x2Mul = 0xF2,
     F64x2Div = 0xF3,
+    I32x4TruncSatF32x4S = 0xF8,
+    F32x4ConvertI32x4S = 0xFA,
   };
   void EmitSimd(Simd op)
   {
