@@ -2327,16 +2327,19 @@ public:
   }
 
   // The slow-path condition is on the stack: runs the Interpreter if it's set, `fast` otherwise.
+  // The fast path comes first: V8 lays the code out in this order, and the first arm is the one
+  // that's reached without a taken jump.
   template <typename Fast>
   void FastOrInterpreter(const PPCAnalyst::CodeOp& op, Fast fast)
   {
+    f.Emit(Op::I32Eqz);
     f.If();
+    fast();
+    f.Else();
     if (batching)
       MarkBlockSlow();
     else
       EmitInterpreterCall(op);
-    f.Else();
-    fast();
     f.End();
   }
 
@@ -3069,8 +3072,8 @@ public:
   }
 
   // The same on both halves at once, as v128 values (a register's halves are adjacent in
-  // PowerPCState). The conditions for the Interpreter are per lane like the scalar ones, written
-  // as masks of the lanes that are fine: all_true of them is the fast path.
+  // PowerPCState). The conditions for the Interpreter are per lane like the scalar ones, as masks
+  // of the lanes that need it: any_true of them is the slow path.
   enum Simd : u32
   {
     V128Load = 0x00,
@@ -3083,11 +3086,12 @@ public:
     V128And = 0x4E,
     V128AndNot = 0x4F,
     V128Or = 0x50,
+    V128AnyTrue = 0x53,
     F32x4DemoteF64x2Zero = 0x5E,
     F64x2PromoteLowF32x4 = 0x5F,
-    I64x2AllTrue = 0xC3,
     I64x2Add = 0xCE,
     I64x2Eq = 0xD6,
+    I64x2Ne = 0xD7,
     F64x2Abs = 0xEC,
     F64x2Neg = 0xED,
     F64x2Add = 0xF0,
@@ -3128,24 +3132,24 @@ public:
     f.EmitU32(3);
     f.EmitU32(PSAddress(r, 0));
   }
-  // Pushes the lanes of the v128 local that are zero or at least `bound` (the bits of a positive
-  // double) in magnitude: not a NaN and not tiny (see PushIsNaN, PushIsTiny).
-  void PushLanesNotTiny(u32 local, u64 bound)
+  // Pushes the lanes of the v128 local that are a NaN or tiny (see PushIsNaN, PushIsTiny): not
+  // zero, and not at least `bound` (the bits of a positive double) in magnitude.
+  void PushLanesTiny(u32 local, u64 bound)
   {
     f.LocalGet(local);
     SimdConst(0);
-    EmitSimd(F64x2Eq);
+    EmitSimd(F64x2Ne);
     f.LocalGet(local);
     EmitSimd(F64x2Abs);
     SimdConst(bound);
     EmitSimd(F64x2Ge);
-    EmitSimd(V128Or);
+    EmitSimd(V128AndNot);
   }
-  // Force25Bit on both lanes of the v128 local, in place. Pushes the lanes that weren't double
+  // Force25Bit on both lanes of the v128 local, in place. Pushes the lanes that were double
   // subnormals (or NaNs, which end in the Interpreter anyway).
   void Force25BitVector(u32 local)
   {
-    PushLanesNotTiny(local, DOUBLE_MIN_NORMAL);
+    PushLanesTiny(local, DOUBLE_MIN_NORMAL);
     f.LocalGet(local);
     SimdConst(0xFFFF'FFFF'F800'0000);
     EmitSimd(V128And);
@@ -3189,18 +3193,17 @@ public:
       break;
     }
     f.LocalSet(vr);
-    PushLanesNotTiny(vr, SINGLE_MIN_NORMAL);
+    PushLanesTiny(vr, SINGLE_MIN_NORMAL);
     if (arith == FPArith::Mul)
-      EmitSimd(V128And);
+      EmitSimd(V128Or);
     if (arith == FPArith::Div)
     {
       f.LocalGet(vb);
       SimdConst(0);
-      EmitSimd(F64x2Ne);
-      EmitSimd(V128And);
+      EmitSimd(F64x2Eq);
+      EmitSimd(V128Or);
     }
-    EmitSimd(I64x2AllTrue);
-    f.Emit(Op::I32Eqz);
+    EmitSimd(V128AnyTrue);
     FastOrInterpreter(op, [&] {
       f.I32Const(0);
       f.LocalGet(vr);
@@ -3224,44 +3227,43 @@ public:
     SimdConst(0x3FF'FFFF);
     EmitSimd(V128And);
     SimdConst(0);
-    EmitSimd(I64x2Eq);
-    EmitSimd(V128And);
+    EmitSimd(I64x2Ne);
+    EmitSimd(V128Or);
 
-    // The product didn't underflow: it's a normal number, or one of the factors is zero.
+    // The product underflowed: neither factor is zero, and it isn't a normal number.
     f.LocalGet(va);
     f.LocalGet(vc);
     EmitSimd(F64x2Mul);
     f.LocalSet(vr);
+    f.LocalGet(va);
+    SimdConst(0);
+    EmitSimd(F64x2Ne);
+    f.LocalGet(vc);
+    SimdConst(0);
+    EmitSimd(F64x2Ne);
+    EmitSimd(V128And);
     f.LocalGet(vr);
     EmitSimd(F64x2Abs);
     SimdConst(DOUBLE_MIN_NORMAL);
     EmitSimd(F64x2Ge);
-    f.LocalGet(va);
-    SimdConst(0);
-    EmitSimd(F64x2Eq);
+    EmitSimd(V128AndNot);
     EmitSimd(V128Or);
-    f.LocalGet(vc);
-    SimdConst(0);
-    EmitSimd(F64x2Eq);
-    EmitSimd(V128Or);
-    EmitSimd(V128And);
 
     f.LocalGet(vr);
     f.LocalGet(vb);
     EmitSimd(sub ? F64x2Sub : F64x2Add);
     f.LocalSet(vr);
-    PushLanesNotTiny(vr, SINGLE_MIN_NORMAL);
-    EmitSimd(V128And);
-    // Not a tie when rounding to single precision.
+    PushLanesTiny(vr, SINGLE_MIN_NORMAL);
+    EmitSimd(V128Or);
+    // A tie when rounding to single precision.
     f.LocalGet(vr);
     SimdConst(0x1FFF'FFFF);
     EmitSimd(V128And);
     SimdConst(0x1000'0000);
     EmitSimd(I64x2Eq);
-    EmitSimd(V128AndNot);
+    EmitSimd(V128Or);
 
-    EmitSimd(I64x2AllTrue);
-    f.Emit(Op::I32Eqz);
+    EmitSimd(V128AnyTrue);
     FastOrInterpreter(op, [&] {
       f.I32Const(0);
       f.LocalGet(vr);

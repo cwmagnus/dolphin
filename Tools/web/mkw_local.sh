@@ -6,6 +6,10 @@
 #
 # Usage: Tools/web/mkw_local.sh SECONDS LABEL[:VAR=1[,VAR=2...]] ...   (SECONDS 0 = analyze only)
 #   e.g. Tools/web/mkw_local.sh 120 ctrl noreg:DOLPHIN_JITWASM_NO_REGIONS=1
+# BUILD=<dir> as one of a label's variables runs that Binaries directory instead (an A/B of two
+# builds). Instances running at once slow each other down by 10-20% and hide differences: for
+# numbers to compare, run one label per invocation. "mean" is the speed over emulated seconds
+# 40-100 (emulated time over wall time), which for Mario Kart Wii is the intro movie.
 # Environment: DOLPHIN_GAME (default /host/mkwii-usa.rvz), DOLPHIN_TEST_DIR, DOLPHIN_WASM_BUILD,
 # DOLPHIN_NODE_ARGS (extra node options). Logs go to $DOLPHIN_TEST_DIR/local_<label>.log.
 set -u
@@ -22,7 +26,9 @@ for spec in "$@"; do
   label=${spec%%:*}; labels+=("$label")
   [ "$SECS" = 0 ] && continue  # 0 seconds: only analyze the logs of an earlier run
   vars=(); [ "$spec" != "$label" ] && IFS=, read -ra vars <<< "${spec#*:}"
-  ( env "${vars[@]}" X_UNUSED=1 timeout -s KILL "$SECS" node ${DOLPHIN_NODE_ARGS:-} dolphin-emu-nogui.js -p headless \
+  dir=$BUILD
+  for v in "${vars[@]}"; do [ "${v%%=*}" = BUILD ] && dir=${v#BUILD=}; done  # another build's Binaries
+  ( cd "$dir" && env "${vars[@]}" X_UNUSED=1 timeout -s KILL "$SECS" node ${DOLPHIN_NODE_ARGS:-} dolphin-emu-nogui.js -p headless \
       -v Null -e "$GAME" -C Dolphin.Core.CPUCore=6 -C Dolphin.Core.EmulationSpeed=0 \
       > "$WORK/local_$label.log" 2>&1 ) 2>/dev/null &
 done
@@ -51,6 +57,9 @@ for label in sys.argv[1:]:
     buckets = {}
     for e, s in samples:
         buckets.setdefault(int(e // 30) * 30, []).append(s)
+    wall = sum((e - pe) / s for (pe, _), (e, s) in zip(samples, samples[1:]) if 40 <= pe and e <= 100 and s)
+    emu = sum(e - pe for (pe, _), (e, s) in zip(samples, samples[1:]) if 40 <= pe and e <= 100 and s)
+    mean = f'  mean {emu / wall:.1f}%' if wall else ''
     row = ' '.join(f'{t}s:{int(statistics.median(v))}%' for t, v in sorted(buckets.items()))
-    print(f'{label:14} emulated {end:7.1f}s{err}\n    speed  {row}\n    blocks {comp}')
+    print(f'{label:14} emulated {end:7.1f}s{mean}{err}\n    speed  {row}\n    blocks {comp}')
 PYEOF
