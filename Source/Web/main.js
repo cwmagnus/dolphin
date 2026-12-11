@@ -378,6 +378,13 @@ var Module = {
       requestAnimationFrame(showPendingFrame);
     }
   },
+  // The rendering thread's WebGL context is gone (see dolphin_webgl_present): nothing more will
+  // be drawn. The game keeps running, so a state can still be saved.
+  dolphinContextLost: () => {
+    log('The WebGL context was lost: the browser stopped the graphics for this page.', true);
+    showNotice('The browser stopped the graphics for this page (the WebGL context was lost). ' +
+               'Reload the page to continue.', true);
+  },
   dolphinCapture: (buffer, width, height) => {
     pendingCapture?.({ buffer, width, height });
     pendingCapture = null;

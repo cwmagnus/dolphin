@@ -247,8 +247,22 @@ addToLibrary({
   // new VideoFrame(canvas)) are only freed in the browser's GPU process by a task on the thread
   // that made them. Those leaked a frame's worth of GPU memory per frame (about 300 MB a second
   // at full speed) until Chrome lost the context and the tab crashed.
-  dolphin_webgl_present__deps: ['$CMD_CALL_HANDLER', 'dolphin_web_frame_presented'],
+  dolphin_webgl_present__deps: ['$GL', '$CMD_CALL_HANDLER', 'dolphin_web_frame_presented'],
   dolphin_webgl_present: (pixels, width, height) => {
+    // A lost context (the browser's GPU process crashed or ran out of memory) is never restored
+    // here, as the event for it needs the event loop: every call is ignored from then on. Tell
+    // the page once (Module.dolphinContextLost), rather than show a frozen picture.
+    if (GL.currentContext?.GLctx?.isContextLost()) {
+      if (!GL.dolphinContextLost) {
+        GL.dolphinContextLost = true;
+        if (ENVIRONMENT_IS_PTHREAD)
+          postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinContextLost', args: [] });
+        else
+          Module['dolphinContextLost']?.();
+      }
+      _dolphin_web_frame_presented();
+      return;
+    }
     if (ENVIRONMENT_IS_PTHREAD) {
       // Runs the handler on the page's main thread. Memory is shared, not copied.
       postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinPresentFrame',
