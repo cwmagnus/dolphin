@@ -162,3 +162,72 @@ with ALLOW_MEMORY_GROWTH; 512MB keeps browser/machine commit down, growth is laz
   `DOLPHIN_JITWASM_COUNT` is set (CountInstructions(), JitWasm.cpp ~line 4560 area); the
   increment sites are wasm-global add/store pairs emitted per block. Set that env var on a
   run to get per-run instruction/block totals. Not a bug; no action.
+
+## Session 5 (2026-12-10晚) -- batched experiments round
+
+Strategy (user): try multiple improvements at once, test batched; bisect only if a big jump shows.
+Correctness gate on every batch: selftest checksums.
+
+### Results so far
+- Region+batch selftest (FP_BATCH=1 BATCH_REGIONS=1, local): 32/32 checksums match. Short
+  workloads do not trigger the old region fault.
+- Local bench back-to-back (same machine state): region control vs region+batch = NOISE
+  (+-6%, mixed signs across 11 jobs; bench_jitwasm 608 vs 625, blocks 699 vs 744,
+  fp_jitwasm_noreg 120 vs 113...). Batching does not move synthetic benches.
+  Logs: bench_region_ctrl.log / bench_region_batch.log (repo root).
+- 150s MKW A/B (contaminated by a zombie selftest process from 8:11PM stealing CPU, but both
+  variants equally): control median 104% vs batch median 561%. CONFOUNDED: block counts diverged
+  (control compiled 50k blocks = raced; batch 10k = stayed in light menu section). Not conclusive.
+- Clean 600s A/B on node b (ab3_ctrl/ab3_batch, Core 6, cold boot, sequential): control done --
+  median 105%, p10 56, p90 163, peak 1151, emulated 171.5s/600s wall. Batch run pending
+  (marker C:\dev\dolphin\wasm-tests\ab3.done). THIS is the decisive noreg comparison.
+
+### NEW FINDING: region+batch OOM (node a, first MKW run ever on that machine)
+- MKW 600s region+batch (-Count) on node a: booted fine (86% speed, 3618 blocks compiled,
+  counters worked) then crashed ~1min in: "Fatal process out of memory: Zone" (V8 compiler Zone).
+- Node a has 24GB free RAM, node v24.16.0 (same as node b) -- not a RAM-shortage issue.
+- Plain MKW control on node a (300s, Core 6): healthy, 18k+ blocks compiled, no OOM ->
+  OOM is region+batch-specific.
+- Mechanism hypothesis: in region mode every batched sub-block doubles emitted code inside one
+  giant region function (inline fast path + per-op replay slow path with branch/exception
+  checks). V8's wasm compiler allocates from Zones on huge functions -> Zone OOM. Also explains
+  the session-4 "region+batch faults on long runs": same unbounded growth, different failure
+  depending on workload. replay_buffer also points at the transient PPCAnalyst::CodeBuffer
+  (JitWasm.cpp CompileBlock ~4106) -- suspect for region correctness too.
+- Consequence: region+batch is NOT shippable as implemented; needs bounded region accumulation
+  (split regions / replay without code doubling) before it can be considered. Gate stays.
+
+### Harness fixes this session
+- run_remote.ps1: -BatchRegions/-Count switches; param comma bug fixed (parser-verified);
+  -Dol comment corrected (paths are /host/<name> via -HostDir, emscripten FS mount).
+- Detached remote jobs: Start-Process from ssh does NOT survive channel close; use
+  Invoke-CimMethod Win32_Process Create (WMI) + marker files. Runner scripts:
+  runner_ab3.ps1 / runner_region_a.ps1 / runner_plain_a.ps1 (repo root, untracked).
+- MKW runs MUST use -Core 6 (Core 0 = no JIT, 4% crawl, compiled 0 -- burned two launch rounds).
+- kill_and_clean.ps1 kills node + runner powershells and clears logs/markers (repo root).
+- Commits: e4d7656 (region gate+doc), fe986f5 (512MB), 62c6088 (harness switches).
+
+### Session 6 (2026-12-11) -- corrections + relaunch
+- **OOM repro CONFIRMED** (2nd data point): node a region+batch, `Fatal process out of memory:
+  Zone` via `v8::base::FatalOOM`, crash ~2.5 min in, log mkw_region_batch.log (node a).
+  Plain control on same machine never crashes -> batch-specific (giant region function).
+- **Node b ab3 run was NOT clean-600s**: the previous session's belief that a batch arm was in
+  flight was wrong. Facts on node b: ab3_ctrl.log exists (171.5s emulated, 51k blocks) but the
+  run stopped after ~163s wall; ab3_batch.log never existed (only a stale 0-byte .err from an
+  aborted first launch at 21:47:44); no ab3.done; no node/powershell running; no reboot since
+  20:07. Cause of the runner death unknown (WMI launch should survive ssh drop). So the
+  "median 105% control" is a valid ~170s-window control, not a 600s one.
+- **A/B relaunched 21:52:19 node-b time** via WMI (rc=0, PID 4784 verified alive): ctrl 600s
+  then batch 600s, markers ab3.done. ETA ~22:13 node-b time.
+- Node a plain_a (300s control): at 163s emulated, 32.3k blocks compiled, speed ~77% -- still
+  running, finishes ~00:55 node-a time.
+- Instrumentation verified: [exits] breakdown (linked/map/cached/returned/downcount/exceptions/
+  dispatcher entries) prints every 2s in PlatformHeadless when DOLPHIN_JITWASM_COUNT set;
+  run_remote.ps1 has -Count switch. Profile via DOLPHIN_JITWASM_PROFILE (no runner switch yet).
+
+### Next
+1. ab3 A/B verdict (~22:13 node-b): batch >> control -> bisect; noise -> batching closes,
+   default-on = NO (env-gated only).
+2. Node a after plain_a: 300s MKW with -Count (default config) for the exit breakdown ->
+   pick the next optimization target (what caps MKW at ~105%).
+3. Compare node a vs node b plain profiles for machine spread.

@@ -5,18 +5,22 @@
 param(
   [Parameter(Mandatory)][string]$Node,        # node.exe on the remote machine
   [Parameter(Mandatory)][string]$Bin,         # dolphin-emu-nogui.js
-  [Parameter(Mandatory)][string]$Dol,         # DOL image to run (plain path, no /host mapping)
+  [Parameter(Mandatory)][string]$Dol,         # DOL image as the emscripten FS sees it: /host/<name> when -HostDir is set
   [Parameter(Mandatory)][int]$Core,           # Dolphin.Core.CPUCore value
   [Parameter(Mandatory)][int]$TimeoutSec,     # hard kill timeout
   [Parameter(Mandatory)][string]$WorkDir,     # cwd for the run (.data preload resolves here)
   [Parameter(Mandatory)][string]$Log,         # output log path
   [string]$HostDir,                           # optional DOLPHIN_HOST_DIR
   [switch]$NoRegions,                         # DOLPHIN_JITWASM_NO_REGIONS=1
-  [switch]$FpBatch                            # DOLPHIN_JITWASM_FP_BATCH=1
+  [switch]$FpBatch,                           # DOLPHIN_JITWASM_FP_BATCH=1
+  [switch]$BatchRegions,                      # DOLPHIN_JITWASM_BATCH_REGIONS=1
+  [switch]$Count                              # DOLPHIN_JITWASM_COUNT=1 (executed instruction/block counters)
 )
 if ($HostDir) { $env:DOLPHIN_HOST_DIR = $HostDir }
 if ($NoRegions) { $env:DOLPHIN_JITWASM_NO_REGIONS = '1' }
 if ($FpBatch) { $env:DOLPHIN_JITWASM_FP_BATCH = '1' }
+if ($BatchRegions) { $env:DOLPHIN_JITWASM_BATCH_REGIONS = '1' }
+if ($Count) { $env:DOLPHIN_JITWASM_COUNT = '1' }
 $err = "$Log.err"
 $p = Start-Process -FilePath $Node -PassThru -NoNewWindow -WorkingDirectory $WorkDir `
   -RedirectStandardOutput $Log -RedirectStandardError $err `

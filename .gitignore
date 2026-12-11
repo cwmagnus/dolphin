@@ -52,3 +52,11 @@ CMakeUserPresets.json
 
 # Python bytecode from Tools/web scripts
 __pycache__/
+
+# local test-harness artifacts (sandbox rewrites / run logs)
+/.ssh/
+/Python/
+/ab3_ctrl.log
+/bench_region_*.log
+/mkw_batch*.log
+/mkw_ctrl_fetched.log
