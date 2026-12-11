@@ -2843,17 +2843,31 @@ public:
     f.Emit(Op::I32Or);
 
     // The product, and whether it underflowed (tiny, or zero although neither factor is).
+    // "tiny (0 < |p| < bound) or (p is zero with both factors nonzero)" collapses to one
+    // unsigned range test, |p| <u bound, gated on both factors being nonzero: a zero factor
+    // makes a zero product exact, and a nonzero product implies both factors are nonzero.
     f.LocalGet(a_local);
     f.LocalGet(c_local);
     f.Emit(Op::F64Mul);
     f.LocalSet(result);
-    PushIsTiny(result, DOUBLE_MIN_NORMAL);
-    f.Emit(Op::I32Or);
-    PushIsZero(result);
-    PushIsZero(a_local);
+    f.LocalGet(result);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.I64Const(static_cast<s64>(DOUBLE_MIN_NORMAL));
+    f.Emit(Op::I64LtU);
+    f.LocalGet(a_local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.Emit(Op::I64Eqz);
     f.Emit(Op::I32Eqz);
     f.Emit(Op::I32And);
-    PushIsZero(c_local);
+    f.LocalGet(c_local);
+    f.Emit(Op::I64ReinterpretF64);
+    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+    f.Emit(Op::I64And);
+    f.Emit(Op::I64Eqz);
     f.Emit(Op::I32Eqz);
     f.Emit(Op::I32And);
     f.Emit(Op::I32Or);
