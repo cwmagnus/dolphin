@@ -14,7 +14,8 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), threading: $('threading'), speedLimit: $('speedLimit'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), speedLimit: $('speedLimit'),
+  backgroundShaders: $('backgroundShaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -191,6 +192,7 @@ function updateButtons() {
   ui.stop.disabled = !running;
   ui.backend.disabled = running || finished;
   ui.threading.disabled = running || finished;
+  ui.backgroundShaders.disabled = running || finished;
   if (!running && !finished) ui.threading.value = localStorage.getItem(threadingKey()) ?? '';
 }
 
@@ -207,6 +209,14 @@ ui.speedLimit.checked = localStorage.getItem(SPEED_LIMIT_KEY) !== 'off';
 ui.speedLimit.addEventListener('change', () => {
   localStorage.setItem(SPEED_LIMIT_KEY, ui.speedLimit.checked ? 'on' : 'off');
   if (running) Module._dolphin_web_set_speed_limit(ui.speedLimit.checked ? 1 : 0);
+});
+
+// "Compile shaders in the background": Dolphin's "asynchronous (skip drawing)" shader mode, which
+// the browser makes possible by compiling in its GPU process (KHR_parallel_shader_compile).
+const BACKGROUND_SHADERS_KEY = 'dolphin.backgroundShaders';
+ui.backgroundShaders.checked = localStorage.getItem(BACKGROUND_SHADERS_KEY) !== 'off';
+ui.backgroundShaders.addEventListener('change', () => {
+  localStorage.setItem(BACKGROUND_SHADERS_KEY, ui.backgroundShaders.checked ? 'on' : 'off');
 });
 
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
@@ -234,6 +244,8 @@ function boot(state = null) {
       single: ['--config', 'Dolphin.Core.CPUThread=False'],
     }[ui.threading.value] ?? [],
     ...(ui.speedLimit.checked ? [] : ['--config', 'Dolphin.Core.EmulationSpeed=0']),
+    // 3 = ShaderCompilationMode::AsynchronousSkipRendering.
+    ...(ui.backgroundShaders.checked ? ['--config', 'Graphics.Settings.ShaderCompilationMode=3'] : []),
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False

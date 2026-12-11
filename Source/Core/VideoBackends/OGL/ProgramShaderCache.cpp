@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/FileUtil.h"
 #include "Common/GL/GLContext.h"
+#include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
@@ -79,7 +81,15 @@ static const bool s_batch_supported = std::getenv("DOLPHIN_WEB_NO_SHADER_BATCH")
 static constexpr bool s_batch_supported = false;
 #endif
 static bool s_batching = false;
+// Programs linked in the open batches; s_batch_starts has where each open batch's begin.
 static std::vector<PipelineProgram*> s_batch_programs;
+static std::vector<size_t> s_batch_starts;
+// Batches ended without waiting (EndBatchDeferred), by ticket.
+static std::map<u64, std::vector<PipelineProgram*>> s_deferred_batches;
+static u64 s_next_ticket = 1;
+#ifdef __EMSCRIPTEN__
+static constexpr GLenum COMPLETION_STATUS_KHR = 0x91B1;
+#endif
 
 static std::string GetGLSLVersionString()
 {
@@ -579,25 +589,100 @@ void ProgramShaderCache::InvalidateVertexFormatIfBound(GLuint vao)
 
 void ProgramShaderCache::BeginBatch()
 {
-  s_batching = s_batch_supported;
+  if (!s_batch_supported)
+    return;
+  s_batch_starts.push_back(s_batch_programs.size());
+  s_batching = true;
+}
+
+void ProgramShaderCache::FinishProgram(const PipelineProgram* prog)
+{
+  if (!prog->pending_finish)
+    return;
+  prog->pending_finish = false;
+  // A program that doesn't link draws nothing; the reason is logged and written to a file.
+  CheckProgramLinkResult(prog->shader.glprogid, {}, {}, {});
+  const_cast<SHADER&>(prog->shader).SetProgramVariables();
 }
 
 void ProgramShaderCache::EndBatch()
 {
-  if (!s_batching)
+  if (s_batch_starts.empty())
     return;
-  s_batching = false;
-  if (s_batch_programs.empty())
+  const size_t start = s_batch_starts.back();
+  s_batch_starts.pop_back();
+  s_batching = !s_batch_starts.empty();
+  if (start == s_batch_programs.size())
     return;
 
   Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
-  for (PipelineProgram* prog : s_batch_programs)
+  for (size_t i = start; i < s_batch_programs.size(); i++)
+    FinishProgram(s_batch_programs[i]);
+  s_batch_programs.resize(start);
+}
+
+bool ProgramShaderCache::SupportsDeferredBatches()
+{
+#ifdef __EMSCRIPTEN__
+  static const bool supported =
+      s_batch_supported && GLExtensions::Supports("GL_KHR_parallel_shader_compile") &&
+      std::getenv("DOLPHIN_WEB_NO_BACKGROUND_SHADERS") == nullptr;
+  return supported;
+#else
+  return false;
+#endif
+}
+
+u64 ProgramShaderCache::EndBatchDeferred()
+{
+  if (!SupportsDeferredBatches())
   {
-    // A program that doesn't link draws nothing; the reason is logged and written to a file.
-    CheckProgramLinkResult(prog->shader.glprogid, {}, {}, {});
-    prog->shader.SetProgramVariables();
+    EndBatch();
+    return 0;
   }
-  s_batch_programs.clear();
+  if (s_batch_starts.empty())
+    return 0;
+  const size_t start = s_batch_starts.back();
+  s_batch_starts.pop_back();
+  s_batching = !s_batch_starts.empty();
+  if (start == s_batch_programs.size())
+    return 0;
+
+  const u64 ticket = s_next_ticket++;
+  s_deferred_batches[ticket].assign(s_batch_programs.begin() + start, s_batch_programs.end());
+  s_batch_programs.resize(start);
+  return ticket;
+}
+
+bool ProgramShaderCache::IsBatchReady(u64 ticket)
+{
+#ifdef __EMSCRIPTEN__
+  const auto it = s_deferred_batches.find(ticket);
+  if (it == s_deferred_batches.end())
+    return true;
+  for (PipelineProgram* prog : it->second)
+  {
+    if (!prog->pending_finish)
+      continue;
+    // Doesn't wait (KHR_parallel_shader_compile), unlike asking for the link status.
+    GLint done = 1;
+    glGetProgramiv(prog->shader.glprogid, COMPLETION_STATUS_KHR, &done);
+    if (!done)
+      return false;
+  }
+#endif
+  return true;
+}
+
+void ProgramShaderCache::FinishBatch(u64 ticket)
+{
+  const auto it = s_deferred_batches.find(ticket);
+  if (it == s_deferred_batches.end())
+    return;
+  Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
+  for (PipelineProgram* prog : it->second)
+    FinishProgram(prog);
+  s_deferred_batches.erase(it);
 }
 
 void ProgramShaderCache::InvalidateLastProgram()
@@ -695,6 +780,7 @@ PipelineProgram* ProgramShaderCache::GetPipelineProgram(const GLVertexFormat* ve
         iter->second->reference_count++;
         return iter->second.get();
       }
+      prog->pending_finish = true;
       s_batch_programs.push_back(prog.get());
       auto ip = s_pipeline_programs.emplace(key, std::move(prog));
       return ip.first->second.get();
@@ -740,6 +826,8 @@ void ProgramShaderCache::ReleasePipelineProgram(PipelineProgram* prog)
     return;
 
   std::erase(s_batch_programs, prog);
+  for (auto& [ticket, programs] : s_deferred_batches)
+    std::erase(programs, prog);
   prog->shader.Destroy();
 
   std::lock_guard guard{s_pipeline_program_lock};

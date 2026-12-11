@@ -62,6 +62,8 @@ struct PipelineProgram
   SHADER shader;
   std::atomic_size_t reference_count{1};
   bool binary_retrieved = false;
+  // Linked in a batch, and not yet checked (ProgramShaderCache::FinishProgram).
+  mutable bool pending_finish = false;
 };
 
 class ProgramShaderCache
@@ -106,6 +108,12 @@ public:
   // See AbstractGfx::BeginShaderBatch.
   static void BeginBatch();
   static void EndBatch();
+  static bool SupportsDeferredBatches();
+  static u64 EndBatchDeferred();
+  static bool IsBatchReady(u64 ticket);
+  static void FinishBatch(u64 ticket);
+  // Checks a program linked in a batch and sets its uniforms, if that is still to do.
+  static void FinishProgram(const PipelineProgram* prog);
 
 private:
   using PipelineProgramMap =

@@ -167,6 +167,19 @@ public:
   // used before then.
   virtual void BeginShaderBatch() {}
   virtual void EndShaderBatch() {}
+  // Ends a batch without waiting for it: returns a ticket for the work started since the matching
+  // BeginShaderBatch, which IsShaderBatchReady polls. FinishShaderBatch completes it (waiting if
+  // need be); objects of a batch that is not finished yet are finished when first used.
+  // 0 means there was nothing to wait for. Only backends that compile in the background (WebGL's
+  // KHR_parallel_shader_compile) return other tickets.
+  virtual bool SupportsDeferredShaderBatches() const { return false; }
+  virtual u64 EndShaderBatchDeferred()
+  {
+    EndShaderBatch();
+    return 0;
+  }
+  virtual bool IsShaderBatchReady(u64 ticket) { return true; }
+  virtual void FinishShaderBatch(u64 ticket) {}
 
   // For opengl's glDrawBuffer
   virtual void SelectLeftBuffer() {}

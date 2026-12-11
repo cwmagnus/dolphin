@@ -17,6 +17,11 @@ the first frame after a state is loaded still takes 630 - 660 ms (see 2).
 Tried and dropped: not asking for each shader's compile result while the game runs. The pauses
 got longer (233 - 285 ms of shader time in pauses against 157 - 177 ms).
 
+Shaders the game hasn't used before compile in the browser's background now
+(KHR_parallel_shader_compile, with Dolphin's "asynchronous (skip drawing)" mode, which the page's
+"Compile shaders in the background" setting turns on): without a shader cache, the shader time
+in a race's pauses went from 245 ms to 30 ms. Not measured on a quiet machine yet.
+
 Ubershaders (Graphics.Settings.ShaderCompilationMode=1) draw nothing at all on WebGL.
 
 ## 2. The pause when a save state is loaded

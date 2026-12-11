@@ -86,6 +86,12 @@ private:
 
   std::deque<WorkItemPtr> m_completed_work;
   std::mutex m_completed_work_lock;
+
+  // Without worker threads, on a backend that compiles in the background (WebGL): items whose
+  // compile was started, with their AbstractGfx shader batch ticket. Only the thread that queues
+  // work uses this.
+  std::deque<std::pair<u64, WorkItemPtr>> m_deferred_work;
+  void FinishDeferredWork(bool wait);
 };
 
 }  // namespace VideoCommon

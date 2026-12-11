@@ -3,6 +3,7 @@
 
 #include "VideoCommon/AsyncShaderCompiler.h"
 
+#include <chrono>
 #include <thread>
 
 #include "Common/Assert.h"
@@ -11,6 +12,8 @@
 
 #include "Core/Core.h"
 #include "Core/System.h"
+
+#include "VideoCommon/AbstractGfx.h"
 
 namespace VideoCommon
 {
@@ -30,7 +33,23 @@ void AsyncShaderCompiler::QueueWorkItem(WorkItemPtr item, u32 priority)
   // If no worker threads are available, compile synchronously.
   if (!HasWorkerThreads())
   {
-    item->Compile();
+    if (g_gfx && g_gfx->SupportsDeferredShaderBatches())
+    {
+      // The backend compiles in the background: start the compile, and retrieve the item once
+      // it is done (FinishDeferredWork).
+      g_gfx->BeginShaderBatch();
+      item->Compile();
+      const u64 ticket = g_gfx->EndShaderBatchDeferred();
+      if (ticket != 0)
+      {
+        m_deferred_work.emplace_back(ticket, std::move(item));
+        return;
+      }
+    }
+    else
+    {
+      item->Compile();
+    }
     m_completed_work.push_back(std::move(item));
   }
   else
@@ -41,8 +60,35 @@ void AsyncShaderCompiler::QueueWorkItem(WorkItemPtr item, u32 priority)
   }
 }
 
+void AsyncShaderCompiler::FinishDeferredWork(bool wait)
+{
+  // Finishing an item costs too (WebGL: asking for the link result and setting uniforms, round
+  // trips to the browser's GPU process), so without waiting, a frame finishes what fits in a
+  // few milliseconds and leaves the rest for the next.
+  constexpr auto BUDGET = std::chrono::milliseconds(3);
+  const auto start = std::chrono::steady_clock::now();
+  while (!m_deferred_work.empty())
+  {
+    auto& [ticket, item] = m_deferred_work.front();
+    if (!wait && (!g_gfx->IsShaderBatchReady(ticket) ||
+                  std::chrono::steady_clock::now() - start > BUDGET))
+    {
+      // Others may be done already; they are retrieved in order, which keeps this cheap.
+      break;
+    }
+    g_gfx->FinishShaderBatch(ticket);
+    {
+      std::lock_guard guard(m_completed_work_lock);
+      m_completed_work.push_back(std::move(item));
+    }
+    m_deferred_work.pop_front();
+  }
+}
+
 void AsyncShaderCompiler::RetrieveWorkItems()
 {
+  FinishDeferredWork(false);
+
   std::deque<WorkItemPtr> completed_work;
   {
     std::lock_guard guard(m_completed_work_lock);
@@ -58,6 +104,8 @@ void AsyncShaderCompiler::RetrieveWorkItems()
 
 bool AsyncShaderCompiler::HasPendingWork()
 {
+  if (!m_deferred_work.empty())
+    return true;
   std::lock_guard guard(m_pending_work_lock);
   return !m_pending_work.empty() || m_busy_workers.load() != 0;
 }
@@ -70,6 +118,13 @@ bool AsyncShaderCompiler::HasCompletedWork()
 
 void AsyncShaderCompiler::ClearAllWork()
 {
+  for (auto& [ticket, item] : m_deferred_work)
+  {
+    if (g_gfx)
+      g_gfx->FinishShaderBatch(ticket);
+  }
+  m_deferred_work.clear();
+
   {
     std::lock_guard guard(m_pending_work_lock);
     m_pending_work.clear();
@@ -84,6 +139,8 @@ void AsyncShaderCompiler::ClearAllWork()
 bool AsyncShaderCompiler::WaitUntilCompletion(
     const std::function<void(size_t, size_t)>& progress_callback)
 {
+  FinishDeferredWork(true);
+
   if (!HasPendingWork())
     return true;
 

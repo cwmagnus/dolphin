@@ -69,6 +69,10 @@ public:
   void WaitForGPUIdle() override;
   void BeginShaderBatch() override;
   void EndShaderBatch() override;
+  bool SupportsDeferredShaderBatches() const override;
+  u64 EndShaderBatchDeferred() override;
+  bool IsShaderBatchReady(u64 ticket) override;
+  void FinishShaderBatch(u64 ticket) override;
   void OnConfigChanged(u32 bits) override;
 
   void SelectLeftBuffer() override;

@@ -281,6 +281,26 @@ void OGLGfx::EndShaderBatch()
   ProgramShaderCache::EndBatch();
 }
 
+bool OGLGfx::SupportsDeferredShaderBatches() const
+{
+  return ProgramShaderCache::SupportsDeferredBatches();
+}
+
+u64 OGLGfx::EndShaderBatchDeferred()
+{
+  return ProgramShaderCache::EndBatchDeferred();
+}
+
+bool OGLGfx::IsShaderBatchReady(u64 ticket)
+{
+  return ProgramShaderCache::IsBatchReady(ticket);
+}
+
+void OGLGfx::FinishShaderBatch(u64 ticket)
+{
+  ProgramShaderCache::FinishBatch(ticket);
+}
+
 void OGLGfx::Draw(u32 base_vertex, u32 num_vertices)
 {
   glDrawArrays(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(), base_vertex,
@@ -656,6 +676,8 @@ void OGLGfx::SetPipeline(const AbstractPipeline* pipeline)
     ApplyBlendingState(static_cast<const OGLPipeline*>(pipeline)->GetBlendingState());
     ProgramShaderCache::BindVertexFormat(
         static_cast<const OGLPipeline*>(pipeline)->GetVertexFormat());
+    // A program linked in a batch may not have been checked yet.
+    ProgramShaderCache::FinishProgram(static_cast<const OGLPipeline*>(pipeline)->GetProgram());
     static_cast<const OGLPipeline*>(pipeline)->GetProgram()->shader.Bind();
   }
   else
