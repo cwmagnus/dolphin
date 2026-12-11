@@ -111,6 +111,7 @@ private:
 
   // Installed functions (by function pointer) and their data.
   std::unordered_map<void (*)(), BlockData> m_functions;
-  // Link slots of destroyed blocks, kept until the block cache has unlinked them.
-  std::vector<std::unique_ptr<u32[]>> m_link_slots_to_free;
+  // Data of destroyed blocks, kept until the block cache has unlinked them and their functions
+  // can't be running any more (see OnBlockDestroyed).
+  std::vector<BlockData> m_block_data_to_free;
 };

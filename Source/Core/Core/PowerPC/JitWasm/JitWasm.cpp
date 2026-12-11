@@ -1318,20 +1318,14 @@ public:
   // ---- Instruction batching (see WASM_BATCHING_DESIGN.md) -------------------------------
   //
   // A batched block marks `block_slow` instead of running the Interpreter when a fast path can't
-  // handle an instruction, and leaves the block through a replay of the ops up to and including
-  // it (EmitDirtyCheck). The check runs right after the marking op, so a mark never escapes the
+  // handle an instruction, and leaves the block through a replay of that instruction
+  // (EmitDirtyCheck). The check runs right after the marking op, so a mark never escapes the
   // op that set it: at every op boundary block_slow is zero, the fast paths after a mark never
   // run, and the replay sees exactly the state the clean fast paths produced.
 
   // Set when the op being emitted can mark the block slow (a fast path bailed); the main loop
   // follows marking ops with EmitDirtyCheck.
   bool op_may_go_slow = false;
-  // The number of ops [0, replay_count) the replay walks, from replay_buffer, whose instruction
-  // words are snapshotted into instructions at replay_index_base + i.
-  u32 replay_count = 0;
-  u32 replay_index_base = 0;
-  const PPCAnalyst::CodeBuffer* replay_buffer = nullptr;
-
   // Marks the block slow: the current op's fast path bailed.
   void MarkBlockSlow()
   {
@@ -1342,64 +1336,41 @@ public:
     f.LocalSet(block_slow);
   }
 
-  // Replays the ops [0, replay_count) through the Interpreter, from the state the fast paths left
-  // in memory and the cached locals. Stops when an instruction branches or raises an exception
-  // (pc is stored for the exception exit); the caller finishes the exit.
-  void EmitReplay()
+  // Runs the marking op through the Interpreter, from the state the fast paths left in memory and
+  // the cached locals. Only that op: the ones before it already ran on their fast paths, and
+  // running them again would apply them twice (addi r3,r3,1; update forms; fadd f1,f1,f2...).
+  // pc is the op's address for an exception exit; npc is where the block is left to.
+  void EmitReplay(const PPCAnalyst::CodeOp& op)
   {
-    // The cached register locals hold this block's real state up to the marking op (nothing after
-    // it ran); the Interpreter reads memory.
     FlushGprs(written_gprs);
     FlushCRs(written_crs);
-    f.Block();
-    const u32 brk = f.Depth() - 1;
-    for (u32 i = 0; i < replay_count; i++)
-    {
-      const PPCAnalyst::CodeOp& op = (*replay_buffer)[i];
-      if (op.skip)
-        continue;
-      const u32 index = replay_index_base + i;
-      StoreConst(&ppc.pc, op.address);
-      StoreConst(&ppc.npc, op.address + 4);
-      f.I32Const(Ptr(&c.interpreter));
-      f.I32Const(Ptr(&instructions[index]));
-      f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
-      // The instruction branched or ended execution: leave through the Interpreter's npc.
-      f.LoadAbs32(&ppc.npc);
-      f.I32Const(op.address + 4);
-      f.Emit(Op::I32Ne);
-      f.If();
-      f.Br(brk);
-      f.End();
-      // The instruction raised an exception (privileged instruction, DSI, ...): leave through it.
-      f.LoadAbs32(&ppc.Exceptions);
-      f.I32Const(0);
-      f.Emit(Op::I32Ne);
-      f.If();
-      StoreConst(&ppc.pc, op.address);
-      f.Br(brk);
-      f.End();
-    }
-    f.End();
+    StoreConst(&ppc.pc, op.address);
+    StoreConst(&ppc.npc, op.address + 4);
+    instructions[current_index] = op.inst;
+    f.I32Const(Ptr(&c.interpreter));
+    f.I32Const(Ptr(&instructions[current_index]));
+    f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
   }
 
-  // After an op that can mark: if it did, replay the block's ops so far through the Interpreter
-  // and leave through its result (npc or exception), reloading the cached registers first. The
+  // After an op that can mark: if it did, run it through the Interpreter (EmitReplay) and leave
+  // through its result (npc or exception), reloading the cached registers first. The
   // FPU-unavailable check the clean fast paths make before the first FPU op can't fire here:
   // block_slow is zero at every op boundary, so the check already ran and passed.
-  void EmitDirtyCheck()
+  void EmitDirtyCheck(const PPCAnalyst::CodeOp& op)
   {
     f.LocalGet(block_slow);
     f.If();
-    EmitReplay();
+    EmitReplay(op);
     f.LoadAbs32(&ppc.Exceptions);
     f.I32Const(EXCEPTION_DSI | EXCEPTION_PROGRAM | EXCEPTION_FPU_UNAVAILABLE);
     f.Emit(Op::I32And);
     f.If();
     ExitBlock(ExitKind::CheckExceptions);
     f.End();
-    ReloadGprs(written_gprs);
-    ReloadCRs(written_crs);
+    // Also the registers the op writes that nothing before it wrote: the exit code writes back
+    // every register the block writes, and a later op may be what puts them in that set.
+    ReloadGprs(written_gprs | op.regsOut);
+    ReloadCRs(written_crs | op.crOut);
     EndBlockFromNpc();
     f.End();
   }
@@ -2173,18 +2144,7 @@ public:
       EmitIdle(op, block_start, target);
       EndBlockTo(target);
       if (inst.OPCD == 16)
-      {
-        // Batching: a conditional branch that decrements CTR must not fall through - a replay of
-        // the block would decrement CTR a second time (see WASM_BATCHING_DESIGN.md). Both paths
-        // leave the block.
-        if (batching && (inst.BO & BO_DONT_DECREMENT_FLAG) == 0)
-        {
-          f.Else();
-          EndBlockTo(op.address + 4);
-          unconditional = true;
-        }
         f.End();
-      }
       return true;
     }
     if (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528))
@@ -2209,13 +2169,6 @@ public:
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
       EmitIdle(op, block_start, std::nullopt);
       EndBlockToLocal(value);
-      if (batching && is_lr && (inst.BO_2 & BO_DONT_DECREMENT_FLAG) == 0)
-      {
-        // Batching: bclr decrements CTR, so it must not fall through (see the OPCD 16 case).
-        f.Else();
-        EndBlockTo(op.address + 4);
-        unconditional = true;
-      }
       f.End();
       return true;
     }
@@ -2619,7 +2572,7 @@ public:
         f.Br(2);
       }
       f.End();
-      if (store && c.gather_pipe_page && !batching)
+      if (store && c.gather_pipe_page)
       {
         PushIsGatherPipe();
         f.If();
@@ -2704,7 +2657,7 @@ public:
           f.Br(3);
         }
         f.End();
-        if (store && c.gather_pipe_page && !batching)
+        if (store && c.gather_pipe_page)
         {
           PushIsGatherPipe();
           f.If();
@@ -4099,19 +4052,8 @@ public:
       }
     }
 
-    // Batching (see WASM_BATCHING_DESIGN.md): snapshot the instruction words for the replay, and
-    // clear the block's slow flag (region blocks share the locals; an earlier block may have
-    // marked).
-    replay_index_base = index_base;
-    replay_buffer = &code_buffer;
-    if (batching)
-    {
-      for (u32 i = 0; i < num_instructions; i++)
-      {
-        if (!code_buffer[i].skip)
-          instructions[index_base + i] = code_buffer[i].inst;
-      }
-    }
+    // Batching (see WASM_BATCHING_DESIGN.md): clear the block's slow flag (region blocks share
+    // the locals; an earlier block may have marked).
     f.I32Const(0);
     f.LocalSet(block_slow);
 
@@ -4238,11 +4180,10 @@ public:
         else
           EmitInterpreterCall(op);
       }
-      // Batching: the op's fast path bailed - replay the block so far and leave through it.
+      // Batching: the op's fast path bailed - run it in the Interpreter and leave through it.
       if (batching && op_may_go_slow)
       {
-        replay_count = i + 1;
-        EmitDirtyCheck();
+        EmitDirtyCheck(op);
       }
       if (WantListing())
       {
@@ -4677,8 +4618,9 @@ bool JitWasm::BlockHasFunctionHooks() const
 
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
 {
-  // Link slots of destroyed blocks are freed here, once the block cache is done unlinking them.
-  m_link_slots_to_free.clear();
+  // The data of destroyed blocks is freed here: the block cache is done unlinking them, and none
+  // of their functions is running (see OnBlockDestroyed).
+  m_block_data_to_free.clear();
 
   // The debugger and profiler rely on Cached Interpreter code, and HLE hooks are rare.
   if (IsDebuggingEnabled() || IsProfilingEnabled() || BlockHasFunctionHooks())
@@ -4731,8 +4673,12 @@ void JitWasm::OnBlockDestroyed(const JitBlock& block)
   if (it == m_functions.end())
     return;
 
-  // The block cache unlinks the block's exits after this, which writes to its link slots.
-  m_link_slots_to_free.push_back(std::move(it->second.link_slots));
+  // The block cache unlinks the block's exits after this, which writes to its link slots. And the
+  // block's function may be the one running: an Interpreter store that fills the gather pipe
+  // invalidates the block at pc (JitInterface::CompileExceptionCheck), and the function still
+  // reads its instructions and writes its exit caches on the way out. Keep all of it until the
+  // next DoJit, which the dispatcher calls with no generated code on the stack.
+  m_block_data_to_free.push_back(std::move(it->second));
   m_functions.erase(it);
   dolphin_jit_wasm_release(FunctionPtr(function));
 }

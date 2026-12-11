@@ -73,7 +73,7 @@ if [ -n "$REMOTE" ]; then
     rsh "powershell -NoProfile -ExecutionPolicy Bypass -File $RWORK/run_remote_batch.ps1 -JobFile $RWORK/remote_jobs.txt -Node $RNODE -Bin $RBIN/dolphin-emu-nogui.js -WorkDir $RBIN -HostDir $RWORK -OutDir $RWORK -Jobs $JOBS" \
       || echo "run_tests: warning: remote batch reported failure" >&2
     local labels=() label
-    while IFS='|' read -r label _ _ _ _; do labels+=("$REMOTE:$RWORK/$label.log"); done < "$REMOTE_SPEC"
+    while IFS='|' read -r label _; do labels+=("$REMOTE:$RWORK/$label.log"); done < "$REMOTE_SPEC"
     scp -q "${SSH_OPTS[@]}" "${labels[@]}" "$WORK/" || echo "run_tests: warning: some remote logs could not be fetched" >&2
     : > "$REMOTE_SPEC"
   }
@@ -155,12 +155,13 @@ run() {  # run <label> <dol> <core> <timeout> [env...]
     # build's node-pre.js mounts DOLPHIN_HOST_DIR at /host inside the emscripten FS, and
     # Boot.cpp's existence check runs against that virtual FS, so plain host paths are not
     # visible to the emulator.
-    local nr=0 fb=0 kv
+    local nr=0 fb=0 br=0 kv
     for kv in "$@"; do
       [ "$kv" = DOLPHIN_JITWASM_NO_REGIONS=1 ] && nr=1
       [ "$kv" = DOLPHIN_JITWASM_FP_BATCH=1 ] && fb=1
+      [ "$kv" = DOLPHIN_JITWASM_BATCH_REGIONS=1 ] && br=1
     done
-    echo "$label|$(basename "$dol")|$core|$tmo|$nr|$fb" >> "$REMOTE_SPEC"
+    echo "$label|$(basename "$dol")|$core|$tmo|$nr|$fb|$br" >> "$REMOTE_SPEC"
     return 0
   fi
   env "$@" timeout -s KILL "$tmo" "$DOLPHIN_NODE_WIN" "$BIN_WIN" -p headless -v Null \
@@ -188,19 +189,21 @@ do_selftest() {
   local out=$WORK/selftest_results.txt; : > "$out"
   local s var core
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch; do
+    for var in interp ci jit noreg batch regbatch; do
       case $var in
         interp) core=0 ;;
         ci)     core=5 ;;
         jit)    core=6 ;;
         noreg)  core=6 ;;
         batch)  core=6 ;;
+        regbatch) core=6 ;;
       esac
       # batch = the FP-batching replay path on plain blocks (no regions); correctness must be
-      # identical to jit/noreg, so it shares their expected checksums. BATCH_REGIONS is not
-      # covered here on purpose: it is debug-only and currently OOMs (see WASM_BATCHING_DESIGN.md).
+      # identical to jit/noreg, so it shares their expected checksums. regbatch = the same inside
+      # region functions (BATCH_REGIONS), through the native replay helper.
       case $var in
         noreg) ( DOLPHIN_JITWASM_NO_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+        regbatch) ( DOLPHIN_JITWASM_FP_BATCH=1 DOLPHIN_JITWASM_BATCH_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         batch) ( DOLPHIN_JITWASM_FP_BATCH=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         *)     ( run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
       esac
@@ -211,7 +214,7 @@ do_selftest() {
   flush_remote
   local fails=0 line s var cs ecore exp
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch; do
+    for var in interp ci jit noreg batch regbatch; do
       cs=$(grep -o 'checksum [0-9a-f]*' "$WORK/stab_${s}_${var}.log" | head -1 | awk '{print $2}')
       echo "seed=$s var=$var checksum=${cs:-NONE}" >> "$out"
     done
@@ -224,7 +227,7 @@ do_selftest() {
     exp=$(grep "seed=$s core=$ecore " "$EXPECTED" | awk '{print $NF}')
     if [ "$cs" != "$exp" ]; then echo "MISMATCH: $line expected=${exp:-?}" >&2; fails=$((fails+1)); fi
   done < "$out"
-  local total=$(( $(echo $SEEDS | wc -w) * 5 ))
+  local total=$(( $(echo $SEEDS | wc -w) * 6 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
 }

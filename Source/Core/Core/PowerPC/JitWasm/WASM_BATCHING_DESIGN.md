@@ -283,3 +283,67 @@ B4 feasibility CONFIRMED: Source/Web/library_dolphin.js resolves the emitted imp
   -> ab3 batch (~22:12) -> count_b noreg -Count 300s (~22:17) -> regions_b DEFAULT-config 300s
   (~22:23, same-machine regions-vs-noreg answer). Examples: example_runner_count_b.ps1,
   example_runner_regions_b.ps1.
+
+---
+
+## Session 7 (2026-12-11) -- batching was never a speedup: replay model corrected again
+
+### Findings
+1. **The "561%/583%" batch result was a hung game, not speed.** ab3 batch arm (node b, noreg):
+   compiled blocks stall at ~10.0k (control: 27.7k by 30 s emulated, 56k by 570 s) and the PC
+   sits at 80226194 for the rest of the run. Cause: the mark-and-exit replay re-ran ops
+   `[0, i]` through the Interpreter although ops `[0, i)` had already run on their fast paths
+   and their results were in the locals/ps registers -- every non-idempotent op before the mark
+   was applied twice (`addi r3,r3,1`, update forms, `fadd f1,f1,f2`...). The session-4 model is
+   UNSOUND as well. The selftest never caught it because its blocks rarely mark at run time.
+   Always compare `[jit] compiled` at matched emulated time before quoting a speed.
+2. **Corrected model: the replay is the marking op alone.** State before op i is clean, so the
+   dirty path is: flush, set pc/npc, one Interpreter call for op i, reload (written registers
+   plus op i's outputs -- the shared exit code writes back the block's whole written set), leave
+   through npc. Emission is O(1) per mark, which also removes the quadratic blowup behind the
+   region+batch `Zone` OOM. No native helper (B4) is needed; B4 was implemented, validated on the
+   selftest, and then dropped as dead weight once the window became one op.
+3. With a one-op replay the batch-only special cases are gone: CTR-decrementing branches fall
+   through as usual, and the inline gather pipe paths stay on (no double FIFO write).
+4. **Latent use-after-free fixed (affects non-batch mode too).** An Interpreter store that fills
+   the gather pipe runs `GPFifo::CheckGatherPipe -> JitInterface::CompileExceptionCheck`, which
+   invalidates the block at `ppc.pc` when that address holds a store. If that is the block whose
+   function is running, `OnBlockDestroyed` freed its `instructions`/`exit_caches` at once (only
+   `link_slots` were deferred) and the function then wrote its exit inline cache into freed heap
+   -> corrupted malloc metadata -> `memory access out of bounds` in an unrelated `operator new`
+   seconds later. The replay made it deterministic (pc = the store's address; MKW block
+   0x80173224, psq_st x4 into the pipe); with EmitInterpreterCall pc is stale and it only fires
+   when the stale pc happens to be a store. Now the whole BlockData is kept until the next DoJit.
+5. **Consequence for the project:** corrected batching = "Interpreter call, then leave the block"
+   where the non-batched path is "Interpreter call, then carry on". It cannot win. Local MKW,
+   4 runs in parallel, 110 s wall: noreg 142.9 s emulated vs noreg+batch 131.5 s (-8%); regions
+   147.3 s vs region+batch 133.8 s (-9%); compiled-block curves identical (27658/27660 at 30 s).
+   Default-on = NO, and the env-gated path has no upside left; candidates are removal, or a real
+   transactional design (entry snapshot + rollback), which is a different project.
+
+### Harness
+- run_tests.sh selftest gained `regbatch` (FP_BATCH + BATCH_REGIONS): 48-run matrix, all match.
+- run_remote.ps1 sets its `$env:` switches in the CALLING process: arms run with `&` from one
+  runner inherit earlier arms' switches (mkw_regions_b2 silently ran with NO_REGIONS). One runner
+  process per configuration, or clear `Env:DOLPHIN_JITWASM_*` between arms.
+- node-pre.js only forwards `DOLPHIN_*` variables to getenv(); other names are silently dropped.
+- build.ps1 needs `-Emsdk C:\dev\emsdk` on this machine (default is D:\emsdk).
+
+### Perf lead (not investigated)
+MKW sits at 105-108% for long stretches on both node b and the dev machine, regions on or off,
+with the process at ~0.9 CPU-s per wall-s. That plateau is what the 105/106% medians measure, and
+it looks like waiting rather than JIT throughput. 106.7% = 64/60: one Windows timer tick
+(15.625 ms) per emulated frame, the signature of a timed wait >= 1 ms once per frame being rounded
+up to the OS tick (node a's flat 64-69% may be the same quantization at 1-2 ticks per frame).
+Not the headless main loop (100 ms sleep, and PROXY_TO_PTHREAD keeps the real main thread in the
+event loop) and not CoreTiming::Throttle (returns early when speed is unlimited). Suspects: a
+timed Event/condvar wait on the CPU thread's per-frame path (DVD thread result wait, presenter,
+audio). The CPU-bound phases are the dips (58-72% on node b). Quote dip-phase speed until the
+plateau is explained; removing it could matter more than any JIT work.
+
+### Session 7 gate results
+- Node a, region+batch 600 s wall (the config that OOM'd at 0.7 s emulated): 483 s emulated,
+  35.2k blocks, no OOM, no fault. Median 60% vs 67% for plain regions on the same machine.
+- Node b, clean 600 s each, alone on the machine: regions ON vs OFF both sit on the 106% plateau;
+  in the CPU-bound dips regions run 73/91, 77/70, 87/88, 82/78% where noreg runs 58/64, 60/65,
+  85/84, 72/74% (30 s buckets at 120, 270, 390, 540 s). Regions earn their complexity.
