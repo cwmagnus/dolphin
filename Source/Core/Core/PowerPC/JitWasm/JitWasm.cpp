@@ -89,10 +89,6 @@ void HelperWrite16(PowerPC::MMU* mmu, u32 value, u32 address)
 }
 
 // The rare cases of the FP load/store conversions (subnormals).
-u64 HelperConvertToDouble(u32 value)
-{
-  return ConvertToDouble(value);
-}
 
 u32 HelperConvertToSingle(u64 value)
 {
@@ -2424,19 +2420,20 @@ public:
   // ConvertToDouble: the u32 in local `value` to the i64 local `result` (lfs, psq_l floats).
   void ConvertToDouble(u32 result)
   {
-    // Subnormals take the Interpreter's helper.
+    // Anything but a NaN converts exactly (subnormals too), which is what the instruction does.
     f.LocalGet(value);
     f.I32Const(0x7FFF'FFFF);
     f.Emit(Op::I32And);
-    f.I32Const(1);
-    f.Emit(Op::I32Sub);
-    f.I32Const(0x7F'FFFF);
-    f.Emit(Op::I32LtU);
+    f.I32Const(0x7F80'0000);
+    f.Emit(Op::I32LeU);
     f.If();
     f.LocalGet(value);
-    f.Call(Import(FunctionPtr(&HelperConvertToDouble), type_i_l));
+    f.Emit(Op::F32ReinterpretI32);
+    f.Emit(Op::F64PromoteF32);
+    f.Emit(Op::I64ReinterpretF64);
     f.LocalSet(result);
     f.Else();
+    // NaNs keep their bits, which a conversion would change (it quiets signaling ones):
     // ((x & 0xC0000000) << 32) | (y ? 7 << 59 : 0) | ((x & 0x3FFFFFFF) << 29), where y is the
     // inverted top exponent bit for normal numbers and the top exponent bit for 0, inf and NaN.
     f.LocalGet(value);
