@@ -236,6 +236,11 @@ void HelperYieldReturn(CoreTiming::CoreTimingManager* core_timing, PowerPC::Powe
   core_timing->Idle();
 }
 
+void HelperRespeculate(JitWasm* jit, u32 address)
+{
+  jit->Respeculate(address);
+}
+
 // Sends the gather pipe's full 32-byte blocks to the FIFO (after inline gather pipe writes).
 void HelperUpdateGatherPipe(GPFifo::GPFifoManager* gpfifo)
 {
@@ -627,6 +632,10 @@ public:
     // to the gather pipe, like Jit64's fast FIFO writes; 0 = none.
     GPFifo::GPFifoManager& gpfifo;
     u32 gather_pipe_page;
+    // For JitWasm::Respeculate: the JIT, and the function's counter of specialized code that
+    // didn't apply.
+    JitWasm* jit;
+    u32* speculation_misses;
   };
 
   explicit BlockCompiler(const Context& context) : c(context), ppc(context.ppc_state)
@@ -2846,6 +2855,30 @@ public:
         }
         f.Else();
       }
+      // The GQR isn't what it was when this was compiled, or had no integer type then: once
+      // that has happened often enough, compile the block again for what it is now.
+      if (InlineQuantization() && c.jit->MayRespeculate(op.address))
+      {
+        // $DOLPHIN_JITWASM_RESPECULATE_MISSES changes the number, for tests.
+        static const u32 MISSES = [] {
+          const char* const text = std::getenv("DOLPHIN_JITWASM_RESPECULATE_MISSES");
+          return text ? static_cast<u32>(std::strtoul(text, nullptr, 0)) : 64;
+        }();
+        f.StoreAbs32Begin();
+        f.LoadAbs32(c.speculation_misses);
+        f.I32Const(1);
+        f.Emit(Op::I32Add);
+        f.LocalTee(entry);
+        f.StoreAbs32End(c.speculation_misses);
+        f.LocalGet(entry);
+        f.I32Const(MISSES);
+        f.Emit(Op::I32Eq);
+        f.If();
+        f.I32Const(Ptr(c.jit));
+        f.I32Const(op.address);
+        f.Call(Import(FunctionPtr(&HelperRespeculate), type_ii));
+        f.End();
+      }
       push_arguments();
       if (store)
       {
@@ -3036,40 +3069,107 @@ public:
       f.Block();
       EmitQuantizedLoadStore(op, store, update, QuantizedMode::InlineOnly);
     }
+    const auto scalar = [&] {
+      if (store)
+      {
+        LoadPSBits(fr, 0);
+        f.LocalSet(bits0);
+        ConvertToSingle(bits0, true);
+        StoreHost32(0);
+        if (!single)
+        {
+          LoadPSBits(fr, 1);
+          f.LocalSet(bits0);
+          ConvertToSingle(bits0, true);
+          StoreHost32(4);
+        }
+      }
+      else
+      {
+        LoadHost32(0);
+        ConvertToDouble(bits0);
+        if (single)
+        {
+          f.I64Const(static_cast<s64>(0x3FF0'0000'0000'0000));  // 1.0
+          f.LocalSet(bits1);
+        }
+        else
+        {
+          LoadHost32(4);
+          ConvertToDouble(bits1);
+        }
+        StorePSBits(fr, 0, bits0);
+        StorePSBits(fr, 1, bits1);
+      }
+    };
+    // Pushes the v128 local with the bytes of its 32-bit lanes swapped.
+    const auto swap32 = [&](u32 local) {
+      f.LocalGet(local);
+      f.LocalGet(local);
+      EmitSimd(I8x16Shuffle);
+      for (u32 i = 0; i < 16; i++)
+        f.Emit(static_cast<u8>(i ^ 3));
+    };
+    // Both halves at once, for the values where a plain conversion does what the instruction
+    // does; the scalar code handles the others.
+    const auto vector = [&] {
+      if (store)
+      {
+        // Singles that convert back to the same double, and aren't flushed to zero (see
+        // ConvertToSingle: subnormal singles are; NaNs differ from everything).
+        LoadPSVector(fr, -1);
+        f.LocalTee(va);
+        EmitSimd(F32x4DemoteF64x2Zero);
+        f.LocalTee(vr);
+        EmitSimd(F64x2PromoteLowF32x4);
+        f.LocalGet(va);
+        EmitSimd(F64x2Ne);
+        PushLanesTiny(va, SINGLE_MIN_NORMAL);
+        EmitSimd(V128Or);
+        EmitSimd(V128AnyTrue);
+        f.Emit(Op::I32Eqz);
+        f.If();
+        f.LocalGet(a);
+        swap32(vr);
+        EmitSimd(V128Store64Lane);
+        f.EmitU32(0);
+        f.EmitU32(0);
+        f.Emit(0);
+        f.Else();
+        scalar();
+        f.End();
+      }
+      else
+      {
+        // Anything but NaNs (see ConvertToDouble).
+        f.LocalGet(a);
+        EmitSimd(V128Load64Zero);
+        f.EmitU32(0);
+        f.EmitU32(0);
+        f.LocalSet(vr);
+        swap32(vr);
+        f.LocalTee(vr);
+        f.LocalGet(vr);
+        EmitSimd(F32x4Ne);
+        EmitSimd(V128AnyTrue);
+        f.Emit(Op::I32Eqz);
+        f.If();
+        f.I32Const(0);
+        f.LocalGet(vr);
+        EmitSimd(F64x2PromoteLowF32x4);
+        StorePSVector(fr);
+        f.Else();
+        scalar();
+        f.End();
+      }
+    };
     FPMemoryAccess(
         op, single ? 4 : 8, [&] { PushFloatQuantization(inst.I, store ? 0 : 16); },
         [&] {
-          if (store)
-          {
-            LoadPSBits(fr, 0);
-            f.LocalSet(bits0);
-            ConvertToSingle(bits0, true);
-            StoreHost32(0);
-            if (!single)
-            {
-              LoadPSBits(fr, 1);
-              f.LocalSet(bits0);
-              ConvertToSingle(bits0, true);
-              StoreHost32(4);
-            }
-          }
+          if (!single && UseSimd())
+            vector();
           else
-          {
-            LoadHost32(0);
-            ConvertToDouble(bits0);
-            if (single)
-            {
-              f.I64Const(static_cast<s64>(0x3FF0'0000'0000'0000));  // 1.0
-              f.LocalSet(bits1);
-            }
-            else
-            {
-              LoadHost32(4);
-              ConvertToDouble(bits1);
-            }
-            StorePSBits(fr, 0, bits0);
-            StorePSBits(fr, 1, bits1);
-          }
+            scalar();
           if (update)
             StoreGprFromLocal(inst.RA, ea);
         },
@@ -3156,8 +3256,11 @@ public:
     V128And = 0x4E,
     V128AndNot = 0x4F,
     V128Or = 0x50,
+    F32x4Ne = 0x42,
     V128AnyTrue = 0x53,
+    V128Store64Lane = 0x5B,
     V128Load32Zero = 0x5C,
+    V128Load64Zero = 0x5D,
     F32x4DemoteF64x2Zero = 0x5E,
     F64x2PromoteLowF32x4 = 0x5F,
     I8x16NarrowI16x8S = 0x65,
@@ -5191,6 +5294,21 @@ void JitWasm::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* d
   std::memcpy(source.exitPtrs, &slot, sizeof(slot));
 }
 
+bool JitWasm::MayRespeculate(u32 address) const
+{
+  constexpr u32 MAX_RESPECULATIONS = 3;
+  const auto it = m_respeculations.find(address);
+  return it == m_respeculations.end() || it->second < MAX_RESPECULATIONS;
+}
+
+void JitWasm::Respeculate(u32 address)
+{
+  ++m_respeculations[address];
+  // Like JitInterface::CompileExceptionCheck: the block is running, and stays valid until the
+  // next one is compiled (see OnBlockDestroyed).
+  GetBlockCache()->InvalidateICache(address, 4, true);
+}
+
 void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
 {
   // Limits: blocks per region, instructions in all of them, instructions per added block, and how
@@ -5312,6 +5430,7 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
   // $DOLPHIN_JITWASM_NO_GATHER_PIPE sends FIFO writes through the MMU, for comparisons.
   static const bool inline_gather_pipe = std::getenv("DOLPHIN_JITWASM_NO_GATHER_PIPE") == nullptr;
 
+  data.speculation_misses = std::make_unique<u32>(0);
   const BlockCompiler::Context context{m_ppc_state,
                                        m_system.GetInterpreter(),
                                        power_pc,
@@ -5327,7 +5446,9 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                                m_system.GetMMU().IsOptimizableGatherPipeWrite(
                                                    GATHER_PIPE_ADDRESS) ?
                                            GATHER_PIPE_ADDRESS :
-                                           0};
+                                           0,
+                                       this,
+                                       data.speculation_misses.get()};
   std::vector<RegionBlock> blocks{{&m_code_buffer, num_instructions, code_block.m_broken,
                                    js.blockStart, next_pc}};
   // Performance monitor counts are per block; keep those blocks alone.

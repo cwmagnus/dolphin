@@ -189,7 +189,7 @@ do_selftest() {
   local out=$WORK/selftest_results.txt; : > "$out"
   local s var core
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch regbatch; do
+    for var in interp ci jit noreg batch regbatch respec; do
       case $var in
         interp) core=0 ;;
         ci)     core=5 ;;
@@ -197,13 +197,17 @@ do_selftest() {
         noreg)  core=6 ;;
         batch)  core=6 ;;
         regbatch) core=6 ;;
+        respec) core=6 ;;
       esac
       # batch = the FP-batching replay path on plain blocks (no regions); correctness must be
       # identical to jit/noreg, so it shares their expected checksums. regbatch = the same inside
-      # region functions (BATCH_REGIONS), through the native replay helper.
+      # region functions (BATCH_REGIONS), through the native replay helper. respec = blocks
+      # compiled again at the first psq_l/psq_st whose GQR isn't what they were compiled for
+      # (JitWasm::Respeculate), which invalidates the running block.
       case $var in
         noreg) ( DOLPHIN_JITWASM_NO_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         regbatch) ( DOLPHIN_JITWASM_FP_BATCH=1 DOLPHIN_JITWASM_BATCH_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+        respec) ( DOLPHIN_JITWASM_RESPECULATE_MISSES=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         batch) ( DOLPHIN_JITWASM_FP_BATCH=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         *)     ( run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
       esac
@@ -214,7 +218,7 @@ do_selftest() {
   flush_remote
   local fails=0 line s var cs ecore exp
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch regbatch; do
+    for var in interp ci jit noreg batch regbatch respec; do
       cs=$(grep -o 'checksum [0-9a-f]*' "$WORK/stab_${s}_${var}.log" | head -1 | awk '{print $2}')
       echo "seed=$s var=$var checksum=${cs:-NONE}" >> "$out"
     done
@@ -227,7 +231,7 @@ do_selftest() {
     exp=$(grep "seed=$s core=$ecore " "$EXPECTED" | awk '{print $NF}')
     if [ "$cs" != "$exp" ]; then echo "MISMATCH: $line expected=${exp:-?}" >&2; fails=$((fails+1)); fi
   done < "$out"
-  local total=$(( $(echo $SEEDS | wc -w) * 6 ))
+  local total=$(( $(echo $SEEDS | wc -w) * 7 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
 }

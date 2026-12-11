@@ -52,6 +52,12 @@ public:
   // Debug: writes the most run blocks to $DOLPHIN_JITWASM_PROFILE, if set.
   static void WriteBlockProfile();
 
+  // Code is specialized for values registers have when it's compiled (the GQRs of psq_l and
+  // psq_st). When the instruction at `address` keeps finding other values, its blocks are
+  // compiled again, a limited number of times: generated code calls Respeculate.
+  bool MayRespeculate(u32 address) const;
+  void Respeculate(u32 address);
+
 private:
   struct RunWasmBlockOperands
   {
@@ -84,6 +90,8 @@ private:
     std::unique_ptr<u32[]> link_slots;
     // Inline caches of dynamic exits (4 words each).
     std::unique_ptr<u32[]> exit_caches;
+    // How often the function's specialized code didn't apply (see Respeculate).
+    std::unique_ptr<u32> speculation_misses;
   };
 
   // Compiles the analyzed block (code_block / m_code_buffer) and returns a function pointer to
@@ -114,4 +122,6 @@ private:
   // Data of destroyed blocks, kept until the block cache has unlinked them and their functions
   // can't be running any more (see OnBlockDestroyed).
   std::vector<BlockData> m_block_data_to_free;
+  // Times blocks were compiled again for the instruction at an address (see Respeculate).
+  std::unordered_map<u32, u32> m_respeculations;
 };

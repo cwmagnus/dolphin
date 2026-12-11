@@ -329,17 +329,9 @@ B4 feasibility CONFIRMED: Source/Web/library_dolphin.js resolves the emitted imp
 - node-pre.js only forwards `DOLPHIN_*` variables to getenv(); other names are silently dropped.
 - build.ps1 needs `-Emsdk C:\dev\emsdk` on this machine (default is D:\emsdk).
 
-### Perf lead (not investigated)
-MKW sits at 105-108% for long stretches on both node b and the dev machine, regions on or off,
-with the process at ~0.9 CPU-s per wall-s. That plateau is what the 105/106% medians measure, and
-it looks like waiting rather than JIT throughput. 106.7% = 64/60: one Windows timer tick
-(15.625 ms) per emulated frame, the signature of a timed wait >= 1 ms once per frame being rounded
-up to the OS tick (node a's flat 64-69% may be the same quantization at 1-2 ticks per frame).
-Not the headless main loop (100 ms sleep, and PROXY_TO_PTHREAD keeps the real main thread in the
-event loop) and not CoreTiming::Throttle (returns early when speed is unlimited). Suspects: a
-timed Event/condvar wait on the CPU thread's per-frame path (DVD thread result wait, presenter,
-audio). The CPU-bound phases are the dips (58-72% on node b). Quote dip-phase speed until the
-plateau is explained; removing it could matter more than any JIT work.
+### Perf lead: the ~106% plateau (RESOLVED in session 8: it is CPU-bound, not a wait)
+The 64/60 timer-tick theory that stood here was wrong. A CPU profile of the emulation thread in
+the plateau shows it ~99% busy, ~88% of it in generated code. See session 8.
 
 ### Session 7 gate results
 - Node a, region+batch 600 s wall (the config that OOM'd at 0.7 s emulated): 483 s emulated,
@@ -347,3 +339,80 @@ plateau is explained; removing it could matter more than any JIT work.
 - Node b, clean 600 s each, alone on the machine: regions ON vs OFF both sit on the 106% plateau;
   in the CPU-bound dips regions run 73/91, 77/70, 87/88, 82/78% where noreg runs 58/64, 60/65,
   85/84, 72/74% (30 s buckets at 120, 270, 390, 540 s). Regions earn their complexity.
+
+## Session 8 (2026-12-11 night) -- local-only testing, where the time goes, FP codegen
+
+### Decision: test on this machine only
+The dev machine (Ryzen 7 9800X3D, 8c/16t, 64 GB) is faster than both remote nodes, and the remote
+harness produced several invalid runs (stale .done markers, env switches leaking between arms of
+one runner, overlapping runs). `Tools/web/mkw_local.sh` replaces it: N configurations of a game
+image, speed per 30 s of emulated time, mean speed over emulated 40-100 s, and compiled blocks at
+matched emulated times (same blocks = same emulation). The remote scripts stay but aren't needed.
+
+Measuring rules learned the hard way:
+- ONE instance at a time for numbers. Four at once slow each other by 10-20% and compress every
+  difference to nothing (they share L3 and the V8 compile threads): a night of "no change" A/Bs.
+- The same binary drifts 124% -> 135% over hours. Compare a saved baseline build against the new
+  one in alternation (`label:BUILD=<dir>`), at least two pairs; +-3% is noise.
+- Mario Kart Wii headless: emulated 30-110 s is the intro movie (THP video decode), CPU-bound.
+
+### Where the time goes (MKW intro movie)
+- ~400M PPC instructions per wall second: ~12 host cycles per instruction, ~9 instructions per
+  block, one function exit per ~80 instructions.
+- 62% of the thread is six regions that each contain the same IDCT routine (entered from six call
+  sites; each entry address gets its own region with everything reachable). Plus ten more regions
+  entered in the middle of it. Each is ~250 KB of TurboFan code, ~24 x86 instructions per PPC
+  instruction, 37% of them moves.
+- The routine is paired singles: psq_l/psq_st with an integer GQR type, ps_add/sub/msub/madd.
+
+Tools that showed this: `node --cpu-prof` names every block (`blk_<address>`), so self time per
+region is in the profile. `--print-wasm-code` prints V8's machine code; switched on late with
+`v8.setFlagsFromString` from a `-r` preload (after ~8 s) it skips the main module and stays
+manageable. `DOLPHIN_JITWASM_DUMP_DIR` + emsdk's `wasm-dis --enable-simd` shows the wasm.
+
+### What V8 does with our code (drives the design)
+- An `if`'s arms are laid out in source order, cold calls inline. With the Interpreter call in
+  the first arm, every FP instruction jumped over it. Fast path first now (FastOrInterpreter).
+- A value that is live across a call in a non-deferred block gets a stack slot, and paths that
+  merge after a call reload from it. Every cold-call diamond (Interpreter fallbacks, MMU helpers)
+  is such a merge. This is why caching the FP registers in locals LOSES: whole-function caching
+  like the GPRs was 25% slower (loads at entry, stores at exit, reloads after every cold arm);
+  per-block lazy caching with reloads limited to the written register was still ~10% slower than
+  plain loads/stores from PowerPCState. Don't retry without getting calls off the merging paths.
+- f32.min/max compile to ~8 branchy instructions each, i32.trunc_sat_f32_s to ~6 with a round
+  trip check; the rotl/rotr byte swap is 6 instructions (no bswap). v128 ops map 1:1 to SSE/AVX.
+- Constants are materialized per use (movq + punpcklqdq for a v128 splat).
+
+### Changes (selftest 48/48 after each; means are MKW emulated 40-100 s, one instance)
+- Inline integer quantization for the GQR's compile-time type and scale, guarded: ~0 by itself
+  (the helper's time moved inline).
+- v128 paired single arithmetic (ps_add/sub/mul/div, muls0/1, madd family): lane masks +
+  any_true instead of per-lane checks. With the inline quantization: 107.5% -> ~115%.
+- Speculated quantized path before the float path; fast path first: ~119%.
+- v128 quantized psq_l/psq_st (saturating truncation + saturating narrowing = the clamp): ~125%.
+- lfs / float psq_l: f64.promote_f32 unless the value is a NaN, instead of building the double's
+  bits (and calling a helper for subnormals): ~130%.
+- Respeculation: a block compiled before the game set the GQR never matched its speculation; 64
+  misses now invalidate it (JitWasm::Respeculate, at most 3 times per instruction address).
+- The selftest ends the block after half of its GQR writes so that speculation is exercised.
+
+### Negative results (don't repeat)
+- FP register caching in wasm locals: see above.
+- --wasm-tiering-budget (10x, 100x lower): no change. --no-liftoff: no change in steady state.
+- Region size limits (2048/96 down to 64/6): no speed difference four at a time; alone, 2048
+  looked ~10% faster than 512 in one pair (noise not excluded) and used ~0.5 GB more
+  (2.0-2.3 GB vs 1.7 GB private at 75 s). Defaults unchanged; $DOLPHIN_JITWASM_REGION_BLOCKS /
+  _REGION_INSTRUCTIONS are there for more tests.
+- FP batching stays off: 8-10% slower (session 7).
+
+### Next (by expected value)
+1. Slow paths that LEAVE the function instead of merging (run the instruction in the
+   Interpreter in shared exit code, continue at pc + 4 in another block): no call on any merging
+   path for FP instructions, so no spills and smaller code. Only for genuinely rare paths
+   (NaN/subnormal); MMIO loads/stores must keep their inline call or they'd leave every time.
+   After that, FP register caching can be retried.
+2. Regions with several entries (one body taking the entry index, a thunk per entry in the
+   same module): the IDCT is compiled 16 times today. Cuts compile time and ~1 GB of code.
+3. Hoist per-instruction checks that can't change inside a block (HID2[LSQE], the GQR compare)
+   to once per block when no instruction between can write them.
+4. Float psq_l/psq_st with v128 (byte swap shuffle, promote/demote both lanes).
