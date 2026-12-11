@@ -266,9 +266,13 @@ B4 feasibility CONFIRMED: Source/Web/library_dolphin.js resolves the emitted imp
 - Node a count run (regions, -Count) FIRST SAMPLES at 42.8s emulated (boot phase, 400% spike):
   exits: linked 30%, cached/exit-IC 39%, map 15%, returned 8% (downcount 7%), exceptions 0%,
   dispatcher entries 3.0M. => exit-IC + linked dominate; dispatcher round-trips are the small
-  slice. Full-log analysis when the run lands (~01:00 node a). Note: executed-blocks counter
-  (184.6M) is ~4.4x the sum of exits+dispatcher (42.3M) -- inconsistent, audit what
-  s_executed_blocks counts before trusting it.
+  slice. Full-log analysis when the run lands (~01:00 node a).
+- RESOLVED: the "4.4x inconsistency" (184.6M executed blocks vs 42.3M counted exits) is not a
+  counter bug. The block prologue counter is emitted per BLOCK ("Emits one block of the region"),
+  while exit kinds count FUNCTION-level exits. In region mode the ~142M difference = internal
+  region-chain transitions between sub-blocks that never leave the function. 4.4 blocks per exit
+  = average region chain length. Prediction to verify: node b's noreg count run should show
+  blocks ~= exits + dispatcher entries (ratio ~1).
 - Queued: node b runner_count_b.ps1 waits for ab3.done then runs 300s noreg -Count (matches
   the ctrl arm; same-machine exits baseline). Example committed as
   Tools/web/example_runner_count_b.ps1.
