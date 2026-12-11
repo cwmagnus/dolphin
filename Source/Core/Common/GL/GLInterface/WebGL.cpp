@@ -26,7 +26,7 @@ void dolphin_webgl_destroy_canvas(const char* id);
 void dolphin_webgl_resize_canvas(const char* id, int width, int height);
 void dolphin_webgl_present(const u8* pixels, int width, int height);
 void dolphin_webgl_capture(const u8* pixels, int width, int height);
-void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context);
+void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context, int mode);
 }
 
 namespace
@@ -162,8 +162,9 @@ bool GLContextWebGL::Initialize(const WindowSystemInfo& wsi, bool stereo, bool c
   }
 
   // Debug aid: ?env=DOLPHIN_WEB_GL_PROFILE=1 on the page logs where WebGL time goes.
-  if (std::getenv("DOLPHIN_WEB_GL_PROFILE"))
-    dolphin_webgl_instrument(m_context);
+  // =2 also checks every draw for errors and describes the first that fail.
+  if (const char* const profile = std::getenv("DOLPHIN_WEB_GL_PROFILE"))
+    dolphin_webgl_instrument(m_context, std::atoi(profile));
 
   std::fprintf(stderr, "WebGL: created context on %s\n", m_canvas_id.c_str());
   INFO_LOG_FMT(VIDEO, "Created WebGL 2 context on OffscreenCanvas {} ({}x{})", m_canvas_id,

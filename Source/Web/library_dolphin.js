@@ -88,7 +88,7 @@ addToLibrary({
   // the time spent in them, and logs the totals every 5 seconds. Synchronous calls (readPixels,
   // getError, getBufferSubData...) wait for the browser's GPU process and show up here.
   dolphin_webgl_instrument__deps: ['$GL'],
-  dolphin_webgl_instrument: (handle) => {
+  dolphin_webgl_instrument: (handle, mode) => {
     const ctx = GL.getContext(handle)?.GLctx;
     if (!ctx) return;
     const stats = new Map();
@@ -129,6 +129,7 @@ addToLibrary({
       err(`[gl] ${(100 * total / elapsed).toFixed(0)}% of ${(elapsed / 1000).toFixed(1)}s in WebGL calls; top: ` +
           sorted.slice(0, 12).map(([n, e]) => `${n} ${e.calls}x ${e.ms.toFixed(0)}ms`).join(', '));
       // What is created, deleted and allocated: a leak in the GPU process shows here.
+      if (mode >= 2) { err(`[gl] ${failed} draws failed, ${stale} errors from other calls`); failed = 0; stale = 0; }
       err('[gl] objects: ' + [...stats]
           .filter(([n, e]) => e.calls && (/^(create|delete)/.test(n) || e.bytes))
           .map(([n, e]) => `${n} ${e.calls}x` + (e.bytes ? ` ${(e.bytes / 1048576).toFixed(1)} MiB` : ''))
@@ -137,7 +138,88 @@ addToLibrary({
     };
     // Report from a cheap, frequent call (the thread never returns to its event loop).
     const drawElements = ctx.drawElements;
-    ctx.drawElements = function (...args) { report(); return drawElements.apply(ctx, args); };
+    // $DOLPHIN_WEB_GL_PROFILE=2: checks every draw for an error (slow) and describes the first
+    // few that fail, with the textures that are both sampled and attached to the framebuffer.
+    const textures = new Map();
+    let failed = 0, described = 0, stale = 0;
+    if (mode >= 2) {
+      const texStorage3D = ctx.texStorage3D;
+      ctx.texStorage3D = function (...args) {
+        textures.set(ctx.getParameter(ctx.TEXTURE_BINDING_2D_ARRAY),
+                     `${args[3]}x${args[4]}x${args[5]} levels ${args[1]} format 0x${args[2].toString(16)}`);
+        return texStorage3D.apply(ctx, args);
+      };
+    }
+    // The last calls that change what is drawn to or sampled, with objects numbered as created.
+    const history = [];
+    const ids = new Map();
+    const describe = (value) =>
+        value && typeof value === 'object' ? `#${ids.get(value) ?? ids.set(value, ids.size).get(value)}` : value;
+    if (mode >= 2) {
+      for (const name of ['bindFramebuffer', 'framebufferTextureLayer', 'bindTexture', 'activeTexture',
+                          'useProgram', 'blitFramebuffer', 'clear', 'invalidateFramebuffer',
+                          'drawArrays', 'drawElements']) {
+        const original = ctx[name];
+        ctx[name] = function (...args) {
+          history.push(`${name}(${args.map(describe).join(',')})`);
+          if (history.length > 60) history.shift();
+          return original.apply(ctx, args);
+        };
+      }
+    }
+    const checkDraw = (call) => {
+      if (ctx.getError() === ctx.NO_ERROR) return;
+      failed++;
+      if (described >= 3) return;
+      described++;
+      err('[gl] before the failed draw: ' + history.join(' '));
+      const framebuffer = ctx.getParameter(ctx.DRAW_FRAMEBUFFER_BINDING);
+      const attached = new Map();
+      if (framebuffer) {
+        for (const [name, attachment] of [['color', ctx.COLOR_ATTACHMENT0], ['depth', ctx.DEPTH_ATTACHMENT]]) {
+          const object = ctx.getFramebufferAttachmentParameter(
+              ctx.DRAW_FRAMEBUFFER, attachment, ctx.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+          if (object) attached.set(object, name);
+        }
+      }
+      const active = ctx.getParameter(ctx.ACTIVE_TEXTURE);
+      const program = ctx.getParameter(ctx.CURRENT_PROGRAM);
+      const used = new Set();
+      for (let i = 0; i < ctx.getProgramParameter(program, ctx.ACTIVE_UNIFORMS); i++) {
+        const info = ctx.getActiveUniform(program, i);
+        if (info.type === ctx.SAMPLER_2D_ARRAY || info.type === ctx.SAMPLER_2D)
+          used.add(ctx.getUniform(program, ctx.getUniformLocation(program, info.name)));
+      }
+      const units = [];
+      for (let unit = 0; unit < 16; unit++) {
+        ctx.activeTexture(ctx.TEXTURE0 + unit);
+        const texture = ctx.getParameter(ctx.TEXTURE_BINDING_2D_ARRAY);
+        if (!texture) continue;
+        units.push(`${unit}${used.has(unit) ? '*' : ''}: ${textures.get(texture) ?? '?'}` +
+                   (attached.has(texture) ? ` ATTACHED AS ${attached.get(texture)}` : ''));
+      }
+      ctx.activeTexture(active);
+      err(`[gl] ${call} failed; depth test ${ctx.getParameter(ctx.DEPTH_TEST)} write ${ctx.getParameter(ctx.DEPTH_WRITEMASK)} ` +
+          `color mask ${ctx.getParameter(ctx.COLOR_WRITEMASK)}; units (* = sampled): ${units.join(' | ')}`);
+    };
+    ctx.drawElements = function (...args) {
+      report();
+      if (mode >= 2 && ctx.getError() !== ctx.NO_ERROR) stale++;
+      const result = drawElements.apply(ctx, args);
+      if (mode >= 2) checkDraw('drawElements');
+      return result;
+    };
+    if (mode >= 2) {
+      for (const name of ['drawArrays', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced']) {
+        const original = ctx[name];
+        ctx[name] = function (...args) {
+          if (ctx.getError() !== ctx.NO_ERROR) stale++;
+          const result = original.apply(ctx, args);
+          checkDraw(name);
+          return result;
+        };
+      }
+    }
     const present = ctx.flush;
     ctx.flush = function (...args) { report(); return present.apply(ctx, args); };
   },

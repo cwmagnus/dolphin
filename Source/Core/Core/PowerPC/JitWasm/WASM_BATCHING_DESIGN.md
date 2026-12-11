@@ -593,3 +593,13 @@ worked, but the renderer's memory then swung between 1.8 and 3.4 GB with the gar
 
 `$DOLPHIN_WEB_GL_PROFILE` now also lists the objects created and deleted and the bytes
 allocated per interval.
+
+### Draws rejected for a feedback loop
+Chrome's log had "Feedback loop formed between Framebuffer and active Texture" for
+glDrawElements, about one draw every other frame of the race. WebGL checks every unit a
+program's samplers point to, used or not, and the game shaders declare the samplers as one
+array: a draw that uses stages 1 and 2 still "samples" unit 0, where the EFB copy before it
+had left the EFB color texture bound. The draw was dropped. OGLGfx::SetFramebuffer now unbinds
+the framebuffer's attachments from the texture units (Emscripten only). Found with
+`$DOLPHIN_WEB_GL_PROFILE=2`, which checks each draw for an error and prints the bindings and
+the calls before the first that fail.

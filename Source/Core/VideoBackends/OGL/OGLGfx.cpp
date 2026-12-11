@@ -333,6 +333,17 @@ void OGLGfx::SetFramebuffer(AbstractFramebuffer* framebuffer)
 
   glBindFramebuffer(GL_FRAMEBUFFER, static_cast<OGLFramebuffer*>(framebuffer)->GetFBO());
   m_current_framebuffer = framebuffer;
+
+#ifdef __EMSCRIPTEN__
+  // WebGL rejects a draw (GL_INVALID_OPERATION, nothing is drawn) when a texture attached to the
+  // framebuffer is bound to a unit of one of the program's samplers, sampled or not. The game
+  // shaders declare the samplers as one array, so a stage they don't use still counts, and the
+  // utility draws leave the EFB textures bound (to unit 0, after an EFB copy).
+  if (const AbstractTexture* const color = framebuffer->GetColorAttachment())
+    UnbindTexture(color);
+  if (const AbstractTexture* const depth = framebuffer->GetDepthAttachment())
+    UnbindTexture(depth);
+#endif
 }
 
 void OGLGfx::SetAndDiscardFramebuffer(AbstractFramebuffer* framebuffer)
