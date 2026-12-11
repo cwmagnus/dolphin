@@ -253,6 +253,7 @@ let jitWarmUpWorker;
 // height }, RGBA in linear memory with the bottom row first (see dolphin_webgl_present in
 // library_dolphin.js). The pixels are only valid until the frame is acknowledged.
 let pendingFrame = null;
+let pendingCanvasCapture = null;
 let frameRequested = false;
 let screenState = null;
 
@@ -314,6 +315,14 @@ function showPendingFrame() {
     }
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (pendingCanvasCapture) {
+      // What the visible canvas shows (see dolphinScreenshot): only readable right after drawing.
+      const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
+      const buffer = new ArrayBuffer(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(buffer));
+      pendingCanvasCapture({ buffer, width, height });
+      pendingCanvasCapture = null;
+    }
   }
   // Lets the rendering thread send another frame.
   Module._dolphin_web_frame_presented();
@@ -439,6 +448,7 @@ window.dolphinPress = (name, ms = 150) => new Promise((resolve) => {
 // dolphinScreenshot(name) grabs the next frame from the rendering thread (glReadPixels, so it works
 // even when the page isn't being painted), encodes a PNG without a canvas, and uploads it to the
 // development server (serve.py saves it as captures/<name>.png). Resolves to the saved path.
+// With `canvas` set it takes what the page's canvas shows instead, which needs a painted page.
 
 let pendingCapture = null;
 
@@ -481,11 +491,15 @@ async function encodePng(rgba, width, height) {
   return new Blob(parts, { type: 'image/png' });
 }
 
-window.dolphinScreenshot = async (name = 'screenshot') => {
+window.dolphinScreenshot = async (name = 'screenshot', canvas = false) => {
   if (!running) throw new Error('Nothing is running.');
   const frame = await new Promise((resolve, reject) => {
-    pendingCapture = resolve;
-    Module._dolphin_web_request_capture();
+    if (canvas) {
+      pendingCanvasCapture = resolve;
+    } else {
+      pendingCapture = resolve;
+      Module._dolphin_web_request_capture();
+    }
     setTimeout(() => reject(new Error('No frame was rendered.')), 20000);
   });
   const png = await encodePng(new Uint8Array(frame.buffer), frame.width, frame.height);
@@ -596,8 +610,8 @@ const remoteCommands = {
     await window.dolphinPress(key, ms);
     return 'ok';
   },
-  async screenshot({ name }) {
-    return window.dolphinScreenshot(name);
+  async screenshot({ name, canvas }) {
+    return window.dolphinScreenshot(name, canvas);
   },
   async saveState({ name }) {
     return window.dolphinSaveState(name);
