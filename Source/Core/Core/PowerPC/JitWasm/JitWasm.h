@@ -31,6 +31,7 @@ public:
 
   [[nodiscard]] bool Init() override;
 
+  void Jit(u32 address) override;
   bool DoJit(u32 address, JitBlock* b, u32 nextPC) override;
   void OnBlockDestroyed(const JitBlock& block) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
@@ -45,8 +46,9 @@ public:
   // Block exits so far: through a link slot, the fast block map, back to the dispatcher, and to
   // the exception check.
   static std::array<u64, 7> GetExitCounts();
-  // Debug: blocks compiled and full cache clears so far.
-  static std::array<u64, 2> GetCompileCounts();
+  // Debug: blocks compiled and full cache clears so far, and the bytes of WebAssembly and the
+  // number of functions installed now.
+  static std::array<u64, 4> GetCompileCounts();
   // Debug: returns from OSYieldThread, and how many skipped to the next event.
   static std::array<u64, 2> GetYieldCounts();
   // Debug: writes the most run blocks to $DOLPHIN_JITWASM_PROFILE, if set.
@@ -92,6 +94,8 @@ private:
     std::unique_ptr<u32[]> exit_caches;
     // How often the function's specialized code didn't apply (see Respeculate).
     std::unique_ptr<u32> speculation_misses;
+    // Size of the function's module.
+    u32 code_size = 0;
   };
 
   // Compiles the analyzed block (code_block / m_code_buffer) and returns a function pointer to
@@ -119,6 +123,8 @@ private:
 
   // Installed functions (by function pointer) and their data.
   std::unordered_map<void (*)(), BlockData> m_functions;
+  // Bytes of WebAssembly in the installed functions' modules (see Jit).
+  u64 m_code_bytes = 0;
   // Data of destroyed blocks, kept until the block cache has unlinked them and their functions
   // can't be running any more (see OnBlockDestroyed).
   std::vector<BlockData> m_block_data_to_free;

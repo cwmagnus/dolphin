@@ -274,6 +274,8 @@ std::array<u64, 6> s_exit_counts{};
 u64 s_dispatcher_entries = 0;
 // Blocks compiled, and full cache clears.
 u64 s_compiled_blocks = 0;
+u64 s_code_bytes = 0;
+u64 s_functions = 0;
 // Bumped whenever a block is destroyed: inline caches of exits (see LinkToNextBlock) filled in an
 // older generation may name a released function, and are not used.
 u32 s_link_generation = 1;
@@ -4619,6 +4621,8 @@ public:
 
   // The block's exits with fixed targets, for JitBlock::linkData.
   std::vector<JitBlock::LinkData> TakeLinks() { return std::move(links); }
+  // Size of the module Compile installed.
+  u32 CodeSize() const { return code_size; }
 
   // Emits one block of the region (see Compile).
   void CompileBlock(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
@@ -4998,6 +5002,7 @@ public:
         std::fclose(file);
       }
     }
+    code_size = static_cast<u32>(bytes.size());
     const u32 installed =
         dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
                                  static_cast<u32>(imports.size()), WarmUpCalls(bytes.size()));
@@ -5030,6 +5035,7 @@ private:
   // Floating point scratch locals: i64 bit patterns and f64 operands / results.
   u32 bits0, bits1, fa, fb, fc, fr0, fr1;
   u32 va, vb, vc, vr;
+  u32 code_size = 0;
   // Slow-path condition accumulated over several results.
   u32 slow;
   // Batching (see BatchSafeOp): set once a fast path in this block had to fall back, and then the
@@ -5121,9 +5127,9 @@ std::array<u64, 2> JitWasm::GetYieldCounts()
   return {s_yield_returns, s_yield_skips};
 }
 
-std::array<u64, 2> JitWasm::GetCompileCounts()
+std::array<u64, 4> JitWasm::GetCompileCounts()
 {
-  return {s_compiled_blocks, s_cache_clears};
+  return {s_compiled_blocks, s_cache_clears, s_code_bytes, s_functions};
 }
 
 void JitWasm::ClearCache()
@@ -5216,6 +5222,26 @@ bool JitWasm::BlockHasFunctionHooks() const
   return false;
 }
 
+void JitWasm::Jit(u32 address)
+{
+  // The engine keeps several times a module's size per function (baseline code, optimized code
+  // and metadata: about 15 bytes per byte of WebAssembly in V8), and nothing else bounds it: a
+  // game goes through tens of thousands of blocks. Like the native JITs when their code space
+  // is full, start over, here from a size that keeps the process well within what a browser tab
+  // can have. $DOLPHIN_JITWASM_CACHE_MB changes the limit (megabytes of WebAssembly).
+  static const u64 limit = [] {
+    const char* const text = std::getenv("DOLPHIN_JITWASM_CACHE_MB");
+    return (text ? std::strtoull(text, nullptr, 0) : 128) << 20;
+  }();
+  if (m_code_bytes > limit)
+  {
+    INFO_LOG_FMT(DYNA_REC, "JitWasm: clearing the cache at {} MiB of WebAssembly in {} functions",
+                 m_code_bytes >> 20, m_functions.size());
+    ClearCache();
+  }
+  CachedInterpreter::Jit(address);
+}
+
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
 {
   // The data of destroyed blocks is freed here: the block cache is done unlinking them, and none
@@ -5246,7 +5272,10 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   }
 
   b->linkData = std::move(links);
+  m_code_bytes += data.code_size;
   m_functions.emplace(function, std::move(data));
+  s_code_bytes = m_code_bytes;
+  s_functions = m_functions.size();
   return true;
 }
 
@@ -5278,8 +5307,11 @@ void JitWasm::OnBlockDestroyed(const JitBlock& block)
   // invalidates the block at pc (JitInterface::CompileExceptionCheck), and the function still
   // reads its instructions and writes its exit caches on the way out. Keep all of it until the
   // next DoJit, which the dispatcher calls with no generated code on the stack.
+  m_code_bytes -= it->second.code_size;
   m_block_data_to_free.push_back(std::move(it->second));
   m_functions.erase(it);
+  s_code_bytes = m_code_bytes;
+  s_functions = m_functions.size();
   dolphin_jit_wasm_release(FunctionPtr(function));
 }
 
@@ -5502,6 +5534,7 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
       continue;
     }
     links = compiler.TakeLinks();
+    data.code_size = compiler.CodeSize();
     break;
   }
   if (function == 0)

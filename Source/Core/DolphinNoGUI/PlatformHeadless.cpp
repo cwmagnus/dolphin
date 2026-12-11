@@ -90,9 +90,12 @@ void PlatformHeadless::MainLoop()
                      exits[3] / 1e6, exits[6] / 1e6);
       }
       const auto compiles = JitWasm::GetCompileCounts();
-      std::fprintf(stdout, "[jit] compiled %llu  cache clears %llu  yields %llu  skips %llu\n",
+      std::fprintf(stdout,
+                   "[jit] compiled %llu  cache clears %llu  installed %llu (%.1f MiB)  "
+                   "yields %llu  skips %llu\n",
                    static_cast<unsigned long long>(compiles[0]),
                    static_cast<unsigned long long>(compiles[1]),
+                   static_cast<unsigned long long>(compiles[3]), compiles[2] / 1048576.0,
                    static_cast<unsigned long long>(JitWasm::GetYieldCounts()[0]),
                    static_cast<unsigned long long>(JitWasm::GetYieldCounts()[1]));
       JitWasm::WriteBlockProfile();
