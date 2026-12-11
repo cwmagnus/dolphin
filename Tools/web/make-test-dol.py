@@ -15,6 +15,7 @@ copy), to test video backends. See gx_command_list().
 --bench-blocks: the same loop split into short blocks (see bench_blocks_program()).
 --bench-fp: FP benchmark loop (see bench_fp_program()); buffer loads/stores plus add/sub/mul/fma
 chains, the shape of real game FP code (e.g. vertex transforms).
+--bench-fp-nofma: the same loop with the fmadds replaced by an fadds, to isolate the FMA cost.
 
 --selftest[=SEED] program: random integer instruction sequence that dumps the registers and sets
 a done flag (see selftest_program()). The headless build prints a checksum when it finishes;
@@ -828,10 +829,11 @@ def bench_program():
     return a.assemble()
 
 
-def bench_fp_program():
+def bench_fp_program(nofma=False):
     """FP benchmark: mixes a 64 KiB buffer forever with FP loads/stores and a chain of
     single-precision adds, subtracts, multiplies and fused multiply-adds - the shape of real game
-    FP code (vertex transforms, physics). Use the emulation speed to compare CPU cores."""
+    FP code (vertex transforms, physics). Use the emulation speed to compare CPU cores. With
+    nofma, the fmadds becomes an fadds so the difference isolates the FMA cost."""
     a = Asm()
     # Encodings verified against Interpreter_Tables.cpp s_table59 (59/21 fadds, 59/20 fsubs,
     # 59/25 fmuls, 59/29 fmadds) and the D-form lfs=48/stfs=52 the selftest uses.
@@ -856,7 +858,11 @@ def bench_fp_program():
     fload(3, 5, 8)
     fa(59, 21, 9, 9, 1)        # fadds f9, f9, f1
     fa(59, 20, 10, 10, 2)      # fsubs f10, f10, f2
-    fa(59, 29, 11, 1, 3, 11)   # fmadds f11, f1, f3, f11
+    # fmadds f11, f1, f3, f11 - or fadds f11, f1, f3 with the same registers when isolating FMA.
+    if nofma:
+        fa(59, 21, 11, 1, 3)
+    else:
+        fa(59, 29, 11, 1, 3, 11)
     fa(59, 25, 12, 2, 3)       # fmuls f12, f2, f3
     fa(59, 21, 13, 13, 12)     # fadds f13, f13, f12
     fstore(9, 5, 0)
@@ -959,7 +965,7 @@ def main() -> None:
     mode = "cpu"
     seed = 1
     for arg in list(args):
-        if arg in ("--video", "--gx", "--bench", "--bench-blocks", "--bench-fp"):
+        if arg in ("--video", "--gx", "--bench", "--bench-blocks", "--bench-fp", "--bench-fp-nofma"):
             mode = arg[2:]
             args.remove(arg)
         elif arg.startswith("--selftest"):
@@ -980,6 +986,8 @@ def main() -> None:
         code = bench_blocks_program()
     elif mode == "bench-fp":
         code = bench_fp_program()
+    elif mode == "bench-fp-nofma":
+        code = bench_fp_program(nofma=True)
     elif mode == "selftest":
         code = selftest_program(seed, 600)
     else:

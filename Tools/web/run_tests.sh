@@ -70,12 +70,15 @@ make_dols() {
   [ -n "$PY" ] || die "python not found; set DOLPHIN_PYTHON (needed by make-test-dol.py)"
   (
     cd "$WORK" || exit 1
+    # $PY is a Windows program and MSYS_NO_PATHCONV is set, so hand it a Windows path.
+    local gen; gen=$(wpath "$HERE/make-test-dol.py")
     for s in 1 2 3 4 5 6 7 8; do
-      [ -f selftest_$s.dol ] || "$PY" "$HERE/make-test-dol.py" --selftest=$s selftest_$s.dol || exit 1
+      [ -f selftest_$s.dol ] || "$PY" "$gen" --selftest=$s selftest_$s.dol || exit 1
     done
-    [ -f bench.dol ]        || "$PY" "$HERE/make-test-dol.py" --bench bench.dol || exit 1
-    [ -f bench_blocks.dol ] || "$PY" "$HERE/make-test-dol.py" --bench-blocks bench_blocks.dol || exit 1
-    [ -f bench_fp.dol ]     || "$PY" "$HERE/make-test-dol.py" --bench-fp bench_fp.dol || exit 1
+    [ -f bench.dol ]        || "$PY" "$gen" --bench bench.dol || exit 1
+    [ -f bench_blocks.dol ] || "$PY" "$gen" --bench-blocks bench_blocks.dol || exit 1
+    [ -f bench_fp.dol ]     || "$PY" "$gen" --bench-fp bench_fp.dol || exit 1
+    [ -f bench_fp_nofma.dol ] || "$PY" "$gen" --bench-fp-nofma bench_fp_nofma.dol || exit 1
   ) || die "make-test-dol.py failed (see above)"
 }
 
@@ -144,6 +147,8 @@ do_bench() {
   run fp_ci                /host/bench_fp.dol      5 "$tmo" & throttle
   run fp_jitwasm           /host/bench_fp.dol      6 "$tmo" & throttle
   run fp_jitwasm_noreg     /host/bench_fp.dol      6 "$tmo" DOLPHIN_JITWASM_NO_REGIONS=1 & throttle
+  run fp_nofma_jitwasm     /host/bench_fp_nofma.dol 6 "$tmo" & throttle
+  run fp_nofma_ci          /host/bench_fp_nofma.dol 5 "$tmo" & throttle
   wait
   # speed = % of real GameCube speed (EmulationSpeed=0 disables the 100% cap);
   # median of the last 10 status lines, plus peak and blocks compiled.
@@ -152,7 +157,8 @@ const fs = require('fs'), path = require('path');
 const dir = process.argv[2];
 const labels = ['bench_ci', 'bench_jitwasm', 'bench_jitwasm_noreg',
                 'blocks_ci', 'blocks_jitwasm', 'blocks_jitwasm_noreg',
-                'fp_ci', 'fp_jitwasm', 'fp_jitwasm_noreg'];
+                'fp_ci', 'fp_jitwasm', 'fp_jitwasm_noreg',
+                'fp_nofma_jitwasm', 'fp_nofma_ci'];
 const rows = [];
 for (const label of labels) {
   const log = fs.readFileSync(path.join(dir, label + '.log'), 'latin1');
