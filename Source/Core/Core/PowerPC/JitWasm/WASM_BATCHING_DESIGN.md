@@ -231,3 +231,51 @@ Correctness gate on every batch: selftest checksums.
 2. Node a after plain_a: 300s MKW with -Count (default config) for the exit breakdown ->
    pick the next optimization target (what caps MKW at ~105%).
 3. Compare node a vs node b plain profiles for machine spread.
+
+### Region+batch OOM fix design (only if the A/B justifies batching)
+Why it explodes: EmitDirtyCheck inlines EmitReplay after EVERY marking op, each window covering
+[0, ops-so-far) -> emitted size O(markable_ops x block_len) (quadratic). Region functions chain
+sub-blocks with a shared block_slow, so one function carries the whole region's quadratic blowup
+and V8's TurboFan Zone dies (confirmed twice: `Fatal process out of memory: Zone`).
+Key semantic: the FIRST mark exits the block through the replay, so only one window ever RUNS --
+the emission at every marking op is dead weight for all but the first mark.
+Fix options, cheapest first:
+- **B4 native replay helper** (preferred): a C++ function in the module,
+  `ReplayOps(interp, instructions, base, count, ppc*)`, that loops and calls
+  `Interpreter::GetInterpreterOp(inst)` through a plain C function pointer (emscripten: table
+  index, call_indirect -- same ABI as the emitter's type_ii Call). Each dirty check then emits
+  O(1): flush regs, store base/count, call helper, handle exit. Removes the quadratic term
+  entirely; no dynamic wasm loop or opcode dispatch table needed.
+- B2 single epilogue + dynamic wasm loop: one shared loop body per function, but needs runtime
+  opcode->function dispatch (call_indirect via a filled table) -- more machinery than B4.
+- B1 bounded region functions: split a region when emitted size crosses a budget. Papering over
+  the blowup, costs extra inter-region dispatch; only as a fallback.
+Validation if implemented: selftest 32/32, then MKW 600s region+batch on node a (the machine
+that OOM'd) -- survival past 300s emulated is the gate.
+B4 feasibility CONFIRMED: Source/Web/library_dolphin.js resolves the emitted imports with
+`getWasmTableEntry(HEAPU32[...])` -- the interpreter ops are in-module table functions
+(FunctionPtr = raw C fn ptr = table index under emscripten). A C++ helper can call
+`Interpreter::GetInterpreterOp(inst)` directly; no JS glue needed. Needs the op.skip flags too
+(parallel bitmap in memory or skip-aware instruction snapshot).
+
+### Session 6 data
+- Node a plain (REGIONS on, 300s wall, 263.9s emulated): median **67%**, flat 64-69% after a
+  197% boot spike; 32.8k blocks compiled. No crash, no drop phase. Node a is a slower machine
+  than node b (or regions cost; confounded -- no same-machine noreg baseline on node a yet).
+- Node b old ctrl (noreg): median 105%, drop to 57% at 120-150s emulated; 51.3k blocks at 171s.
+- Node a count run (regions, -Count) FIRST SAMPLES at 42.8s emulated (boot phase, 400% spike):
+  exits: linked 30%, cached/exit-IC 39%, map 15%, returned 8% (downcount 7%), exceptions 0%,
+  dispatcher entries 3.0M. => exit-IC + linked dominate; dispatcher round-trips are the small
+  slice. Full-log analysis when the run lands (~01:00 node a). Note: executed-blocks counter
+  (184.6M) is ~4.4x the sum of exits+dispatcher (42.3M) -- inconsistent, audit what
+  s_executed_blocks counts before trusting it.
+- Queued: node b runner_count_b.ps1 waits for ab3.done then runs 300s noreg -Count (matches
+  the ctrl arm; same-machine exits baseline). Example committed as
+  Tools/web/example_runner_count_b.ps1.
+- Machines identified: node a = Intel Core Ultra 5 235T (32GB), node b = AMD Ryzen 5 9600X
+  (64GB). Node b's single-core is far faster -> explains node a's flat 67% vs node b's 105%
+  without any regions cost. Node b is the perf reference; node a stays the stability/crash box.
+- Node b queue (all WMI-detached watchers, chained on .done markers): ab3 ctrl (ends 22:02:19)
+  -> ab3 batch (~22:12) -> count_b noreg -Count 300s (~22:17) -> regions_b DEFAULT-config 300s
+  (~22:23, same-machine regions-vs-noreg answer). Examples: example_runner_count_b.ps1,
+  example_runner_regions_b.ps1.
