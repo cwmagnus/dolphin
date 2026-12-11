@@ -1644,6 +1644,15 @@ public:
     f.End();
   }
 
+  // Whether a store with base register `ra` gets the inline gather pipe path (a copy of the
+  // store's code). The stack pointer and the small data bases never point there, and if one
+  // did, the slow path would do the write. A third of the stores in a game use them, and code
+  // size is memory: the engine keeps over ten times a function's size.
+  bool InlineGatherPipe(u32 ra) const
+  {
+    return c.gather_pipe_page != 0 && ra != 1 && ra != 2 && ra != 13;
+  }
+
   // Pushes 1 if the address in local ea is in the gather pipe page (see Context::gather_pipe_page).
   void PushIsGatherPipe()
   {
@@ -1806,7 +1815,7 @@ public:
       f.Br(1);
       f.End();
     }
-    if (c.gather_pipe_page)
+    if (InlineGatherPipe(ra))
     {
       PushIsGatherPipe();
       f.If();
@@ -2603,7 +2612,7 @@ public:
         f.Br(2);
       }
       f.End();
-      if (store && c.gather_pipe_page)
+      if (store && InlineGatherPipe(op.inst.RA))
       {
         PushIsGatherPipe();
         f.If();
@@ -2947,7 +2956,7 @@ public:
           f.Br(3);
         }
         f.End();
-        if (store && c.gather_pipe_page)
+        if (store && InlineGatherPipe(inst.RA))
         {
           PushIsGatherPipe();
           f.If();
