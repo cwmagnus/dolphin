@@ -3,6 +3,10 @@
 
 #include "DolphinNoGUI/Platform.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <malloc.h>
+#endif
 #include <OptionParser.h>
 #include <csignal>
 #include <cstdio>
@@ -374,6 +378,12 @@ int main(const int argc, char* argv[])
 
 #ifdef __EMSCRIPTEN__
 extern "C" {
+// The bytes allocated with malloc, for $DOLPHIN_MEM_REPORT (Tools/web/node-pre.js).
+EMSCRIPTEN_KEEPALIVE unsigned dolphin_web_malloc_in_use()
+{
+  return static_cast<unsigned>(mallinfo().uordblks);
+}
+
 // Saves a state to `path` (e.g. /opfs/User/StateSaves/name.sav). The file is written in the
 // background. Called by the page (dolphinSaveState in Source/Web/main.js) and by Node input
 // scripts (Tools/web/node-pre.js).

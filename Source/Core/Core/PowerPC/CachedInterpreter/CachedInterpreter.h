@@ -64,6 +64,10 @@ public:
   const char* GetName() const override { return "Cached Interpreter"; }
   const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
 
+protected:
+  // The size of the code space that Init allocates, if not 0 (the default size).
+  std::size_t m_code_space_size = 0;
+
 private:
   void ExecuteOneBlock();
 

@@ -38,7 +38,15 @@ bool CachedInterpreter::Init()
 
   RefreshConfig();
 
-  AllocCodeSpace(CODE_SIZE);
+#ifdef __EMSCRIPTEN__
+  // WebAssembly memory can't be reserved without being committed, and the code space is filled
+  // with poison callbacks on every cache clear. A game is 5 to 10 MiB of callbacks, and the
+  // cache is cleared when the space is full.
+  constexpr std::size_t default_size = 32 * 1024 * 1024;
+#else
+  constexpr std::size_t default_size = CODE_SIZE;
+#endif
+  AllocCodeSpace(m_code_space_size != 0 ? m_code_space_size : default_size);
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;

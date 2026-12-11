@@ -5184,6 +5184,9 @@ private:
 
 JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
 {
+  // A block compiled to WebAssembly is one callback there (under 250 KiB for a game). The rest
+  // is for blocks left to the Cached Interpreter (debugging, HLE hooks).
+  m_code_space_size = 8 * 1024 * 1024;
 }
 
 JitWasm::~JitWasm()

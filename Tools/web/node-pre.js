@@ -25,7 +25,8 @@ if (process.env.DOLPHIN_MEM_REPORT && !ENVIRONMENT_IS_PTHREAD) {
   setInterval(() => {
     const m = process.memoryUsage();
     const mb = (bytes) => (bytes / 1048576).toFixed(0);
-    console.log(`[mem] linear ${mb(wasmMemory.buffer.byteLength)} MiB  rss ${mb(m.rss)} MiB`);
+    console.log(`[mem] linear ${mb(wasmMemory.buffer.byteLength)} MiB  ` +
+                `malloc ${mb(Module['_dolphin_web_malloc_in_use']())} MiB  rss ${mb(m.rss)} MiB`);
   }, 1000 * Number(process.env.DOLPHIN_MEM_REPORT)).unref();
 }
 

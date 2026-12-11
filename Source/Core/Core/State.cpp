@@ -846,6 +846,12 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   {
     if (loaded_successfully)
     {
+#ifdef __EMSCRIPTEN__
+      // The copy for undoing the load is as large as the emulated memory (about 100 MiB for a Wii
+      // game), there's no way to ask for the undo on the web, and memory is scarce there. It was
+      // only needed in case the load failed.
+      s_undo_load_buffer.reset();
+#endif
       const std::filesystem::path temp_filename(StringToPath(filename));
       Core::DisplayMessage(
           fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
