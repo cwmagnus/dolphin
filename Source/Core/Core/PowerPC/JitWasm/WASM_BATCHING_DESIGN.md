@@ -501,3 +501,55 @@ memory flat at 2.36-2.40 GB, 11k functions / 93 MiB installed, no errors.
    (~11), and an exit + entry (~55) every 24 instructions, most of them returns (blr).
 2. DSP HLE (AX mixing) is ~3% of the emulation thread; it could run on its own thread.
 3. Regions with several entries (session 8's item 2) for memory.
+
+## Session 10 (2026-12-11) -- memory
+
+`DOLPHIN_MEM_REPORT=<seconds>` (Node) prints the linear memory's size, the bytes allocated with
+malloc and the process's memory. Linear memory never shrinks and every page ever written stays
+in the process, so peaks count, not only what stays allocated.
+
+### What was found (Mario Kart Wii, race from a save state, process memory in Node)
+| | linear | malloc | process |
+|---|---|---|---|
+| before | 1054 MiB | | 2108 MiB |
+| sparse instruction bit sets | 637 MiB | 480 MiB | 1750 MiB |
+| + undo-load buffer freed, code space 8 MiB | 506 MiB | 259 MiB | 1632 MiB |
+Boot without a state: 1.4 GB -> 1.05 GB (Cached Interpreter alone: 567 MiB).
+
+- JitBase's three bit sets with a bit per instruction in the address space (fifoWriteAddresses,
+  pairedQuantizeAddresses, noSpeculativeConstantsAddresses) were 128 MiB each, really allocated
+  (LazyMemoryRegion is calloc here) and zeroed again on every cache clear. JitWasm never sets
+  a bit in them. LazyMemoryRegionBitSet now keeps sets of more than 2^27 bits as 64 KiB chunks
+  allocated on first write. valid_block (16 MiB) stays contiguous: generated code reads it.
+- The Cached Interpreter's code space was Jit64's CODE_SIZE (128 MiB), which Emscripten's mmap
+  allocates and zeroes, and which every cache clear fills with poison callbacks. JitWasm uses
+  12 bytes of it per block (under 250 KiB in a game): 8 MiB now, 32 MiB for the Cached
+  Interpreter itself on the web.
+- Loading a state kept a copy of the previous state for undoing the load (101 MiB). Freed after
+  a successful load on the web. The load still peaks at about 230 MiB of buffers (the undo
+  copy, the file, the decompressed state), which is why a run from a state has 200 MiB more
+  linear memory than a boot.
+- What is left in malloc after a boot (253 MiB): emulated memory 96 MiB + 20, valid_block 16,
+  the texture cache's temporary buffer 16, the vertex manager's buffers 16.5, and many small ones.
+- The engine's share is the rest: about 730 MiB for 80 MiB of installed WebAssembly.
+
+### Code size (it is memory: the engine keeps about nine times the module's size)
+Bytes of WebAssembly by instruction, in the race (69 MiB in 9000 regions before): psq_st 12%
+(1055 bytes each), stw 11% (179), lwz 10.5% (104), lfs 10% (236), psq_l 10% (568), stfs 9%
+(356), exit code 4% (339 per function), bcx 3.6% (57). Loads and stores are three quarters.
+- Stores have a second copy of their code for the gather pipe. Not emitted any more when the
+  base register is r1, r2 or r13: 4.5% less code (86.2 -> 82.3 MiB installed), same speed.
+- Emitting the store's code once for RAM and the pipe (the host address and a "pipe" flag set
+  first, the pipe pointer advanced after the store if the flag is set) saves another 4%
+  (psq_st 665 bytes, stfs 245) but the race is 1.5% slower (275.4% vs 279.7%, two pairs each):
+  the flag test is on every FP store's fast path. Not kept.
+- A region's entry is already a block of another region in 14% of the compiles (16% of the
+  bytes), which is all that entries sharing one body would save. But 45% of the block copies
+  are duplicates (67,600 copies of 37,200 blocks): regions that start at different return
+  sites of one function overlap. Deduplicating that needs regions that end where another
+  region's block begins, and those exits cost time (see "in-region returns" above).
+
+### Tests
+The selftest now fails when a module doesn't compile ("failed to install block" in a log).
+Such a block runs in the Interpreter and gets the right checksum: a code generation bug that
+made 40 of 56 runs fall back passed before.
