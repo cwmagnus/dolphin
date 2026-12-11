@@ -603,6 +603,13 @@ const remoteCommands = {
     await writable.close();
     return 'written';
   },
+  // Like the Stop button. Resolves when emulation has stopped, to the page's status line.
+  async stop() {
+    stop();
+    for (let i = 0; running && i < 150; i++) await new Promise((r) => setTimeout(r, 200));
+    if (running) throw new Error('Emulation did not stop.');
+    return ui.status.textContent;
+  },
   // Dolphin can only boot once per page load. The result is reported before reloading. `query`
   // replaces the URL's query string (it must keep "remote"), e.g. "remote&env=NAME=1".
   async reload({ query }) {
