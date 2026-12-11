@@ -474,7 +474,16 @@ memory flat at 2.36-2.40 GB, 11k functions / 93 MiB installed, no errors.
 - A MEM1 range check instead of the page table lookup saves 2 of ~14 instructions per access.
 - `--wasm-tiering-budget` 10x lower/100x lower/4x higher: 134%/122%/152% vs 162% (race). The
   default is right. Region limits 512..4096: flat. No regions: 109% vs 162%. No SIMD: 158%.
-- TexDecoder_DecodeXFB + ReadTexels are 3-4% with the Null backend only.
+- TexDecoder_DecodeXFB + ReadTexels are 3-4% with the Null backend only (it can't copy to
+  VRAM, so EFB/XFB copies go through RAM).
+- Returns that stay in the function: adding the return address of each call the analyzer
+  followed to the region, and comparing LR against those at a blr. Unbounded, regions swallow
+  whole call trees (37 KB modules, a cache clear every few seconds, 2% speed). With the added
+  blocks terminal: 273% vs 283% and 30% more code. Function returns leave the function about
+  once per 36 instructions; that needs another idea.
+- An unlikely hint on the gather pipe's flush (every 32 bytes): no change.
+- Sharing one address translation among accesses off the same base register: estimated at
+  ~2%, because the first access pays 4 extra instructions for the range check.
 
 ### Next
 1. FP register caching can be retried now that slow paths are deferred: the earlier attempts
