@@ -7,6 +7,7 @@
 #include <iosfwd>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -69,6 +70,16 @@ private:
   };
   static s32 RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands);
 
+  // Blocks start in the Cached Interpreter and are compiled to WebAssembly once they have run
+  // m_tier_up_runs times (see DoJit).
+  struct CountRunOperands
+  {
+    JitWasm* jit;
+    const JitBlock* block;
+    u32 runs;
+  };
+  static s32 CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands);
+
 
 public:
   // One block of a region compiled into one function (see GatherRegion).
@@ -130,4 +141,7 @@ private:
   std::vector<BlockData> m_block_data_to_free;
   // Times blocks were compiled again for the instruction at an address (see Respeculate).
   std::unordered_map<u32, u32> m_respeculations;
+  // Addresses of blocks that have run m_tier_up_runs times. Kept when the cache is cleared.
+  std::unordered_set<u32> m_hot_blocks;
+  u32 m_tier_up_runs = 32;
 };

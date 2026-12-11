@@ -27,7 +27,9 @@ addToLibrary({
     try {
       // WebAssembly.Module doesn't accept views of shared memory, so copy the bytes.
       const bytes = HEAPU8.slice(code, code + size);
+      const start = performance.now();
       const module = new WebAssembly.Module(bytes);
+      const compiled = performance.now();
       // The table lets blocks tail-call each other (block linking).
       dolphinJit.noWarmUp ??= new WebAssembly.Global({ value: 'i32', mutable: false }, 0);
       const env = { m: wasmMemory, t: wasmTable, w: dolphinJit.noWarmUp };
@@ -36,6 +38,12 @@ addToLibrary({
       }
       const instance = new WebAssembly.Instance(module, { e: env });
       const func = addFunction(instance.exports.b);
+      // Installing takes about 0.1 ms; say so when the browser stalls (a pause in the game).
+      const end = performance.now();
+      if (end - start > 20) {
+        err(`[jit] slow install: ${size} bytes, module ${(compiled - start).toFixed(1)} ms, ` +
+            `instance and table ${(end - compiled).toFixed(1)} ms`);
+      }
       if (warm_up_calls) dolphinJit.modules.set(func, [module, num_funcs, warm_up_calls]);
       return func;
     } catch (e) {

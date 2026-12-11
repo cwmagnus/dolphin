@@ -603,3 +603,56 @@ had left the EFB color texture bound. The draw was dropped. OGLGfx::SetFramebuff
 the framebuffer's attachments from the texture units (Emscripten only). Found with
 `$DOLPHIN_WEB_GL_PROFILE=2`, which checks each draw for an error and prints the bindings and
 the calls before the first that fail.
+
+### Tier-up: blocks start in the Cached Interpreter
+Where the compile time goes (Node, intro movie, 18000 modules): 2030 ms, of which 1513 ms is
+`new WebAssembly.Module` + `Instance` (the browser's part) and the rest our code generation.
+About 0.1 ms a module, and the browser keeps several times the module's size.
+
+Half of the blocks of a boot run only a few times. So a block is now compiled by the Cached
+Interpreter first, behind a callback that counts its runs (`JitWasm::CountRun`), and compiled
+to WebAssembly at run 32 (`$DOLPHIN_JITWASM_TIER_UP`, 0 = at the first run, as before). The
+block is erased alone (`EraseSingleBlock`) and compiled at its next run; its address stays in
+`m_hot_blocks`, so that it is compiled at once after an invalidation or a cache clear.
+
+| | before | tier-up at 32 |
+|---|---|---|
+| intro movie, 70 s of wall time: emulated | 141.7 - 148.4 s | 148.9 - 153.6 s |
+| speed over the first 30 emulated seconds (boot) | 331 - 361% | 917 - 1116% |
+| modules compiled / alive at the end | 31150 / 18528 | 15308 / 10910 |
+| WebAssembly code alive | 108.9 MiB | 82.3 MiB |
+| process memory at the end | 1290 - 1575 MiB | 1220 - 1270 MiB |
+| race from the save state (mean, two pairs) | 273.5, 276.9% | 275.3, 273.7% |
+| race: code alive after 60 s | 83.1 MiB | 77.7 MiB |
+| Chrome, cold boot at normal speed, 70 s: pauses over 100 ms | 13 (3.8 s in all) | 8 - 10 (2.2 - 2.6 s) |
+
+Thresholds 4 / 16 / 64 in the movie: 13725 / 11907 / 7404 modules alive, the same speed.
+
+What didn't work:
+- `InvalidateICache` to get rid of the cold block: it also destroys every region that covers
+  the address, which are then compiled again (13300 modules instead of 10000 in the race, -5%).
+- A compile time budget (a quarter of wall time, blocks waiting in the Cached Interpreter).
+  Whoever asks first when there is budget again gets it, so regions start at arbitrary blocks:
+  more modules than without tier-up, 4% slower. With a queue in the order the blocks got hot
+  the code is the same again, but the first seconds after a state load run at 105 - 114%
+  instead of 150 - 160%, and the Chrome boot has as many pauses as without (the longest 370 ms
+  instead of 550 ms). The pauses that are left are frames in which a thousand blocks get hot
+  at once (loading), and those are slow in the Cached Interpreter as well.
+- Different thresholds per block (so that code that runs once per frame doesn't all get hot in
+  the same frame), and a low threshold after a cache clear instead of compiling at once: the
+  order is arbitrary again, 92 MiB of code in the race instead of 78.
+
+The selftest's variants compile at the first run (`TIER_UP=0`), or little of such a short test
+would reach generated code; a new variant `tier` (3 runs) covers the transition.
+
+Machine note: the benchmark machine had two speeds that night (race 250% or 280% for the same
+build, minutes apart; another program was using it). Compare runs that alternate.
+
+### Left in the browser
+- `new WebAssembly.Module` sometimes takes 70 - 130 ms for a module of a few KiB in Chrome
+  (about twice a minute while booting; logged as "[jit] slow install"). A trace shows the
+  compile itself done after 0.2 ms and nothing else on the thread until it returns. Not the
+  warm-up worker (same with `DOLPHIN_JITWASM_NO_WARMUP`), no garbage collection in the trace.
+- Single core in the browser: 107% in the race (dual core 265%). The CPU thread then also
+  decodes the graphics and makes the WebGL calls (20% of its time, half of that readPixels).
+- There is no audio backend in the web build.

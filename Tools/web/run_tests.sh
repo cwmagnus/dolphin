@@ -188,8 +188,9 @@ do_selftest() {
   [ -n "$REMOTE" ] && : > "$REMOTE_SPEC"
   local out=$WORK/selftest_results.txt; : > "$out"
   local s var core
+  export DOLPHIN_JITWASM_TIER_UP=0
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch regbatch respec; do
+    for var in interp ci jit noreg batch regbatch respec tier; do
       case $var in
         interp) core=0 ;;
         ci)     core=5 ;;
@@ -198,16 +199,20 @@ do_selftest() {
         batch)  core=6 ;;
         regbatch) core=6 ;;
         respec) core=6 ;;
+        tier)   core=6 ;;
       esac
       # batch = the FP-batching replay path on plain blocks (no regions); correctness must be
       # identical to jit/noreg, so it shares their expected checksums. regbatch = the same inside
       # region functions (BATCH_REGIONS), through the native replay helper. respec = blocks
       # compiled again at the first psq_l/psq_st whose GQR isn't what they were compiled for
-      # (JitWasm::Respeculate), which invalidates the running block.
+      # (JitWasm::Respeculate), which invalidates the running block. tier = blocks start in the
+      # Cached Interpreter and are compiled after 3 runs; the other variants compile every block
+      # at once (TIER_UP=0), or little of a test this short would reach the generated code.
       case $var in
         noreg) ( DOLPHIN_JITWASM_NO_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         regbatch) ( DOLPHIN_JITWASM_FP_BATCH=1 DOLPHIN_JITWASM_BATCH_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         respec) ( DOLPHIN_JITWASM_RESPECULATE_MISSES=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+        tier) ( DOLPHIN_JITWASM_TIER_UP=3 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         batch) ( DOLPHIN_JITWASM_FP_BATCH=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
         *)     ( run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
       esac
@@ -218,7 +223,7 @@ do_selftest() {
   flush_remote
   local fails=0 line s var cs ecore exp
   for s in $SEEDS; do
-    for var in interp ci jit noreg batch regbatch respec; do
+    for var in interp ci jit noreg batch regbatch respec tier; do
       cs=$(grep -o 'checksum [0-9a-f]*' "$WORK/stab_${s}_${var}.log" | head -1 | awk '{print $2}')
       echo "seed=$s var=$var checksum=${cs:-NONE}" >> "$out"
     done
@@ -238,7 +243,7 @@ do_selftest() {
     echo "COMPILE FAILURES in $bad logs: $(grep -h -a -m1 'failed to install block\|failed to compile block' "$WORK"/stab_*.log | head -1 | cut -c1-200)" >&2
     fails=$((fails+bad))
   fi
-  local total=$(( $(echo $SEEDS | wc -w) * 7 ))
+  local total=$(( $(echo $SEEDS | wc -w) * 8 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
 }

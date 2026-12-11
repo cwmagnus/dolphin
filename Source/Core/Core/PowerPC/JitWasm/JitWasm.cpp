@@ -5196,6 +5196,12 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
   // A block compiled to WebAssembly is one callback there (under 250 KiB for a game). The rest
   // is for blocks left to the Cached Interpreter (debugging, HLE hooks).
   m_code_space_size = 8 * 1024 * 1024;
+  // $DOLPHIN_JITWASM_TIER_UP: the runs before a block is compiled, 0 for at its first.
+  if (const char* const runs = std::getenv("DOLPHIN_JITWASM_TIER_UP"))
+    m_tier_up_runs = static_cast<u32>(std::strtoul(runs, nullptr, 10));
+  // Every block starts in the Cached Interpreter then.
+  if (m_tier_up_runs != 0)
+    m_code_space_size = 32 * 1024 * 1024;
 }
 
 JitWasm::~JitWasm()
@@ -5304,6 +5310,24 @@ s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOp
   return 0;
 }
 
+s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands)
+{
+  // The operands live in the block's code, which is ordinary memory.
+  CountRunOperands& counter = const_cast<CountRunOperands&>(operands);
+  if (++counter.runs == counter.jit->m_tier_up_runs)
+  {
+    // The block is compiled at its next run. All blocks need the same number of runs: the first
+    // of a function or a loop then gets there first, and its region takes the others along (see
+    // CompileBlock). In any other order those get regions of their own first: 15% more code.
+    // Only this block goes, not the regions that cover its address (InvalidateICache would take
+    // those too, and they would be compiled again). It is running: its code stays valid until
+    // the next block is compiled.
+    counter.jit->m_hot_blocks.insert(counter.block->effectiveAddress);
+    counter.jit->GetBlockCache()->EraseSingleBlock(*counter.block);
+  }
+  return sizeof(AnyCallback) + sizeof(operands);
+}
+
 bool JitWasm::BlockHasFunctionHooks() const
 {
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
@@ -5343,6 +5367,18 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   // The debugger and profiler rely on Cached Interpreter code, and HLE hooks are rare.
   if (IsDebuggingEnabled() || IsProfilingEnabled() || BlockHasFunctionHooks())
     return CachedInterpreter::DoJit(em_address, b, next_pc);
+
+  // Compiling a block to WebAssembly takes about 100 microseconds (most of it the browser's
+  // part), 100 times what the Cached Interpreter needs, and the browser keeps several times the
+  // module's size in memory. Half of a game's blocks run only a few times (boot, loading), so a
+  // block starts in the Cached Interpreter, behind a callback that counts its runs.
+  // Hot blocks stay hot: when they are invalidated, or the cache is cleared, they are compiled
+  // again at their first run.
+  if (m_tier_up_runs != 0 && !m_hot_blocks.contains(em_address))
+  {
+    Write(CountRun, {this, b, 0});
+    return CachedInterpreter::DoJit(em_address, b, next_pc);
+  }
 
   js.blockStart = em_address;
   js.curBlock = b;
@@ -5585,6 +5621,26 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
          m_region_analysis[k - 1]->code_block.m_physical_addresses)
     {
       code_block.m_physical_addresses.insert(range_start, range_end);
+    }
+  }
+  // The region's other blocks start counting again: they have run about as often as this one,
+  // and would otherwise each get a region of their own at their next run from somewhere else.
+  if (m_tier_up_runs != 0)
+  {
+    for (size_t k = 1; k < blocks.size(); k++)
+    {
+      const JitBlock* const cold =
+          GetBlockCache()->GetBlockFromStartAddress(blocks[k].start, m_ppc_state.feature_flags);
+      if (cold == nullptr || cold->normalEntry == nullptr)
+        continue;
+      AnyCallback callback;
+      std::memcpy(&callback, cold->normalEntry, sizeof(callback));
+      if (callback != AnyCallbackCast(CountRun))
+        continue;
+      CountRunOperands operands;
+      std::memcpy(&operands, cold->normalEntry + sizeof(callback), sizeof(operands));
+      operands.runs = 0;
+      std::memcpy(cold->normalEntry + sizeof(callback), &operands, sizeof(operands));
     }
   }
   // Address order, so that most branches within the region go forward (see EndBlockTo).
