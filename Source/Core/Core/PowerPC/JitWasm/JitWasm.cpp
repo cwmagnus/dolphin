@@ -345,6 +345,14 @@ bool FPBatchingEnabled()
   return enabled;
 }
 
+// $DOLPHIN_JITWASM_BATCH_REGIONS: also batch inside region functions. Off by default: the replay
+// path faulted there on long runs; this override exists to reproduce and debug that.
+bool BatchRegionsAllowed()
+{
+  static const bool allowed = std::getenv("DOLPHIN_JITWASM_BATCH_REGIONS") != nullptr;
+  return allowed;
+}
+
 // Whether the instruction is one of the floating point instructions EmitInlineFP accepts, with the
 // same conditions (a block may only be batched when every instruction is, see BatchSafeOp).
 // Mirrors EmitInlineFP's switch: `memory` is whether the BAT page mappings are available (the
@@ -1307,6 +1315,95 @@ public:
       UpdateCR0(value);
   }
 
+  // ---- Instruction batching (see WASM_BATCHING_DESIGN.md) -------------------------------
+  //
+  // A batched block marks `block_slow` instead of running the Interpreter when a fast path can't
+  // handle an instruction, and leaves the block through a replay of the ops up to and including
+  // it (EmitDirtyCheck). The check runs right after the marking op, so a mark never escapes the
+  // op that set it: at every op boundary block_slow is zero, the fast paths after a mark never
+  // run, and the replay sees exactly the state the clean fast paths produced.
+
+  // Set when the op being emitted can mark the block slow (a fast path bailed); the main loop
+  // follows marking ops with EmitDirtyCheck.
+  bool op_may_go_slow = false;
+  // The number of ops [0, replay_count) the replay walks, from replay_buffer, whose instruction
+  // words are snapshotted into instructions at replay_index_base + i.
+  u32 replay_count = 0;
+  u32 replay_index_base = 0;
+  const PPCAnalyst::CodeBuffer* replay_buffer = nullptr;
+
+  // Marks the block slow: the current op's fast path bailed.
+  void MarkBlockSlow()
+  {
+    op_may_go_slow = true;
+    f.LocalGet(block_slow);
+    f.I32Const(1);
+    f.Emit(Op::I32Or);
+    f.LocalSet(block_slow);
+  }
+
+  // Replays the ops [0, replay_count) through the Interpreter, from the state the fast paths left
+  // in memory and the cached locals. Stops when an instruction branches or raises an exception
+  // (pc is stored for the exception exit); the caller finishes the exit.
+  void EmitReplay()
+  {
+    // The cached register locals hold this block's real state up to the marking op (nothing after
+    // it ran); the Interpreter reads memory.
+    FlushGprs(written_gprs);
+    FlushCRs(written_crs);
+    f.Block();
+    const u32 brk = f.Depth() - 1;
+    for (u32 i = 0; i < replay_count; i++)
+    {
+      const PPCAnalyst::CodeOp& op = (*replay_buffer)[i];
+      if (op.skip)
+        continue;
+      const u32 index = replay_index_base + i;
+      StoreConst(&ppc.pc, op.address);
+      StoreConst(&ppc.npc, op.address + 4);
+      f.I32Const(Ptr(&c.interpreter));
+      f.I32Const(Ptr(&instructions[index]));
+      f.Call(Import(FunctionPtr(Interpreter::GetInterpreterOp(op.inst)), type_ii));
+      // The instruction branched or ended execution: leave through the Interpreter's npc.
+      f.LoadAbs32(&ppc.npc);
+      f.I32Const(op.address + 4);
+      f.Emit(Op::I32Ne);
+      f.If();
+      f.Br(brk);
+      f.End();
+      // The instruction raised an exception (privileged instruction, DSI, ...): leave through it.
+      f.LoadAbs32(&ppc.Exceptions);
+      f.I32Const(0);
+      f.Emit(Op::I32Ne);
+      f.If();
+      StoreConst(&ppc.pc, op.address);
+      f.Br(brk);
+      f.End();
+    }
+    f.End();
+  }
+
+  // After an op that can mark: if it did, replay the block's ops so far through the Interpreter
+  // and leave through its result (npc or exception), reloading the cached registers first. The
+  // FPU-unavailable check the clean fast paths make before the first FPU op can't fire here:
+  // block_slow is zero at every op boundary, so the check already ran and passed.
+  void EmitDirtyCheck()
+  {
+    f.LocalGet(block_slow);
+    f.If();
+    EmitReplay();
+    f.LoadAbs32(&ppc.Exceptions);
+    f.I32Const(EXCEPTION_DSI | EXCEPTION_PROGRAM | EXCEPTION_FPU_UNAVAILABLE);
+    f.Emit(Op::I32And);
+    f.If();
+    ExitBlock(ExitKind::CheckExceptions);
+    f.End();
+    ReloadGprs(written_gprs);
+    ReloadCRs(written_crs);
+    EndBlockFromNpc();
+    f.End();
+  }
+
   // Calls the Interpreter function for the instruction being compiled.
   void EmitInterpreterCall(const PPCAnalyst::CodeOp& op)
   {
@@ -2076,7 +2173,18 @@ public:
       EmitIdle(op, block_start, target);
       EndBlockTo(target);
       if (inst.OPCD == 16)
+      {
+        // Batching: a conditional branch that decrements CTR must not fall through - a replay of
+        // the block would decrement CTR a second time (see WASM_BATCHING_DESIGN.md). Both paths
+        // leave the block.
+        if (batching && (inst.BO & BO_DONT_DECREMENT_FLAG) == 0)
+        {
+          f.Else();
+          EndBlockTo(op.address + 4);
+          unconditional = true;
+        }
         f.End();
+      }
       return true;
     }
     if (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528))
@@ -2101,6 +2209,13 @@ public:
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
       EmitIdle(op, block_start, std::nullopt);
       EndBlockToLocal(value);
+      if (batching && is_lr && (inst.BO_2 & BO_DONT_DECREMENT_FLAG) == 0)
+      {
+        // Batching: bclr decrements CTR, so it must not fall through (see the OPCD 16 case).
+        f.Else();
+        EndBlockTo(op.address + 4);
+        unconditional = true;
+      }
       f.End();
       return true;
     }
@@ -2243,7 +2358,10 @@ public:
   void FastOrInterpreter(const PPCAnalyst::CodeOp& op, Fast fast)
   {
     f.If();
-    EmitInterpreterCall(op);
+    if (batching)
+      MarkBlockSlow();
+    else
+      EmitInterpreterCall(op);
     f.Else();
     fast();
     f.End();
@@ -2501,7 +2619,7 @@ public:
         f.Br(2);
       }
       f.End();
-      if (store && c.gather_pipe_page)
+      if (store && c.gather_pipe_page && !batching)
       {
         PushIsGatherPipe();
         f.If();
@@ -2514,7 +2632,9 @@ public:
       }
     }
     f.End();
-    if (fallback)
+    if (batching)
+      MarkBlockSlow();
+    else if (fallback)
       fallback();
     else
       EmitInterpreterCall(op);
@@ -2584,7 +2704,7 @@ public:
           f.Br(3);
         }
         f.End();
-        if (store && c.gather_pipe_page)
+        if (store && c.gather_pipe_page && !batching)
         {
           PushIsGatherPipe();
           f.If();
@@ -2603,7 +2723,10 @@ public:
       f.End();
     }
     f.End();
-    EmitInterpreterCall(op);
+    if (batching)
+      MarkBlockSlow();
+    else
+      EmitInterpreterCall(op);
     f.End();
   }
 
@@ -3959,7 +4082,10 @@ public:
 
     // Every instruction has to be safe to re-run in the Interpreter for the block to use the
     // replay path (see BatchSafeOp); the emitters check `batching` once it's on.
-    if (FPBatchingEnabled())
+    // Region functions share the block_slow local and dispatch across sub-blocks; the replay
+    // path is not proven there yet (it faults on long runs), so batch only plain blocks unless
+    // DOLPHIN_JITWASM_BATCH_REGIONS overrides it for debugging.
+    if (FPBatchingEnabled() && (!region || BatchRegionsAllowed()))
     {
       const bool memory = c.page_mappings != nullptr;
       for (u32 i = 0; i < num_instructions; i++)
@@ -3972,6 +4098,22 @@ public:
         batching = true;
       }
     }
+
+    // Batching (see WASM_BATCHING_DESIGN.md): snapshot the instruction words for the replay, and
+    // clear the block's slow flag (region blocks share the locals; an earlier block may have
+    // marked).
+    replay_index_base = index_base;
+    replay_buffer = &code_buffer;
+    if (batching)
+    {
+      for (u32 i = 0; i < num_instructions; i++)
+      {
+        if (!code_buffer[i].skip)
+          instructions[index_base + i] = code_buffer[i].inst;
+      }
+    }
+    f.I32Const(0);
+    f.LocalSet(block_slow);
 
     BlockCounter* counter = nullptr;
     if (ProfileBlocks())
@@ -4087,9 +4229,21 @@ public:
 
       current_address = op.address;
       exceptions_checked = false;
+      op_may_go_slow = false;
       const bool inlined = EmitInline(op);
       if (!inlined)
-        EmitInterpreterCall(op);
+      {
+        if (batching)
+          MarkBlockSlow();
+        else
+          EmitInterpreterCall(op);
+      }
+      // Batching: the op's fast path bailed - replay the block so far and leave through it.
+      if (batching && op_may_go_slow)
+      {
+        replay_count = i + 1;
+        EmitDirtyCheck();
+      }
       if (WantListing())
       {
         listing += inlined ? " " : " *";
@@ -4304,8 +4458,23 @@ public:
         std::fclose(file);
       }
     }
-    return dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
-                                    static_cast<u32>(imports.size()), WarmUpCalls(bytes.size()));
+    const u32 installed =
+        dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
+                                 static_cast<u32>(imports.size()), WarmUpCalls(bytes.size()));
+    if (installed == 0)
+    {
+      // Debug aid: dump the bytes of modules that failed to compile, for post-mortem.
+      if (const char* dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR"))
+      {
+        if (std::FILE* file =
+                std::fopen(fmt::format("{}/failed_{:08x}.wasm", dir, block_start).c_str(), "wb"))
+        {
+          std::fwrite(bytes.data(), 1, bytes.size(), file);
+          std::fclose(file);
+        }
+      }
+    }
+    return installed;
   }
 
 private:
