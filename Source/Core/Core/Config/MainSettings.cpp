@@ -56,8 +56,11 @@ const Info<bool> MAIN_RUSH_FRAME_PRESENTATION{{System::Main, "Core", "RushFrameP
                                               false};
 const Info<bool> MAIN_SMOOTH_EARLY_PRESENTATION{{System::Main, "Core", "SmoothEarlyPresentation"},
                                                 false};
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(__EMSCRIPTEN__)
 // Currently enabled by default on Android because the performance boost is really needed.
+// The same goes for WebAssembly: GPU emulation is a third of the emulation thread's time in a
+// 3D game (Mario Kart Wii in a race: 215% single core, 280% dual core). Games that can't take it
+// say so in their game settings (CPUThread = False), which override this default.
 constexpr bool DEFAULT_CPU_THREAD = true;
 #else
 constexpr bool DEFAULT_CPU_THREAD = false;

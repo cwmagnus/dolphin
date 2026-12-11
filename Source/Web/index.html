@@ -117,9 +117,9 @@
       </div>
       <div class="row" style="margin-top:8px">
         <label for="threading">CPU threads</label>
-        <select id="threading" title="Whether GPU emulation runs on its own thread. Dual core is faster, but the emulated CPU and GPU can get out of step and crash the game. Pokemon XD is known to: save often, or keep the game default.">
+        <select id="threading" title="Whether GPU emulation runs on its own thread. Dual core is faster and the default, except for games whose settings ask for single core (Pokemon XD, which crashes with dual core). Forcing dual core overrides the game's settings.">
           <option value="" selected>Game default</option>
-          <option value="dual">Dual core (faster, can crash)</option>
+          <option value="dual">Dual core (forced)</option>
           <option value="single">Single core</option>
         </select>
       </div>

@@ -452,6 +452,17 @@ fact: 0.9M helper reads/writes per ~2000M loads and stores.
 - New code generator rule: every `If` whose direction is known gets a hint. An unhinted slow
   path costs spills on the fast path.
 
+### Dual core is the default on WebAssembly now: +30% in the race
+GPU emulation (vertex loaders, texture decoding, BP/XF loads) is a third of the emulation thread
+in a race. `Dolphin.Core.CPUThread` now defaults to True for Emscripten builds, as it does on
+Android: race 215% -> 284%, intro movie 150% -> 157%. Games that can't take dual core have
+`CPUThread = False` in their game settings (98 of them, Pokemon XD included), and those override
+the default; the page's "Dual core (forced)" overrides the game settings. Boot -> menus -> race
+with scripted input and a 28 emulated minute soak (305-320%) ran without errors, selftest 56/56.
+Benchmarks: `DOLPHIN_EXTRA_ARGS="-C Dolphin.Core.CPUThread=False"` for single core.
+
+Also: dcbf/dcbi inline (Jit64's valid_block test): +1.4%.
+
 ### Soak
 Nine minutes of wall time in races from the state (24 emulated minutes): 220-232%, private
 memory flat at 2.36-2.40 GB, 11k functions / 93 MiB installed, no errors.

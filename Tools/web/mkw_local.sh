@@ -11,7 +11,8 @@
 # numbers to compare, run one label per invocation. "mean" is the speed over emulated seconds
 # 40-100 (emulated time over wall time), which for Mario Kart Wii is the intro movie.
 # Environment: DOLPHIN_GAME (default /host/mkwii-usa.rvz), DOLPHIN_TEST_DIR, DOLPHIN_WASM_BUILD,
-# DOLPHIN_NODE_ARGS (extra node options), DOLPHIN_STATE (a save state to start from, as the
+# DOLPHIN_NODE_ARGS (extra node options), DOLPHIN_EXTRA_ARGS (extra emulator options, e.g.
+# "-C Dolphin.Core.CPUThread=True" for dual core), DOLPHIN_STATE (a save state to start from, as the
 # emulator sees it: /host/... is $DOLPHIN_TEST_DIR), DOLPHIN_MEAN (FROM-TO in emulated seconds
 # for "mean", default 40-100), DOLPHIN_INPUT_SCRIPT (see node-pre.js).
 # Logs go to $DOLPHIN_TEST_DIR/local_<label>.log.
@@ -38,7 +39,7 @@ for spec in "$@"; do
   dir=$BUILD
   for v in "${vars[@]}"; do [ "${v%%=*}" = BUILD ] && dir=${v#BUILD=}; done  # another build's Binaries
   ( cd "$dir" && env "${vars[@]}" X_UNUSED=1 timeout -s KILL "$SECS" node ${DOLPHIN_NODE_ARGS:-} dolphin-emu-nogui.js -p headless \
-      -v Null -e "$GAME" ${DOLPHIN_STATE:+-s "$DOLPHIN_STATE"} -C Dolphin.Core.CPUCore=6 -C Dolphin.Core.EmulationSpeed=0 \
+      -v Null -e "$GAME" ${DOLPHIN_STATE:+-s "$DOLPHIN_STATE"} -C Dolphin.Core.CPUCore=6 -C Dolphin.Core.EmulationSpeed=0 ${DOLPHIN_EXTRA_ARGS:-} \
       > "$WORK/local_$label.log" 2>&1 ) 2>/dev/null &
 done
 wait 2>/dev/null
