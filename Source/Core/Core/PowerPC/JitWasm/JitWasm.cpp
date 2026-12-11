@@ -347,6 +347,14 @@ bool FPBatchingEnabled()
 
 // $DOLPHIN_JITWASM_BATCH_REGIONS: also batch inside region functions. Off by default: the replay
 // path faulted there on long runs; this override exists to reproduce and debug that.
+// $DOLPHIN_JITWASM_NO_INLINE_QUANT: always use the helpers for quantized psq_l/psq_st (see
+// EmitQuantizedLoadStore), to measure the inline conversions.
+bool InlineQuantization()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_INLINE_QUANT") == nullptr;
+  return enabled;
+}
+
 bool BatchRegionsAllowed()
 {
   static const bool allowed = std::getenv("DOLPHIN_JITWASM_BATCH_REGIONS") != nullptr;
@@ -2610,6 +2618,133 @@ public:
       f.I32Const(inst.W);
     };
 
+    // The GQR rarely changes once a game has set it up, so the conversion is inlined for the type
+    // and scale it has now, behind a check that it still has them. The helper covers the rest.
+    const u32 gqr_now = (ppc.spr[SPR_GQR0 + inst.I] >> type_shift) & 0x3F07;
+    const bool speculate = (gqr_now & 4) != 0 && InlineQuantization();
+    const u32 quantize_type = gqr_now & 7;
+    const u32 scale = gqr_now >> 8;
+    const bool wide = quantize_type == QUANTIZE_U16 || quantize_type == QUANTIZE_S16;
+    const bool is_signed = quantize_type == QUANTIZE_S8 || quantize_type == QUANTIZE_S16;
+    const u32 lanes = inst.W ? 1 : 2;
+    const auto f32_const = [&](float value) {
+      f.I32Const(std::bit_cast<s32>(value));
+      f.Emit(Op::F32ReinterpretI32);
+    };
+    // Like QuantizeStore / DequantizeLoad, with the host address in local a.
+    const auto emit_inline = [&] {
+      if (store)
+      {
+        const float min = is_signed ? (wide ? -32768.0f : -128.0f) : 0.0f;
+        const float max = wide ? (is_signed ? 32767.0f : 65535.0f) : (is_signed ? 127.0f : 255.0f);
+        for (u32 i = 0; i < lanes; i++)
+        {
+          if (!wide)
+            f.LocalGet(a);
+          LoadPS(inst.RS, i);
+          f.Emit(Op::F32DemoteF64);
+          f32_const(s_quantize_table[scale]);
+          f.Emit(Op::F32Mul);
+          f32_const(min);
+          f.Emit(Op::F32Max);
+          f32_const(max);
+          f.Emit(Op::F32Min);
+          // i32.trunc_sat_f32_s: NaN gives 0.
+          f.Emit(0xFC);
+          f.Emit(0x00);
+          if (wide)
+          {
+            f.I32Const(0xFFFF);
+            f.Emit(Op::I32And);
+            f.LocalSet(value);
+            f.LocalGet(a);
+            ByteSwap16(value);
+            f.Store(Op::I32Store16, 2 * i, 0);
+          }
+          else
+          {
+            f.Store(Op::I32Store8, i, 0);
+          }
+        }
+      }
+      else
+      {
+        for (u32 i = 0; i < 2; i++)
+        {
+          if (i == 1 && inst.W)
+          {
+            F64Const(1.0);
+          }
+          else
+          {
+            f.LocalGet(a);
+            if (wide)
+            {
+              f.Load(Op::I32Load16U, 2 * i, 0);
+              f.LocalSet(value);
+              ByteSwap16(value);
+              if (is_signed)
+              {
+                f.I32Const(16);
+                f.Emit(Op::I32Shl);
+                f.I32Const(16);
+                f.Emit(Op::I32ShrS);
+              }
+            }
+            else
+            {
+              f.Load(is_signed ? Op::I32Load8S : Op::I32Load8U, i, 0);
+            }
+            f.Emit(Op::F32ConvertI32S);
+            f32_const(s_dequantize_table[scale]);
+            f.Emit(Op::F32Mul);
+            f.Emit(Op::F64PromoteF32);
+          }
+          f.LocalSet(i == 0 ? fa : fb);
+        }
+        f.I32Const(0);
+        f.LocalGet(fa);
+        f.Store(Op::F64Store, PSAddress(inst.RS, 0), 3);
+        f.I32Const(0);
+        f.LocalGet(fb);
+        f.Store(Op::F64Store, PSAddress(inst.RS, 1), 3);
+      }
+    };
+    // The access at local a, inline if the GQR is as expected. A store leaves the number of bytes
+    // written in local b.
+    const auto emit_access = [&] {
+      if (speculate)
+      {
+        f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
+        f.I32Const(type_shift);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(0x3F07);
+        f.Emit(Op::I32And);
+        f.I32Const(gqr_now);
+        f.Emit(Op::I32Eq);
+        f.If();
+        emit_inline();
+        if (store)
+        {
+          f.I32Const(lanes * (wide ? 2 : 1));
+          f.LocalSet(b);
+        }
+        f.Else();
+      }
+      push_arguments();
+      if (store)
+      {
+        f.Call(Import(FunctionPtr(&HelperQuantizeStore), type_iiii_i));
+        f.LocalSet(b);
+      }
+      else
+      {
+        f.Call(Import(FunctionPtr(&HelperDequantizeLoad), type_iiii));
+      }
+      if (speculate)
+        f.End();
+    };
+
     f.Block();
     // HID2[LSQE], a type of 4 or more, and no page crossing.
     f.LoadAbs32(&ppc.spr[SPR_HID2]);
@@ -2642,16 +2777,7 @@ public:
           f.LocalGet(b);
           f.Emit(Op::I32Add);
           f.LocalSet(a);
-          push_arguments();
-          if (store)
-          {
-            f.Call(Import(FunctionPtr(&HelperQuantizeStore), type_iiii_i));
-            f.Emit(Op::Drop);
-          }
-          else
-          {
-            f.Call(Import(FunctionPtr(&HelperDequantizeLoad), type_iiii));
-          }
+          emit_access();
           if (update)
             StoreGprFromLocal(inst.RA, ea);
           f.Br(3);
@@ -2663,9 +2789,7 @@ public:
           f.If();
           f.LoadAbs32(&ppc.gather_pipe_ptr);
           f.LocalSet(a);
-          push_arguments();
-          f.Call(Import(FunctionPtr(&HelperQuantizeStore), type_iiii_i));
-          f.LocalSet(b);
+          emit_access();
           FinishGatherPipeWriteLocal(b);
           if (update)
             StoreGprFromLocal(inst.RA, ea);

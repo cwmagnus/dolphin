@@ -761,6 +761,15 @@ def selftest_program(seed, count):
                 a.load32(24, (rng.randrange(64) << 24) | (ld_type << 16) |
                          (rng.randrange(64) << 8) | st_type)
             mtspr(912 + gqr, 24)
+            if rng.getrandbits(1):
+                # End the block with a computed jump to the next instruction, so that the access
+                # is compiled with the GQR already set (JitWasm inlines the conversion for the
+                # type and scale the GQR has at compile time).
+                a.words.append(0x48000005)  # bl +4: LR = the next instruction's address
+                mfspr(24, 8)
+                a.addi(24, 24, 16)
+                a.mtctr(24)
+                a.words.append(0x4E800420)  # bctr
             w = rng.getrandbits(1)
             fr = freg()
             store = rng.getrandbits(1)
