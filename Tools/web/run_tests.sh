@@ -87,6 +87,9 @@ if [ -n "$REMOTE" ]; then
   }
 fi
 
+# Local mode has no remote job spec to flush; the do_* functions call it unconditionally.
+[ -n "${REMOTE:-}" ] || flush_remote() { :; }
+
 die() { echo "run_tests: $*" >&2; exit 1; }
 [ -f "$BUILD/dolphin-emu-nogui.js" ] || die "no dolphin-emu-nogui.js in $BUILD (build with Tools/web/build.ps1 -Node first)"
 

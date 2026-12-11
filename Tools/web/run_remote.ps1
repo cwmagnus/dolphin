@@ -11,10 +11,12 @@ param(
   [Parameter(Mandatory)][string]$WorkDir,     # cwd for the run (.data preload resolves here)
   [Parameter(Mandatory)][string]$Log,         # output log path
   [string]$HostDir,                           # optional DOLPHIN_HOST_DIR
-  [switch]$NoRegions                          # DOLPHIN_JITWASM_NO_REGIONS=1
+  [switch]$NoRegions,                         # DOLPHIN_JITWASM_NO_REGIONS=1
+  [switch]$FpBatch                            # DOLPHIN_JITWASM_FP_BATCH=1
 )
 if ($HostDir) { $env:DOLPHIN_HOST_DIR = $HostDir }
 if ($NoRegions) { $env:DOLPHIN_JITWASM_NO_REGIONS = '1' }
+if ($FpBatch) { $env:DOLPHIN_JITWASM_FP_BATCH = '1' }
 $err = "$Log.err"
 $p = Start-Process -FilePath $Node -PassThru -NoNewWindow -WorkingDirectory $WorkDir `
   -RedirectStandardOutput $Log -RedirectStandardError $err `
