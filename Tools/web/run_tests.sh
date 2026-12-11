@@ -155,9 +155,12 @@ run() {  # run <label> <dol> <core> <timeout> [env...]
     # build's node-pre.js mounts DOLPHIN_HOST_DIR at /host inside the emscripten FS, and
     # Boot.cpp's existence check runs against that virtual FS, so plain host paths are not
     # visible to the emulator.
-    local nr=0 kv
-    for kv in "$@"; do [ "$kv" = DOLPHIN_JITWASM_NO_REGIONS=1 ] && nr=1; done
-    echo "$label|$(basename "$dol")|$core|$tmo|$nr" >> "$REMOTE_SPEC"
+    local nr=0 fb=0 kv
+    for kv in "$@"; do
+      [ "$kv" = DOLPHIN_JITWASM_NO_REGIONS=1 ] && nr=1
+      [ "$kv" = DOLPHIN_JITWASM_FP_BATCH=1 ] && fb=1
+    done
+    echo "$label|$(basename "$dol")|$core|$tmo|$nr|$fb" >> "$REMOTE_SPEC"
     return 0
   fi
   env "$@" timeout -s KILL "$tmo" "$DOLPHIN_NODE_WIN" "$BIN_WIN" -p headless -v Null \
@@ -185,18 +188,22 @@ do_selftest() {
   local out=$WORK/selftest_results.txt; : > "$out"
   local s var core
   for s in $SEEDS; do
-    for var in interp ci jit noreg; do
+    for var in interp ci jit noreg batch; do
       case $var in
         interp) core=0 ;;
         ci)     core=5 ;;
         jit)    core=6 ;;
         noreg)  core=6 ;;
+        batch)  core=6 ;;
       esac
-      if [ "$var" = noreg ]; then
-        ( DOLPHIN_JITWASM_NO_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) &
-      else
-        ( run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) &
-      fi
+      # batch = the FP-batching replay path on plain blocks (no regions); correctness must be
+      # identical to jit/noreg, so it shares their expected checksums. BATCH_REGIONS is not
+      # covered here on purpose: it is debug-only and currently OOMs (see WASM_BATCHING_DESIGN.md).
+      case $var in
+        noreg) ( DOLPHIN_JITWASM_NO_REGIONS=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+        batch) ( DOLPHIN_JITWASM_FP_BATCH=1 run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+        *)     ( run "stab_${s}_${var}" "/host/selftest_$s.dol" $core "${DOLPHIN_TEST_TIMEOUT:-15}" ) & ;;
+      esac
       throttle
     done
   done
@@ -204,7 +211,7 @@ do_selftest() {
   flush_remote
   local fails=0 line s var cs ecore exp
   for s in $SEEDS; do
-    for var in interp ci jit noreg; do
+    for var in interp ci jit noreg batch; do
       cs=$(grep -o 'checksum [0-9a-f]*' "$WORK/stab_${s}_${var}.log" | head -1 | awk '{print $2}')
       echo "seed=$s var=$var checksum=${cs:-NONE}" >> "$out"
     done
@@ -217,7 +224,7 @@ do_selftest() {
     exp=$(grep "seed=$s core=$ecore " "$EXPECTED" | awk '{print $NF}')
     if [ "$cs" != "$exp" ]; then echo "MISMATCH: $line expected=${exp:-?}" >&2; fails=$((fails+1)); fi
   done < "$out"
-  local total=$(( $(echo $SEEDS | wc -w) * 4 ))
+  local total=$(( $(echo $SEEDS | wc -w) * 5 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
 }
