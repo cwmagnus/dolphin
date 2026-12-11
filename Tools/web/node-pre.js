@@ -19,6 +19,16 @@ if (!process.env.DOLPHIN_NO_BRANCH_HINTS) {
   require('v8').setFlagsFromString('--experimental-wasm-branch-hinting');
 }
 
+// $DOLPHIN_MEM_REPORT=<seconds> prints the size of the linear memory and the process's memory
+// at that interval, to tell the emulator's own allocations from the engine's (JIT code).
+if (process.env.DOLPHIN_MEM_REPORT && !ENVIRONMENT_IS_PTHREAD) {
+  setInterval(() => {
+    const m = process.memoryUsage();
+    const mb = (bytes) => (bytes / 1048576).toFixed(0);
+    console.log(`[mem] linear ${mb(wasmMemory.buffer.byteLength)} MiB  rss ${mb(m.rss)} MiB`);
+  }, 1000 * Number(process.env.DOLPHIN_MEM_REPORT)).unref();
+}
+
 // Optimizes JIT functions off the emulation thread, like the page does with
 // Source/Web/jit-warmup-worker.js (see WarmUpCalls in JitWasm.cpp).
 let jitWarmUpWorker;
