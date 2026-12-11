@@ -336,6 +336,246 @@ bool WantListing()
   return GetDumpFile() != nullptr || ProfileBlocks();
 }
 
+// $DOLPHIN_JITWASM_FP_BATCH: run blocks through the interpreter for correctness when a fast path
+// can't handle an instruction, instead of leaving the block (see BatchSafeOp and EmitReplay).
+// Off for now: the replay machinery is being built up step by step.
+bool FPBatchingEnabled()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_FP_BATCH") != nullptr;
+  return enabled;
+}
+
+// Whether the instruction is one of the floating point instructions EmitInlineFP accepts, with the
+// same conditions (a block may only be batched when every instruction is, see BatchSafeOp).
+// Mirrors EmitInlineFP's switch: `memory` is whether the BAT page mappings are available (the
+// emitter needs them for the load/store forms).
+bool FPFamilyOp(UGeckoInstruction inst, bool memory)
+{
+  switch (inst.OPCD)
+  {
+  case 48:  // lfs .. stfdu
+  case 49:
+  case 50:
+  case 51:
+  case 52:
+  case 53:
+  case 54:
+  case 55:
+  case 56:  // psq_l
+  case 57:  // psq_lu
+  case 60:  // psq_st
+  case 61:  // psq_stu
+  {
+    const bool update = (inst.OPCD & 1) != 0;
+    return memory && !(update && inst.RA == 0);
+  }
+  case 31:
+  {
+    bool update = false;
+    switch (inst.SUBOP10)
+    {
+    case 535:  // lfsx
+      break;
+    case 567:  // lfsux
+      update = true;
+      break;
+    case 599:  // lfdx
+      break;
+    case 631:  // lfdux
+      update = true;
+      break;
+    case 663:  // stfsx
+      break;
+    case 695:  // stfsux
+      update = true;
+      break;
+    case 727:  // stfdx
+      break;
+    case 759:  // stfdux
+      update = true;
+      break;
+    case 983:  // stfiwx
+      break;
+    default:
+      return false;
+    }
+    return memory && !(update && inst.RA == 0);
+  }
+  case 59:  // single precision
+  case 63:  // double precision
+  {
+    if (inst.Rc)
+      return false;
+    const bool single = inst.OPCD == 59;
+    if (inst.SUBOP5 >= 16)
+    {
+      switch (inst.SUBOP5)
+      {
+      case 18:  // fdiv[s]
+      case 20:  // fsub[s]
+      case 21:  // fadd[s]
+      case 25:  // fmul[s]
+      case 28:  // fmsub[s]
+      case 29:  // fmadd[s]
+      case 30:  // fnmsub[s]
+      case 31:  // fnmadd[s]
+        return true;
+      case 23:  // fsel: double only
+        return !single;
+      default:
+        return false;
+      }
+    }
+    if (single)
+      return false;
+    switch (inst.SUBOP10)
+    {
+    case 0:    // fcmpu
+    case 32:   // fcmpo
+    case 12:   // frsp
+    case 15:   // fctiwz
+    case 72:   // fmr
+    case 40:   // fneg
+    case 264:  // fabs
+    case 136:  // fnabs
+      return true;
+    default:
+      return false;
+    }
+  }
+  case 4:  // paired singles
+  {
+    if (inst.Rc)
+      return false;
+    switch (inst.SUBOP10)
+    {
+    case 0:    // ps_cmpu0
+    case 32:   // ps_cmpo0
+    case 64:   // ps_cmpu1
+    case 96:   // ps_cmpo1
+    case 72:   // ps_mr
+    case 40:   // ps_neg
+    case 264:  // ps_abs
+    case 136:  // ps_nabs
+    case 528:  // ps_merge00
+    case 560:  // ps_merge01
+    case 592:  // ps_merge10
+    case 624:  // ps_merge11
+      return true;
+    default:
+      break;
+    }
+    switch (inst.SUBOP5)
+    {
+    case 10:  // ps_sum0
+    case 11:  // ps_sum1
+    case 12:  // ps_muls0
+    case 13:  // ps_muls1
+    case 14:  // ps_madds0
+    case 15:  // ps_madds1
+    case 18:  // ps_div
+    case 20:  // ps_sub
+    case 21:  // ps_add
+    case 23:  // ps_sel
+    case 25:  // ps_mul
+    case 28:  // ps_msub
+    case 29:  // ps_madd
+    case 30:  // ps_nmsub
+    case 31:  // ps_nmadd
+      return true;
+    default:
+      return false;
+    }
+  }
+  default:
+    return false;
+  }
+}
+
+// Whether running the instruction in the Interpreter is free of side effects on guest memory, and
+// re-running it later would therefore be harmless (the batching replay, see EmitReplay). Loads and
+// stores to MMIO or the gather pipe, cache and TLB operations, atomics and the spr moves can all
+// have effects the Interpreter performs once; everything else only writes registers, XER, CA and
+// CR, so a block of these can be replayed through the Interpreter when a fast path fails, instead
+// of leaving the block and re-entering through the dispatcher.
+bool BatchSafeOp(const PPCAnalyst::CodeOp& op, bool memory)
+{
+  if (op.skip || op.opinfo->type == OpType::Branch)
+    return true;
+  const UGeckoInstruction inst = op.inst;
+  if (FPFamilyOp(inst, memory))
+    return true;
+  switch (inst.OPCD)
+  {
+  // Integer immediates and shifts (addi..andi., mullw, subfic, cmpli, rlwimi/rlwinm/rlwnm).
+  case 7:   // mullw, mulli
+  case 8:   // subfic
+  case 10:  // cmpli
+  case 11:  // cmpi
+  case 12:  // addic
+  case 13:  // addic.
+  case 14:  // addi
+  case 15:  // addis
+  case 20:  // rlwimi
+  case 21:  // rlwinm
+  case 23:  // rlwnm
+  case 24:  // ori
+  case 25:  // oris
+  case 26:  // xori
+  case 27:  // xoris
+  case 28:  // andi.
+  case 29:  // andi.
+    return true;
+  case 19:
+    return inst.SUBOP10 == 0 || inst.SUBOP10 == 150;  // mcrf, isync
+  case 31:
+    switch (inst.SUBOP10)
+    {
+    case 0:    // cmp
+    case 32:   // cmpl
+    case 8:    // subfc
+    case 10:   // addc
+    case 19:   // mfcr
+    case 24:   // slw
+    case 26:   // cntlzw
+    case 28:   // and
+    case 40:   // subf
+    case 60:   // andc
+    case 75:   // mulhwu
+    case 104:  // neg
+    case 124:  // nor
+    case 136:  // subfe
+    case 138:  // adde
+    case 144:  // mtcrf
+    case 200:  // subfze
+    case 202:  // addze
+    case 232:  // subfm
+    case 234:  // addme
+    case 235:  // mullw
+    case 246:  // dcbtst
+    case 266:  // add
+    case 278:  // dcbt
+    case 316:  // xor
+    case 444:  // or
+    case 459:  // divwu
+    case 491:  // divw
+    case 536:  // srw
+    case 598:  // sync
+    case 792:  // sraw
+    case 824:  // srawi
+    case 854:  // eieio
+    case 922:  // extsh
+    case 954:  // extsb
+      // The OE forms (SUBOP10 + 512) are not included; they're rare and not worth the analysis.
+      return true;
+    default:
+      return false;
+    }
+  default:
+    return false;
+  }
+}
+
 // Generates the WebAssembly function for one block.
 class BlockCompiler
 {
@@ -400,6 +640,7 @@ public:
     fr1 = f.AddLocal(ValType::F64);
     fc = f.AddLocal(ValType::F64);
     slow = f.AddLocal(ValType::I32);
+    block_slow = f.AddLocal(ValType::I32);
     type_i_l = module.AddFunctionType({ValType::I32}, {ValType::I64});
     type_l_i = module.AddFunctionType({ValType::I64}, {ValType::I32});
   }
@@ -3700,6 +3941,23 @@ public:
     downcount = 0;
     num_load_stores = 0;
     num_fp = 0;
+    batching = false;
+
+    // Every instruction has to be safe to re-run in the Interpreter for the block to use the
+    // replay path (see BatchSafeOp); the emitters check `batching` once it's on.
+    if (FPBatchingEnabled())
+    {
+      const bool memory = c.page_mappings != nullptr;
+      for (u32 i = 0; i < num_instructions; i++)
+      {
+        if (!BatchSafeOp(code_buffer[i], memory))
+        {
+          batching = false;
+          break;
+        }
+        batching = true;
+      }
+    }
 
     BlockCounter* counter = nullptr;
     if (ProfileBlocks())
@@ -4050,6 +4308,10 @@ private:
   u32 bits0, bits1, fa, fb, fc, fr0, fr1;
   // Slow-path condition accumulated over several results.
   u32 slow;
+  // Batching (see BatchSafeOp): set once a fast path in this block had to fall back, and then the
+  // rest of the block runs through the Interpreter (EmitReplay) instead of leaving the block.
+  u32 block_slow = 0;
+  bool batching = false;
   u32 type_i_l, type_l_i;
 
   // Cached GPRs (see LoadGpr), their locals, and the ones the block may write.
