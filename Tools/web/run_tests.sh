@@ -231,6 +231,13 @@ do_selftest() {
     exp=$(grep "seed=$s core=$ecore " "$EXPECTED" | awk '{print $NF}')
     if [ "$cs" != "$exp" ]; then echo "MISMATCH: $line expected=${exp:-?}" >&2; fails=$((fails+1)); fi
   done < "$out"
+  # A module that fails to compile runs in the Interpreter, with the right checksum: catch it here.
+  local bad
+  bad=$(grep -l -a 'failed to install block\|failed to compile block' "$WORK"/stab_*.log 2>/dev/null | wc -l)
+  if [ "$bad" -ne 0 ]; then
+    echo "COMPILE FAILURES in $bad logs: $(grep -h -a -m1 'failed to install block\|failed to compile block' "$WORK"/stab_*.log | head -1 | cut -c1-200)" >&2
+    fails=$((fails+bad))
+  fi
   local total=$(( $(echo $SEEDS | wc -w) * 7 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
