@@ -24,6 +24,24 @@
 #   DOLPHIN_TEST_TIMEOUT   per-run timeout in seconds (default: 15 selftest, 30 bench)
 #   DOLPHIN_GAME           game image for --game (default: $DOLPHIN_TEST_DIR/mkwii-usa.rvz)
 #   DOLPHIN_GAME_TIME      default --game duration in seconds (default: 120)
+#   DOLPHIN_SEEDS          selftest seeds to run, default "1 2 3 4 5 6 7 8". Used to split the
+#                          matrix across machines, e.g. one instance with DOLPHIN_SEEDS="1 3 5 7"
+#                          locally and another with DOLPHIN_SEEDS="2 4 6 8" DOLPHIN_REMOTE=...
+#
+# Remote execution (run every test on another machine over SSH instead of locally):
+#   DOLPHIN_REMOTE         user@host of an SSH-reachable Windows test runner. The runner needs
+#                          the wasm build at $DOLPHIN_REMOTE_DIR/build/wasm-node-release and
+#                          node at $DOLPHIN_REMOTE_NODE; DOLs and logs are synced automatically.
+#                          Multiple machines: launch one instance per node with disjoint
+#                          DOLPHIN_SEEDS and a distinct DOLPHIN_TEST_DIR (absolute path - the
+#                          harness cd's into the build dir before using it), e.g.
+#                            DOLPHIN_SEEDS="1 2 3 4" DOLPHIN_REMOTE=user@boxA \
+#                              DOLPHIN_TEST_DIR=C:/dev/dolphin/build/wasm-tests-a run_tests.sh --selftest
+#                            DOLPHIN_SEEDS="5 6 7 8" DOLPHIN_REMOTE=user@boxB \
+#                              DOLPHIN_TEST_DIR=C:/dev/dolphin/build/wasm-tests-b run_tests.sh --selftest
+#   DOLPHIN_REMOTE_IDENTITY ssh key for DOLPHIN_REMOTE (default: ~/.ssh/id_testpc)
+#   DOLPHIN_REMOTE_DIR     remote base directory (default: C:/dev/dolphin)
+#   DOLPHIN_REMOTE_NODE    remote node executable (default: C:/dev/node/node.exe)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -31,7 +49,43 @@ BUILD=${DOLPHIN_WASM_BUILD:-$REPO/build/wasm-node-release/Binaries}
 WORK=${DOLPHIN_TEST_DIR:-$REPO/build/wasm-tests}
 JOBS=${DOLPHIN_TEST_JOBS:-6}
 EXPECTED=$HERE/selftest_expected.txt
+REMOTE_SPEC=$WORK/remote_jobs.txt
 MODE=${1:---all}
+SEEDS=${DOLPHIN_SEEDS:-"1 2 3 4 5 6 7 8"}
+
+# Remote runner (optional). When DOLPHIN_REMOTE is set, every run goes over SSH to that machine.
+REMOTE=${DOLPHIN_REMOTE:-}
+if [ -n "$REMOTE" ]; then
+  SSH_OPTS=(-i "${DOLPHIN_REMOTE_IDENTITY:-$HOME/.ssh/id_testpc}" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
+  RDIR=${DOLPHIN_REMOTE_DIR:-C:/dev/dolphin}
+  RNODE=${DOLPHIN_REMOTE_NODE:-C:/dev/node/node.exe}
+  RBIN=$RDIR/build/wasm-node-release/Binaries
+  RWORK=$RDIR/wasm-tests
+  rsh() { ssh "${SSH_OPTS[@]}" "$REMOTE" "$@"; }
+  rscp_from() { scp -q "${SSH_OPTS[@]}" "$REMOTE:$1" "$2"; }
+  rscp_to() { scp -q "${SSH_OPTS[@]}" "$1" "$REMOTE:$2"; }
+  REMOTE_SPEC=$WORK/remote_jobs.txt
+  # Runs the collected remote jobs in one SSH session, then fetches every log with a single scp
+  # (modern scp multiplexes all files over one SFTP connection).
+  flush_remote() {
+    [ -n "$REMOTE" ] && [ -s "$REMOTE_SPEC" ] || return 0
+    rscp_to "$REMOTE_SPEC" "$RWORK/remote_jobs.txt" || { echo "run_tests: cannot upload job spec" >&2; return 1; }
+    rsh "powershell -NoProfile -ExecutionPolicy Bypass -File $RWORK/run_remote_batch.ps1 -JobFile $RWORK/remote_jobs.txt -Node $RNODE -Bin $RBIN/dolphin-emu-nogui.js -WorkDir $RBIN -HostDir $RWORK -OutDir $RWORK -Jobs $JOBS" \
+      || echo "run_tests: warning: remote batch reported failure" >&2
+    local labels=() label
+    while IFS='|' read -r label _ _ _ _; do labels+=("$REMOTE:$RWORK/$label.log"); done < "$REMOTE_SPEC"
+    scp -q "${SSH_OPTS[@]}" "${labels[@]}" "$WORK/" || echo "run_tests: warning: some remote logs could not be fetched" >&2
+    : > "$REMOTE_SPEC"
+  }
+  setup_remote() {
+    rsh "if not exist $RWORK mkdir $RWORK >nul" || die "cannot ssh to $REMOTE (is sshd running and the key trusted?)"
+    rsh "if not exist $RDIR\build\wasm-node-release\Binaries\dolphin-emu-nogui.js exit 1" \
+      || die "remote build missing under $RBIN (copy build/wasm-node-release to $RDIR/build first)"
+    rsh "if not exist $RNODE exit 1" || die "remote node missing at $RNODE"
+    rscp_to "$HERE/run_remote.ps1" "$RWORK/run_remote.ps1" || die "cannot upload run_remote.ps1"
+    rscp_to "$HERE/run_remote_batch.ps1" "$RWORK/run_remote_batch.ps1" || die "cannot upload run_remote_batch.ps1"
+  }
+fi
 
 die() { echo "run_tests: $*" >&2; exit 1; }
 [ -f "$BUILD/dolphin-emu-nogui.js" ] || die "no dolphin-emu-nogui.js in $BUILD (build with Tools/web/build.ps1 -Node first)"
@@ -91,8 +145,29 @@ run() {  # run <label> <dol> <core> <timeout> [env...]
   local label=$1 dol=$2 core=$3 tmo=$4; shift 4
   # EmulationSpeed=0 disables the 100% speed cap so benchmarks aren't throttled; harmless for
   # selftests, which finish in a couple of seconds either way.
+  if [ -n "$REMOTE" ]; then
+    # Remote jobs are not started here: they are collected into a spec file and executed by
+    # run_remote_batch.ps1 in a single SSH session (flush_remote), because Win32-OpenSSH cannot
+    # sustain a connection per test under parallel load. The DOL is passed as /host/<name>: the
+    # build's node-pre.js mounts DOLPHIN_HOST_DIR at /host inside the emscripten FS, and
+    # Boot.cpp's existence check runs against that virtual FS, so plain host paths are not
+    # visible to the emulator.
+    local nr=0 kv
+    for kv in "$@"; do [ "$kv" = DOLPHIN_JITWASM_NO_REGIONS=1 ] && nr=1; done
+    echo "$label|$(basename "$dol")|$core|$tmo|$nr" >> "$REMOTE_SPEC"
+    return 0
+  fi
   env "$@" timeout -s KILL "$tmo" "$DOLPHIN_NODE_WIN" "$BIN_WIN" -p headless -v Null \
     -e "$dol" -C Dolphin.Core.CPUCore=$core -C Dolphin.Core.EmulationSpeed=0 > "$WORK/$label.log" 2>&1
+}
+
+# Pushes the DOLs (and the game image, when present) that this instance will run.
+sync_dols() {
+  [ -n "$REMOTE" ] || return 0
+  local f
+  for f in "$WORK"/*.dol; do
+    [ -f "$f" ] && rscp_to "$f" "$RWORK/" || true
+  done
 }
 
 throttle() {
@@ -101,9 +176,12 @@ throttle() {
 
 do_selftest() {
   make_dols
+  [ -n "$REMOTE" ] && setup_remote
+  sync_dols
+  [ -n "$REMOTE" ] && : > "$REMOTE_SPEC"
   local out=$WORK/selftest_results.txt; : > "$out"
   local s var core
-  for s in 1 2 3 4 5 6 7 8; do
+  for s in $SEEDS; do
     for var in interp ci jit noreg; do
       case $var in
         interp) core=0 ;;
@@ -120,8 +198,9 @@ do_selftest() {
     done
   done
   wait
+  flush_remote
   local fails=0 line s var cs ecore exp
-  for s in 1 2 3 4 5 6 7 8; do
+  for s in $SEEDS; do
     for var in interp ci jit noreg; do
       cs=$(grep -o 'checksum [0-9a-f]*' "$WORK/stab_${s}_${var}.log" | head -1 | awk '{print $2}')
       echo "seed=$s var=$var checksum=${cs:-NONE}" >> "$out"
@@ -135,13 +214,16 @@ do_selftest() {
     exp=$(grep "seed=$s core=$ecore " "$EXPECTED" | awk '{print $NF}')
     if [ "$cs" != "$exp" ]; then echo "MISMATCH: $line expected=${exp:-?}" >&2; fails=$((fails+1)); fi
   done < "$out"
-  local total=$((8*4))
+  local total=$(( $(echo $SEEDS | wc -w) * 4 ))
   if [ "$fails" -eq 0 ]; then echo "selftest: $total runs, all checksums match"
   else echo "selftest: $total runs, $fails MISMATCHES" >&2; return 1; fi
 }
 
 do_bench() {
   make_dols
+  [ -n "$REMOTE" ] && setup_remote
+  sync_dols
+  [ -n "$REMOTE" ] && : > "$REMOTE_SPEC"
   local tmo="${DOLPHIN_TEST_BENCH_TIMEOUT:-30}"
   run bench_ci             /host/bench.dol        5 "$tmo" & throttle
   run bench_jitwasm        /host/bench.dol        6 "$tmo" & throttle
@@ -155,6 +237,7 @@ do_bench() {
   run fp_nofma_jitwasm     /host/bench_fp_nofma.dol 6 "$tmo" & throttle
   run fp_nofma_ci          /host/bench_fp_nofma.dol 5 "$tmo" & throttle
   wait
+  flush_remote
   # speed = % of real GameCube speed (EmulationSpeed=0 disables the 100% cap);
   # median of the last 10 status lines, plus peak and blocks compiled.
   "$DOLPHIN_NODE_WIN" - "$(wpath "$WORK")" <<'EOF'
@@ -187,10 +270,18 @@ do_game() {
   local secs=${1:-${DOLPHIN_GAME_TIME:-120}}
   local game=${DOLPHIN_GAME:-$WORK/mkwii-usa.rvz}
   [ -f "$game" ] || die "game image not found: $game (set DOLPHIN_GAME)"
+  if [ -n "$REMOTE" ]; then
+    setup_remote
+    # Upload the (large) image only if the runner doesn't have it yet.
+    rsh "if not exist $RWORK/$(basename "$game") exit 1" 2>/dev/null \
+      || { echo "uploading $(basename "$game") to $REMOTE ..." >&2; rscp_to "$game" "$RWORK/" >&2; }
+  fi
   local tmo=$((secs + 45))
+  [ -n "$REMOTE" ] && : > "$REMOTE_SPEC"
   run game_jitwasm "/host/$(basename "$game")" 6 "$tmo" & throttle
   run game_ci      "/host/$(basename "$game")" 5 "$tmo" & throttle
   wait
+  flush_remote
   "$DOLPHIN_NODE_WIN" - "$(wpath "$WORK")" <<'EOF'
 const fs = require('fs'), path = require('path');
 const dir = process.argv[2];
