@@ -69,15 +69,21 @@ if(EMSCRIPTEN)
   # host's working directory mounted at /host, for testing the core.
   set(DOLPHIN_WASM_ENVIRONMENT "web" CACHE STRING "Emscripten target environment: web or node")
   set_property(CACHE DOLPHIN_WASM_ENVIRONMENT PROPERTY STRINGS web node)
+  # Linear memory is committed up front at INITIAL_MEMORY and grows on demand to MAXIMUM_MEMORY
+  # (wasm32 address space is reserved either way, so growth is cheap). A smaller initial value
+  # matters on commit-constrained machines and in browsers; games rarely need more than a few
+  # hundred MB.
+  set(DOLPHIN_WASM_INITIAL_MEMORY "1536MB" CACHE STRING "Initial wasm linear memory size")
+  set(DOLPHIN_WASM_MAX_MEMORY "4GB" CACHE STRING "Maximum wasm linear memory size")
 
   target_link_options(dolphin-nogui PRIVATE
     # main() runs on a pthread so the JS main thread stays free to service the event loop,
     # worker creation and proxied calls.
     -sPROXY_TO_PTHREAD
     -sPTHREAD_POOL_SIZE=8
-    -sINITIAL_MEMORY=1536MB
+    -sINITIAL_MEMORY=${DOLPHIN_WASM_INITIAL_MEMORY}
     -sALLOW_MEMORY_GROWTH
-    -sMAXIMUM_MEMORY=4GB
+    -sMAXIMUM_MEMORY=${DOLPHIN_WASM_MAX_MEMORY}
     -sSTACK_SIZE=4MB
     -sDEFAULT_PTHREAD_STACK_SIZE=2MB
     # The WebAssembly JIT adds compiled blocks to the function table.
