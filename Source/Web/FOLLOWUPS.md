@@ -9,10 +9,10 @@ freshly started Chrome unless it says otherwise. The JIT's background is in
 Fixed: the pipeline list (`User/Cache/<game id>.uidcache`) was never written, because the browser's
 user directory had no `Cache` folder (DolphinNoGUI didn't create the user folders). Now every
 boot after the first compiles the known pipelines before the game starts, and a race loaded from
-a save state has 7 shaders compiled in its pauses instead of about 120. But the first frame then
-takes 800 ms for 190 pipelines, one after another. WebGL's KHR_parallel_shader_compile would let
-the browser compile them at the same time: start every compile and link, then ask for the
-results.
+a save state has 7 shaders compiled in its pauses instead of about 120. They are compiled in a
+batch (all compiles and links started before any result is asked for), which lets the browser
+work on them at the same time: 368 pipelines take 210 - 225 ms instead of 720 - 775 ms. Left:
+the first frame after a state is loaded still takes 630 - 660 ms (see 2).
 
 Tried and dropped: not asking for each shader's compile result while the game runs. The pauses
 got longer (233 - 285 ms of shader time in pauses against 157 - 177 ms).
@@ -46,7 +46,6 @@ modules, 60 - 120 ms) are not explained.
   the race starts. In a race started in the browser it is there. A state saved in the browser
   has the same problem while EFB copies go to textures only (the default): the copy isn't in
   the emulated memory that a state saves.
-
 - The cold boot's remaining real pause (about 155 ms, 1650 blocks in one frame when the game
   loads its main code).
 - No audio backend on web.

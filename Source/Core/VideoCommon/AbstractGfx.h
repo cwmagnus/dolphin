@@ -162,6 +162,12 @@ public:
   virtual void Flush() {}
   virtual void WaitForGPUIdle() {}
 
+  // Shaders and pipelines created between these two calls may finish compiling at
+  // EndShaderBatch, when the backend can compile them at the same time (WebGL). None of them is
+  // used before then.
+  virtual void BeginShaderBatch() {}
+  virtual void EndShaderBatch() {}
+
   // For opengl's glDrawBuffer
   virtual void SelectLeftBuffer() {}
   virtual void SelectRightBuffer() {}

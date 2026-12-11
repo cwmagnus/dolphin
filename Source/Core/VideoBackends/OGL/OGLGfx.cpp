@@ -271,6 +271,16 @@ void OGLGfx::SetViewport(float x, float y, float width, float height, float near
   glDepthRangef(near_depth, far_depth);
 }
 
+void OGLGfx::BeginShaderBatch()
+{
+  ProgramShaderCache::BeginBatch();
+}
+
+void OGLGfx::EndShaderBatch()
+{
+  ProgramShaderCache::EndBatch();
+}
+
 void OGLGfx::Draw(u32 base_vertex, u32 num_vertices)
 {
   glDrawArrays(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(), base_vertex,

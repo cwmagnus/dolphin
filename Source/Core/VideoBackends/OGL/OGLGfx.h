@@ -67,6 +67,8 @@ public:
 
   void Flush() override;
   void WaitForGPUIdle() override;
+  void BeginShaderBatch() override;
+  void EndShaderBatch() override;
   void OnConfigChanged(u32 bits) override;
 
   void SelectLeftBuffer() override;

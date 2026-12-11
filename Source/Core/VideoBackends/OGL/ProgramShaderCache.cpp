@@ -5,9 +5,11 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -66,6 +68,18 @@ std::mutex ProgramShaderCache::s_pipeline_program_lock;
 static std::string s_glsl_header;
 static std::atomic<u64> s_shader_counter{0};
 static thread_local bool s_is_shared_context = false;
+
+// WebGL: the browser compiles and links in its GPU process, and every question about the result
+// waits for it. In a batch, shaders and programs are only checked at the end (EndBatch), so
+// that the browser can work on all of them at the same time.
+// $DOLPHIN_WEB_NO_SHADER_BATCH checks each one at once, as elsewhere.
+#ifdef __EMSCRIPTEN__
+static const bool s_batch_supported = std::getenv("DOLPHIN_WEB_NO_SHADER_BATCH") == nullptr;
+#else
+static constexpr bool s_batch_supported = false;
+#endif
+static bool s_batching = false;
+static std::vector<PipelineProgram*> s_batch_programs;
 
 static std::string GetGLSLVersionString()
 {
@@ -359,7 +373,8 @@ GLuint ProgramShaderCache::CompileSingleShader(GLenum type, std::string_view cod
     Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
     Common::WebStats::shader_compiles++;
     glCompileShader(result);
-    compiled = CheckShaderCompileResult(result, type, code);
+    // In a batch, a shader that doesn't compile makes its program fail to link (EndBatch).
+    compiled = s_batching || CheckShaderCompileResult(result, type, code);
   }
 
   if (!compiled)
@@ -562,6 +577,29 @@ void ProgramShaderCache::InvalidateVertexFormatIfBound(GLuint vao)
     s_last_VAO = 0;
 }
 
+void ProgramShaderCache::BeginBatch()
+{
+  s_batching = s_batch_supported;
+}
+
+void ProgramShaderCache::EndBatch()
+{
+  if (!s_batching)
+    return;
+  s_batching = false;
+  if (s_batch_programs.empty())
+    return;
+
+  Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
+  for (PipelineProgram* prog : s_batch_programs)
+  {
+    // A program that doesn't link draws nothing; the reason is logged and written to a file.
+    CheckProgramLinkResult(prog->shader.glprogid, {}, {}, {});
+    prog->shader.SetProgramVariables();
+  }
+  s_batch_programs.clear();
+}
+
 void ProgramShaderCache::InvalidateLastProgram()
 {
   CurrentProgram = 0;
@@ -646,6 +684,22 @@ PipelineProgram* ProgramShaderCache::GetPipelineProgram(const GLVertexFormat* ve
     if (!s_is_shared_context && vao != s_last_VAO)
       glBindVertexArray(s_last_VAO);
 
+    if (s_batching)
+    {
+      // Checked, and its uniforms set, in EndBatch.
+      std::lock_guard guard{s_pipeline_program_lock};
+      auto iter = s_pipeline_programs.find(key);
+      if (iter != s_pipeline_programs.end())
+      {
+        prog->shader.Destroy();
+        iter->second->reference_count++;
+        return iter->second.get();
+      }
+      s_batch_programs.push_back(prog.get());
+      auto ip = s_pipeline_programs.emplace(key, std::move(prog));
+      return ip.first->second.get();
+    }
+
     if (!CheckProgramLinkResult(prog->shader.glprogid,
                                 vertex_shader ? vertex_shader->GetSource() : std::string_view{},
                                 geometry_shader ? geometry_shader->GetSource() : std::string_view{},
@@ -685,6 +739,7 @@ void ProgramShaderCache::ReleasePipelineProgram(PipelineProgram* prog)
   if (--prog->reference_count > 0)
     return;
 
+  std::erase(s_batch_programs, prog);
   prog->shader.Destroy();
 
   std::lock_guard guard{s_pipeline_program_lock};

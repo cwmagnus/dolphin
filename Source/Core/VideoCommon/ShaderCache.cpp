@@ -70,7 +70,9 @@ void ShaderCache::InitializeShaderCache()
     QueueUberShaderPipelines();
 
   // Compile all known UIDs.
+  g_gfx->BeginShaderBatch();
   CompileMissingPipelines();
+  g_gfx->EndShaderBatch();
   if (g_ActiveConfig.bWaitForShadersBeforeStarting)
     WaitForAsyncCompiler();
 
@@ -104,7 +106,11 @@ void ShaderCache::Reload()
 
 void ShaderCache::RetrieveAsyncShaders()
 {
+  // Pipelines whose shaders were compiled are queued again here, and compiled at once when
+  // there are no compiler threads.
+  g_gfx->BeginShaderBatch();
   m_async_shader_compiler->RetrieveWorkItems();
+  g_gfx->EndShaderBatch();
 }
 
 void ShaderCache::Shutdown()

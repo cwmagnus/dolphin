@@ -103,6 +103,10 @@ public:
                                              size_t cache_data_size);
   static void ReleasePipelineProgram(PipelineProgram* prog);
 
+  // See AbstractGfx::BeginShaderBatch.
+  static void BeginBatch();
+  static void EndBatch();
+
 private:
   using PipelineProgramMap =
       std::unordered_map<PipelineProgramKey, std::unique_ptr<PipelineProgram>,
