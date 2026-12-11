@@ -73,7 +73,10 @@ if(EMSCRIPTEN)
   # (wasm32 address space is reserved either way, so growth is cheap). A smaller initial value
   # matters on commit-constrained machines and in browsers; games rarely need more than a few
   # hundred MB.
-  set(DOLPHIN_WASM_INITIAL_MEMORY "1536MB" CACHE STRING "Initial wasm linear memory size")
+  # 512MB verified sufficient for game workloads (Mario Kart Wii runs and grows on demand with
+  # 256MB initial); a smaller initial value keeps browser/machine memory commit down, and with
+  # ALLOW_MEMORY_GROWTH the extra is allocated lazily only when a game actually needs it.
+  set(DOLPHIN_WASM_INITIAL_MEMORY "512MB" CACHE STRING "Initial wasm linear memory size")
   set(DOLPHIN_WASM_MAX_MEMORY "4GB" CACHE STRING "Maximum wasm linear memory size")
 
   target_link_options(dolphin-nogui PRIVATE
