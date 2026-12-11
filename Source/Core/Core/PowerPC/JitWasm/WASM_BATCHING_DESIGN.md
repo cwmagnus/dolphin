@@ -485,9 +485,19 @@ memory flat at 2.36-2.40 GB, 11k functions / 93 MiB installed, no errors.
 - Sharing one address translation among accesses off the same base register: estimated at
   ~2%, because the first access pays 4 extra instructions for the range check.
 
+- FP register caching, third attempt, with the slow paths deferred by hints: each FP register
+  a function uses in a v128 local (both halves), loaded on entry, written back in the exit
+  code and around Interpreter calls, like the GPRs. Correct (selftest 56/56), but the intro
+  movie is unchanged (153.6% vs 154.1%; single core 150.8% vs 149.8%) and the race is 1.5%
+  slower (276.7% vs 281.6%, two pairs) with 7% more code. Store-to-load forwarding already
+  hides the memory round trips, and functions are entered every 24 instructions. Stop trying.
+  (The patch is small because every access goes through LoadPS/StorePS/LoadPSBits/
+  StorePSBits/LoadPSVector/StorePSVector; the helpers that take &ps[r] are the exceptions.)
+
 ### Next
-1. FP register caching can be retried now that slow paths are deferred: the earlier attempts
-   lost to spills around merging calls. Entries are frequent (24 instructions), so load lazily
-   (first use in a block) and write through, rather than load at entry/flush at exit.
-2. Outside the JIT (now ~40% of the thread in a race): the generic vertex loader is ~10%.
+1. With dual core the emulation thread is 86% JIT code and the GPU thread is half idle. What
+   is left per instruction: the page table lookup (5 instructions) and byte swap (6, V8 has
+   no bswap for wasm) of every load and store, the NaN/subnormal checks of every FP result
+   (~11), and an exit + entry (~55) every 24 instructions, most of them returns (blr).
+2. DSP HLE (AX mixing) is ~3% of the emulation thread; it could run on its own thread.
 3. Regions with several entries (session 8's item 2) for memory.
