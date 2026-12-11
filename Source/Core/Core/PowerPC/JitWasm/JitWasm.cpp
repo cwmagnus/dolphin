@@ -4386,6 +4386,85 @@ public:
     case 278:  // dcbt
     case 246:  // dcbtst
       return true;
+    case 86:  // dcbf
+    {
+      // Without data cache emulation, all this does is invalidate the code in the cache line (see
+      // Interpreter::dcbf). Like Jit64's dcbx, only leave for that when the block cache has code
+      // there: games flush whole buffers, a line per instruction.
+      if (!c.page_mappings)
+        return false;
+      ComputeEAIndexed(inst.RA, inst.RB);
+      f.Block();
+      f.Block();
+      if (ppc.feature_flags & FEATURE_FLAG_MSR_IR)
+      {
+        // The block cache goes by physical address, translated like instruction addresses.
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.mmu.GetIBATTable().data()), 2);
+        f.LocalTee(entry);
+        f.I32Const(PowerPC::BAT_MAPPED_BIT);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Eqz);
+        f.Unlikely();
+        f.BrIf(0);
+        f.LocalGet(entry);
+        f.I32Const(~(PowerPC::BAT_PAGE_SIZE - 1));
+        f.Emit(Op::I32And);
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Or);
+        f.LocalSet(a);
+      }
+      else
+      {
+        f.LocalGet(ea);
+        f.LocalSet(a);
+      }
+      // valid_block: a bit per 32-byte line, in 32-bit words.
+      f.LocalGet(a);
+      f.I32Const(10);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.jit->GetBlockCache()->GetBlockBitSet()), 2);
+      f.LocalGet(a);
+      f.I32Const(5);
+      f.Emit(Op::I32ShrU);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(1);
+      f.Emit(Op::I32And);
+      f.Emit(Op::I32Eqz);
+      f.Likely();
+      f.BrIf(1);
+      f.End();
+      EmitInterpreterCall(op);
+      f.End();
+      return true;
+    }
+    case 470:  // dcbi: like dcbst, for the supervisor
+    {
+      if (!c.page_mappings)
+        return false;
+      SupervisorOnly(op, [&] {
+        ComputeEAIndexed(inst.RA, inst.RB);
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+        f.Emit(Op::I32Eqz);
+        f.IfUnlikely();
+        EmitInterpreterCall(op);
+        f.End();
+      });
+      return true;
+    }
     case 54:  // dcbst: nothing to do without data cache emulation when the address is mapped
     {
       if (!c.page_mappings)

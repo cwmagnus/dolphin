@@ -430,7 +430,7 @@ def selftest_program(seed, count):
                 fold_cr()
         elif kind >= 184:
             # System register moves and cache / sync instructions: mtcrf (not cr7), mtxer,
-            # fctiwz, and isync / sync / eieio / dcbst, which change nothing.
+            # fctiwz, and isync / sync / eieio / dcbst / dcbf / dcbi, which change nothing.
             which = rng.randrange(4)
             if which == 0:
                 crm = rng.getrandbits(8) & 0xFE
@@ -446,6 +446,8 @@ def selftest_program(seed, count):
             else:
                 a.words.append(rng.choice([0x4C00012C, 0x7C0004AC, 0x7C0006AC]))  # isync, sync, eieio
                 a.words.append((31 << 26) | (31 << 11) | (54 << 1))  # dcbst 0, r31 (the buffer)
+                a.words.append((31 << 26) | (31 << 11) | (86 << 1))  # dcbf 0, r31
+                a.words.append((31 << 26) | (31 << 11) | (470 << 1))  # dcbi 0, r31
                 fold(reg())
         elif kind >= 178:
             # Calls and computed jumps: bl to a subroutine that returns with blr, or a jump
