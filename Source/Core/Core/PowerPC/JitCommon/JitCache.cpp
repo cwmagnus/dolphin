@@ -475,6 +475,27 @@ void JitBaseBlockCache::LinkBlock(JitBlock& block)
   }
 }
 
+void JitBaseBlockCache::RelinkBlock(JitBlock& block)
+{
+  const auto it = links_to.find(block.effectiveAddress);
+  if (it == links_to.end())
+    return;
+
+  for (JitBlock* b2 : it->second)
+  {
+    if (block.feature_flags != b2->feature_flags)
+      continue;
+    for (auto& e : b2->linkData)
+    {
+      if (e.exitAddress == block.effectiveAddress)
+      {
+        WriteLinkBlock(e, &block);
+        e.linkStatus = true;
+      }
+    }
+  }
+}
+
 void JitBaseBlockCache::UnlinkBlock(const JitBlock& block)
 {
   // Unlink all exits of this block.

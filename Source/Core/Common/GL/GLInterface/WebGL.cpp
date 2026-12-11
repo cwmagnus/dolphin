@@ -48,6 +48,13 @@ void ReportHitch()
   static auto s_last = std::chrono::steady_clock::now();
   static u64 s_jit_us = 0, s_shader_us = 0, s_readback_us = 0, s_texture_us = 0, s_emulated_us = 0;
   static u32 s_jit_count = 0, s_shader_count = 0, s_readback_count = 0;
+  static u64 s_jit_all_us = 0, s_jit_install_us = 0;
+  static u32 s_jit_modules = 0;
+  const u64 jit_install_us = WebStats::jit_install_us;
+  const u32 jit_modules = WebStats::jit_modules;
+  static u32 s_jit_all_count = 0;
+  const u64 jit_all_us = WebStats::jit_all_us;
+  const u32 jit_all_count = WebStats::jit_all_blocks;
   const auto now = std::chrono::steady_clock::now();
   const double gap_ms = std::chrono::duration<double, std::milli>(now - s_last).count();
   const u64 jit_us = WebStats::jit_compile_us, shader_us = WebStats::shader_compile_us;
@@ -59,10 +66,12 @@ void ReportHitch()
   {
     // Emulated time that passed meanwhile: about as much means the game itself took that long.
     std::fprintf(stdout,
-                 "[hitch] %.0f ms between frames (emulated %.0f ms): JIT %u blocks %.1f ms, "
-                 "shaders %u %.1f ms, readbacks %u %.1f ms, textures %.1f ms\n",
+                 "[hitch] %.0f ms between frames (emulated %.0f ms): JIT %u blocks %.1f ms "
+                 "(%u modules %.1f ms; %u new blocks, %.1f ms), shaders %u %.1f ms, readbacks %u %.1f ms, textures %.1f ms\n",
                  gap_ms, (emulated_us - s_emulated_us) / 1000.0, jit_count - s_jit_count,
-                 (jit_us - s_jit_us) / 1000.0,
+                 (jit_us - s_jit_us) / 1000.0, jit_modules - s_jit_modules,
+                 (jit_install_us - s_jit_install_us) / 1000.0, jit_all_count - s_jit_all_count,
+                 (jit_all_us - s_jit_all_us) / 1000.0,
                  shader_count - s_shader_count, (shader_us - s_shader_us) / 1000.0,
                  readback_count - s_readback_count, (readback_us - s_readback_us) / 1000.0,
                  (texture_us - s_texture_us) / 1000.0);
@@ -71,6 +80,10 @@ void ReportHitch()
   s_jit_us = jit_us;
   s_shader_us = shader_us;
   s_jit_count = jit_count;
+  s_jit_all_us = jit_all_us;
+  s_jit_install_us = jit_install_us;
+  s_jit_modules = jit_modules;
+  s_jit_all_count = jit_all_count;
   s_shader_count = shader_count;
   s_readback_us = readback_us;
   s_texture_us = texture_us;

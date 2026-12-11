@@ -27,8 +27,13 @@ addToLibrary({
   // b0, b1... the reserved function pointers at `funcs`. Returns 1, or 0 on failure. The module
   // imports the shared memory as e.m, the function table as e.t and the functions given by
   // function pointer at `imports` as e.f0, e.f1...
-  dolphin_jit_wasm_install__deps: ['$setWasmTableEntry', '$getWasmTableEntry', '$dolphinJit'],
-  dolphin_jit_wasm_install: (code, size, imports, num_imports, funcs, warm_up_calls, num_funcs) => {
+  // With a `module_number`, the page's Module.dolphinJitFirstCalls has a helper worker call the
+  // functions once, which is when the browser compiles them, and then store the number at
+  // `called` (see JitWasm::RunNewWasmBlock).
+  dolphin_jit_wasm_install__deps: ['$setWasmTableEntry', '$getWasmTableEntry', '$dolphinJit',
+                                   '$CMD_CALL_HANDLER'],
+  dolphin_jit_wasm_install: (code, size, imports, num_imports, funcs, warm_up_calls, num_funcs,
+                             module_number, called) => {
     try {
       // WebAssembly.Module doesn't accept views of shared memory, so copy the bytes.
       const bytes = HEAPU8.slice(code, code + size);
@@ -47,6 +52,14 @@ addToLibrary({
         setWasmTableEntry(func, instance.exports['b' + i]);
         const calls = HEAPU32[(warm_up_calls >> 2) + i];
         if (calls) dolphinJit.modules.set(func, [module, num_imports, calls, i]);
+      }
+      if (module_number) {
+        if (ENVIRONMENT_IS_PTHREAD) {
+          postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinJitFirstCalls',
+                        args: [module, num_imports, num_funcs, module_number, called, wasmMemory] });
+        } else {
+          Atomics.store(HEAPU32, called >> 2, module_number);
+        }
       }
       // Installing takes about 0.1 ms; say so when the browser stalls (a pause in the game).
       const end = performance.now();

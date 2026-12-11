@@ -14,6 +14,12 @@ namespace Common::WebStats
 {
 inline std::atomic<u64> jit_compile_us{0};
 inline std::atomic<u32> jit_compiles{0};
+// All the time in the JIT, and all the blocks made: with those left to the Cached Interpreter.
+inline std::atomic<u64> jit_all_us{0};
+inline std::atomic<u32> jit_all_blocks{0};
+// The browser's part of jit_compile_us: installing modules.
+inline std::atomic<u64> jit_install_us{0};
+inline std::atomic<u32> jit_modules{0};
 inline std::atomic<u64> shader_compile_us{0};
 inline std::atomic<u32> shader_compiles{0};
 // Synchronous GPU readbacks (EFB copies to RAM, EFB peeks), and texture cache lookups and loads.

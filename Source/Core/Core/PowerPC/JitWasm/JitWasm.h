@@ -70,6 +70,23 @@ private:
   };
   static s32 RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands);
 
+  // The browser compiles a function at its first call, which takes as long as installing it
+  // did. So a helper thread calls the functions of a new module first (see
+  // dolphin_jit_wasm_install), and until it has, their blocks run as Cached Interpreter code,
+  // which follows this callback. Then the callback becomes RunWasmBlock: the start of the
+  // operands is the same.
+  struct RunNewWasmBlockOperands
+  {
+    void (*function)();
+    u32 samples;
+    JitWasm* jit;
+    JitBlock* block;
+    // The module's number (see InstallBatch).
+    u32 module;
+  };
+  static s32 RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
+                             const RunNewWasmBlockOperands& operands);
+
   // Blocks start in the Cached Interpreter and are compiled to WebAssembly once they have run
   // m_tier_up_runs times (see DoJit).
   struct CountRunOperands
@@ -122,8 +139,9 @@ private:
   // it, or nullptr. Fills `data` and the block's exits to link.
   void (*CompileBlock(u32 next_pc, BlockData& data, std::vector<JitBlock::LinkData>& links))();
 
-  // The WebAssembly function of a block compiled by this JIT, or nullptr.
-  static void (*GetWasmFunction(const JitBlock& block))();
+  // The WebAssembly function of a block compiled by this JIT, or nullptr. `callable`: only if
+  // the block runs it already (see RunNewWasmBlock).
+  static void (*GetWasmFunction(const JitBlock& block, bool callable))();
 
   bool BlockHasFunctionHooks() const;
 
@@ -162,10 +180,20 @@ private:
   std::unique_ptr<ModuleBatch> m_batch;
   // Jit is compiling: DoJit leaves installing the module to it.
   bool m_batch_open = false;
+  // Whether new functions wait for a helper thread's first call (see RunNewWasmBlock).
+  bool m_first_calls_elsewhere = false;
+  // The other blocks of regions compiled lately, by address, with the number of the module the
+  // region's function is in.
+  std::unordered_map<u32, u32> m_new_region_blocks;
   std::vector<u32> m_pending_blocks;
+  // The blocks that CountRun erased to have Jit compile them, and with them the pending blocks,
+  // at their next run, and whether Jit is doing that.
+  std::unordered_set<u32> m_due_blocks;
+  s64 m_due_since_us = 0;
+  bool m_compiling_pending = false;
   s64 m_pending_since_us = 0;
-  u32 m_batch_functions = 32;
-  s64 m_batch_wait_us = 2000;
+  u32 m_batch_functions = 64;
+  s64 m_batch_wait_us = 4000;
   // Blocks of a module the browser rejected: they stay in the Cached Interpreter.
   std::unordered_set<u32> m_failed_blocks;
 };

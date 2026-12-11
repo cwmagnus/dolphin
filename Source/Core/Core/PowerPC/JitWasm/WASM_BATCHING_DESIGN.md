@@ -664,7 +664,7 @@ The browser's cost of a module is mostly per module. A benchmark (Node, 1024 fun
 19 with 4 per module, 8 with 16, 5 with 64.
 
 So blocks that get hot (see tier-up) wait in the Cached Interpreter, in `m_pending_blocks`,
-until there are 32 of them or the first has waited 2 ms. The next of them to run is erased as
+until there are 64 of them or the first has waited 4 ms (32 and 2 ms in the table below). The next of them to run is erased as
 before, and `JitWasm::Jit` then compiles all that wait, in the order they got hot, into one
 module (`ModuleBatch`: the functions share the module's types and imports). Function pointers
 are reserved first (`dolphin_jit_wasm_reserve`), so that blocks are written and linked as
@@ -689,3 +689,45 @@ A module the browser rejects takes its blocks back to the Cached Interpreter for
 Chrome note: the same Chrome process gets slower with every reload of the page (race 250% in a
 fresh one, 215% after some twenty sessions, and then the warm-up worker costs another 25%
 instead of nothing). Measure in a Chrome that was just started.
+
+### Hot blocks that are compiled again wait too
+The big pauses of a boot had as many modules as blocks (675 blocks, 675 modules, 155 ms): blocks
+that were hot before, compiled at their first run after the game loaded code over them or the
+cache was cleared. They now start as a cold block that is one run short of hot, and so share
+modules like the others. One block sets off the compiling (`m_due_blocks`); the others only
+follow if that one doesn't run again within the wait.
+
+### The first call is made by a helper thread
+V8 compiles a function at its first call (lazy compilation), on the thread that calls: 42
+microseconds for 7 KiB of WebAssembly, as much as installing it in a module of its own took,
+and nothing in the pause log showed it. A first call from another thread (the module is shared)
+leaves 1.6 microseconds for this one.
+
+So a new function's block is `RunNewWasmBlock` followed by the block's Cached Interpreter
+code. The module goes to the warm-up worker, which calls each function once (with the global
+`w` = 1 they return at once) and stores the module's number in `s_called_modules`. Until then
+the callback goes on to the Cached Interpreter code; after that it turns itself into
+`RunWasmBlock` and links the exits to the block (`JitBaseBlockCache::RelinkBlock`: the block
+cache had those down as linked). The other blocks of a new region don't get hot meanwhile
+(`m_new_region_blocks`), or they would get regions of their own: 18% more code.
+`$DOLPHIN_JITWASM_NO_FIRST_CALLS` turns it off; without tier-up it is off.
+
+Chrome just started, Mario Kart Wii, pauses over 100 ms (the pause log now has the modules
+installed and all blocks made):
+
+| | cold boot, 70 s at normal speed | race from the save state, 90 s without limit |
+|---|---|---|
+| a module per block | 7 (1.8 s in all) | |
+| modules of up to 32 | 7 - 8 (1.7 - 1.9 s) | |
+| with blocks compiled again | 5 - 6 (1.2 - 1.3 s) | 7 - 8 (1.7 - 1.8 s) |
+| with first calls by the worker | 3 (0.85 s) | 4 - 5 (0.95 - 1.4 s) |
+
+Two of the cold boot's three are the game's own (as much emulated time passes). The race runs
+at the same speed or 2% faster (261 - 267% against 254 - 262%); in Node the same in the end
+(273 - 278%), 10% slower in the first 30 s after the state is loaded, and the first 30
+emulated seconds of a boot at 1280% instead of 930%. It costs memory: 100 - 140 MiB more in
+Chrome's renderer after 90 s of the race (1655 against 1515 - 1550 MiB), 220 MiB in Node. Not
+understood yet: the worker's instances, or the Cached Interpreter code that the blocks keep.
+
+Left: a module of one function of 198 KiB took 29 ms to install (a region that big compiles
+slowly however it is called).

@@ -45,8 +45,11 @@ u32 dolphin_jit_wasm_reserve();
 // Installs a module that imports `imports` (function pointers) as e.f0, e.f1... and exports
 // functions b0, b1..., which become the reserved function pointers `functions`. `warm_up_calls`
 // has a number for each (see WarmUpCalls). Returns whether that worked.
+// With a `module_number`, a helper thread calls the functions once and then stores the number
+// at `called`.
 u32 dolphin_jit_wasm_install(const u8* code, u32 size, const u32* imports, u32 num_imports,
-                             const u32* functions, const u32* warm_up_calls, u32 num_functions);
+                             const u32* functions, const u32* warm_up_calls, u32 num_functions,
+                             u32 module_number, std::atomic<u32>* called);
 void dolphin_jit_wasm_release(u32 function);
 // Has V8 optimize a function installed with warm_up_calls (see WarmUpCalls).
 void dolphin_jit_wasm_warm_up(u32 function);
@@ -68,6 +71,8 @@ struct JitWasm::ModuleBatch
     u32 address;
   };
   std::vector<Function> functions;
+  // Their blocks wait for a helper thread to call them first (see JitWasm::RunNewWasmBlock).
+  bool first_calls_elsewhere = false;
 };
 
 namespace
@@ -269,7 +274,10 @@ void HelperUpdateGatherPipe(GPFifo::GPFifoManager* gpfifo)
   gpfifo->UpdateGatherPipe();
 }
 
-u64 s_installed_modules = 0;
+// Modules are numbered as they are installed, and a helper thread stores here the number of the
+// last whose functions it has called (see JitWasm::RunNewWasmBlock).
+u32 s_installed_modules = 0;
+std::atomic<u32> s_called_modules{0};
 
 template <typename T>
 u32 Ptr(T* pointer)
@@ -5212,6 +5220,10 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
     m_batch_functions = std::max<u32>(static_cast<u32>(std::strtoul(functions, nullptr, 10)), 1);
   if (const char* const wait = std::getenv("DOLPHIN_JITWASM_BATCH_US"))
     m_batch_wait_us = std::strtoll(wait, nullptr, 10);
+  // $DOLPHIN_JITWASM_NO_FIRST_CALLS: functions are called here first, for comparisons. Without
+  // tier-up as well: then little of a short test would reach generated code.
+  m_first_calls_elsewhere =
+      m_tier_up_runs != 0 && std::getenv("DOLPHIN_JITWASM_NO_FIRST_CALLS") == nullptr;
 }
 
 JitWasm::~JitWasm()
@@ -5245,6 +5257,8 @@ void JitWasm::ClearCache()
   s_cache_clears++;
   s_link_generation++;
   m_pending_blocks.clear();
+  m_due_blocks.clear();
+  m_new_region_blocks.clear();
   CachedInterpreter::ClearCache();
   // What was compiled for the next module is gone with its blocks (the function pointers were
   // released as they were destroyed).
@@ -5324,6 +5338,24 @@ s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOp
   return 0;
 }
 
+s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
+                             const RunNewWasmBlockOperands& operands)
+{
+  // Not called elsewhere yet: on to the Cached Interpreter code.
+  if (static_cast<s32>(s_called_modules.load(std::memory_order_relaxed) - operands.module) < 0)
+    return sizeof(AnyCallback) + sizeof(operands);
+
+  // From now on the block is its function: for the dispatcher, for the blocks that exit to it,
+  // which get linked, and for generated code that looks blocks up.
+  const AnyCallback callback = AnyCallbackCast(RunWasmBlock);
+  std::memcpy(operands.block->normalEntry, &callback, sizeof(callback));
+  s_link_generation++;
+  if (operands.jit->jo.enableBlocklink)
+    operands.jit->GetBlockCache()->RelinkBlock(*operands.block);
+  operands.function();
+  return 0;
+}
+
 s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands)
 {
   // The operands live in the block's code, which is ordinary memory.
@@ -5339,21 +5371,41 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
                       .count();
   if (counter.runs == jit.m_tier_up_runs)
   {
+    // Part of a region whose function isn't in use yet (see RunNewWasmBlock)? Then these runs
+    // came from the region's entry block running as Cached Interpreter code.
+    if (const auto it = jit.m_new_region_blocks.find(counter.block->effectiveAddress);
+        it != jit.m_new_region_blocks.end())
+    {
+      const bool in_use =
+          static_cast<s32>(s_called_modules.load(std::memory_order_relaxed) - it->second) >= 0;
+      if (!in_use)
+      {
+        counter.runs = 0;
+        return sizeof(AnyCallback) + sizeof(operands);
+      }
+      jit.m_new_region_blocks.erase(it);
+    }
     if (jit.m_pending_blocks.empty())
       jit.m_pending_since_us = now;
     jit.m_pending_blocks.push_back(counter.block->effectiveAddress);
   }
-  if (jit.m_pending_blocks.size() >= jit.m_batch_functions ||
-      now - jit.m_pending_since_us >= jit.m_batch_wait_us)
+  // One block is enough to set it off: the others only follow if that one doesn't run again.
+  const bool ripe = jit.m_due_blocks.empty() ?
+                        jit.m_pending_blocks.size() >= jit.m_batch_functions ||
+                            now - jit.m_pending_since_us >= jit.m_batch_wait_us :
+                        now - jit.m_due_since_us >= jit.m_batch_wait_us;
+  if (ripe)
   {
+    jit.m_due_since_us = now;
     // The block is compiled at its next run. All blocks need the same number of runs: the first
     // of a function or a loop then gets there first, and its region takes the others along (see
     // CompileBlock). In any other order those get regions of their own first: 15% more code.
     // Only this block goes, not the regions that cover its address (InvalidateICache would take
     // those too, and they would be compiled again). It is running: its code stays valid until
     // the next block is compiled.
-    counter.jit->m_hot_blocks.insert(counter.block->effectiveAddress);
-    counter.jit->GetBlockCache()->EraseSingleBlock(*counter.block);
+    jit.m_hot_blocks.insert(counter.block->effectiveAddress);
+    jit.m_due_blocks.insert(counter.block->effectiveAddress);
+    jit.GetBlockCache()->EraseSingleBlock(*counter.block);
   }
   return sizeof(AnyCallback) + sizeof(operands);
 }
@@ -5386,10 +5438,13 @@ void JitWasm::Jit(u32 address)
     ClearCache();
   }
 
+  Common::WebStats::ScopedTimer timer(Common::WebStats::jit_all_us);
+  Common::WebStats::jit_all_blocks++;
   // All that is compiled here goes into one module (see m_batch).
   m_batch_open = true;
-  if (m_hot_blocks.contains(address) && !m_pending_blocks.empty())
+  if (m_due_blocks.erase(address) != 0)
   {
+    m_compiling_pending = true;
     // A block that got hot is due, and with it the others that wait: in the order they got hot,
     // so that the first of a function or a loop gets the region (see CountRun).
     const std::vector<u32> pending = std::move(m_pending_blocks);
@@ -5419,6 +5474,7 @@ void JitWasm::Jit(u32 address)
     }
     if (!compiled)
       CachedInterpreter::Jit(address);
+    m_compiling_pending = false;
   }
   else
   {
@@ -5442,14 +5498,19 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   // part), 100 times what the Cached Interpreter needs, and the browser keeps several times the
   // module's size in memory. Half of a game's blocks run only a few times (boot, loading), so a
   // block starts in the Cached Interpreter, behind a callback that counts its runs.
-  // Hot blocks stay hot: when they are invalidated, or the cache is cleared, they are compiled
-  // again at their first run.
+  // Hot blocks stay hot: when they are invalidated, or the cache is cleared, they are due again
+  // at their first run. They also wait for others to share a module with (see m_batch): the
+  // game loading code, or the cache being cleared, makes hundreds of them due in one frame.
   if (m_failed_blocks.contains(em_address))
     return CachedInterpreter::DoJit(em_address, b, next_pc);
-  if (m_tier_up_runs != 0 && !m_hot_blocks.contains(em_address))
+  if (m_tier_up_runs != 0 && !m_compiling_pending)
   {
-    Write(CountRun, {this, b, 0});
-    return CachedInterpreter::DoJit(em_address, b, next_pc);
+    const bool hot = m_hot_blocks.contains(em_address);
+    if (!hot || m_batch_functions > 1)
+    {
+      Write(CountRun, {this, b, hot ? m_tier_up_runs - 1 : 0});
+      return CachedInterpreter::DoJit(em_address, b, next_pc);
+    }
   }
 
   js.blockStart = em_address;
@@ -5464,7 +5525,16 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   if (!function)
     return CachedInterpreter::DoJit(em_address, b, next_pc);
 
-  Write(RunWasmBlock, {function});
+  if (m_first_calls_elsewhere)
+  {
+    // The module this function goes into is the next.
+    Write(RunNewWasmBlock, {function, 0, this, b, s_installed_modules + 1});
+    m_batch->first_calls_elsewhere = true;
+  }
+  else
+  {
+    Write(RunWasmBlock, {function});
+  }
   if (HasWriteFailed())
   {
     m_batch->functions.pop_back();
@@ -5477,6 +5547,18 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   m_functions.emplace(function, std::move(data));
   s_code_bytes = m_code_bytes;
   s_functions = m_functions.size();
+  // The block's Cached Interpreter code, for until the function has been called elsewhere.
+  if (m_first_calls_elsewhere && !CachedInterpreter::DoJit(em_address, b, next_pc))
+  {
+    // No room for it. The block is not made: its function goes like a destroyed block's.
+    m_batch->functions.pop_back();
+    const auto it = m_functions.find(function);
+    m_code_bytes -= it->second.code_size;
+    m_block_data_to_free.push_back(std::move(it->second));
+    m_functions.erase(it);
+    dolphin_jit_wasm_release(FunctionPtr(function));
+    return false;
+  }
   if (!m_batch_open)
     InstallBatch();
   return true;
@@ -5512,10 +5594,14 @@ void JitWasm::InstallBatch()
       }
     }
     s_installed_modules++;
+    Common::WebStats::jit_modules++;
+    Common::WebStats::ScopedTimer install_timer(Common::WebStats::jit_install_us);
     if (!dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()),
                                   batch.imports.data(), static_cast<u32>(batch.imports.size()),
                                   functions.data(), warm_up_calls.data(),
-                                  static_cast<u32>(functions.size())))
+                                  static_cast<u32>(functions.size()),
+                                  batch.first_calls_elsewhere ? s_installed_modules : 0,
+                                  &s_called_modules))
     {
       // A bug in the code generator. The function pointers don't work: the blocks go, and are
       // left to the Cached Interpreter from now on.
@@ -5527,7 +5613,7 @@ void JitWasm::InstallBatch()
         m_failed_blocks.insert(function.address);
         JitBlock* const block =
             GetBlockCache()->GetBlockFromStartAddress(function.address, m_ppc_state.feature_flags);
-        if (block && GetWasmFunction(*block) ==
+        if (block && GetWasmFunction(*block, false) ==
                          reinterpret_cast<void (*)()>(static_cast<uintptr_t>(function.function)))
         {
           blocks.push_back(block);
@@ -5555,15 +5641,18 @@ JitBlock* JitWasm::GetPendingBlock(u32 address)
   return operands.runs >= m_tier_up_runs ? block : nullptr;
 }
 
-void (*JitWasm::GetWasmFunction(const JitBlock& block))()
+void (*JitWasm::GetWasmFunction(const JitBlock& block, bool callable))()
 {
   if (block.normalEntry == nullptr || block.near_begin == block.near_end)
     return nullptr;
 
   AnyCallback callback;
   std::memcpy(&callback, block.normalEntry, sizeof(callback));
-  if (callback != AnyCallbackCast(RunWasmBlock))
+  if (callback != AnyCallbackCast(RunWasmBlock) &&
+      (callable || callback != AnyCallbackCast(RunNewWasmBlock)))
+  {
     return nullptr;
+  }
 
   RunWasmBlockOperands operands;
   std::memcpy(&operands, block.normalEntry + sizeof(callback), sizeof(operands));
@@ -5573,7 +5662,7 @@ void (*JitWasm::GetWasmFunction(const JitBlock& block))()
 void JitWasm::OnBlockDestroyed(const JitBlock& block)
 {
   s_link_generation++;
-  void (*const function)() = GetWasmFunction(block);
+  void (*const function)() = GetWasmFunction(block, false);
   const auto it = function ? m_functions.find(function) : m_functions.end();
   if (it == m_functions.end())
     return;
@@ -5597,7 +5686,7 @@ void JitWasm::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* d
   // isn't compiled to WebAssembly stays unlinked (0): the exit goes through the dispatcher.
   if (source.exitPtrs == nullptr)
     return;
-  void (*const function)() = dest ? GetWasmFunction(*dest) : nullptr;
+  void (*const function)() = dest ? GetWasmFunction(*dest, true) : nullptr;
   const u32 slot = function ? FunctionPtr(function) : 0;
   std::memcpy(source.exitPtrs, &slot, sizeof(slot));
 }
@@ -5777,6 +5866,10 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
   {
     for (size_t k = 1; k < blocks.size(); k++)
     {
+      // And until the region's function is in use, they are reached through the dispatcher,
+      // which doesn't make them hot (see CountRun).
+      if (m_first_calls_elsewhere)
+        m_new_region_blocks[blocks[k].start] = s_installed_modules + 1;
       const JitBlock* const cold =
           GetBlockCache()->GetBlockFromStartAddress(blocks[k].start, m_ppc_state.feature_flags);
       if (cold == nullptr || cold->normalEntry == nullptr)

@@ -157,6 +157,8 @@ public:
   void InvalidateICacheLine(u32 address);
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);
+  // Links the exits to the block again, after what WriteLinkBlock does for it has changed.
+  void RelinkBlock(JitBlock& block);
 
   const u32* GetBlockBitSet() const;
 

@@ -29,7 +29,26 @@ function step() {
   if (queue.length > 0) setTimeout(step, STEP_MS);
 }
 
+// A new module (see dolphin_jit_wasm_install): the browser compiles a function at its first call,
+// so make that call here, for each of its `count` functions, and then store the module's number
+// at `called`, which tells the emulation thread that it can use them. That thread is waiting:
+// these don't queue.
+function firstCalls({ module, numFuncs, count, number, called, memory }) {
+  const env = { m: memory, t: table, w: warmUp };
+  for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
+  try {
+    const exports = new WebAssembly.Instance(module, { e: env }).exports;
+    for (let i = 0; i < count; i++) exports['b' + i]();
+  } finally {
+    Atomics.store(new Uint32Array(memory.buffer), called >> 2, number);
+  }
+}
+
 onmessage = ({ data }) => {
+  if (data.number) {
+    firstCalls(data);
+    return;
+  }
   queue.push(data);
   if (queue.length === 1) setTimeout(step, 0);
 };
