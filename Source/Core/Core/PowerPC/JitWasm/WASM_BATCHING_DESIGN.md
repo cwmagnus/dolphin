@@ -549,6 +549,11 @@ Bytes of WebAssembly by instruction, in the race (69 MiB in 9000 regions before)
   sites of one function overlap. Deduplicating that needs regions that end where another
   region's block begins, and those exits cost time (see "in-region returns" above).
 
+### Exits
+In the race: 204M linked, 327M through the inline cache, 94M through the block map (15%), per
+15.4G instructions. A second entry in the inline cache (most recent first) takes the map's
+share to 10%, and the speed doesn't change (278.8% vs 280.3%, three pairs). Not kept.
+
 ### Tests
 The selftest now fails when a module doesn't compile ("failed to install block" in a log).
 Such a block runs in the Interpreter and gets the right checksum: a code generation bug that
