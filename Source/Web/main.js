@@ -364,9 +364,9 @@ var Module = {
 
   // Called from the rendering thread via library_dolphin.js.
   // Optimizes JIT functions off the emulation thread (see WarmUpCalls in JitWasm.cpp).
-  dolphinJitWarmUp: (module, numFuncs, calls, memory) => {
+  dolphinJitWarmUp: (module, numFuncs, calls, index, memory) => {
     jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
-    jitWarmUpWorker.postMessage({ module, numFuncs, calls, memory });
+    jitWarmUpWorker.postMessage({ module, numFuncs, calls, index, memory });
   },
   dolphinPresentFrame: (memory, pixels, width, height) => {
     presentedFrames++;

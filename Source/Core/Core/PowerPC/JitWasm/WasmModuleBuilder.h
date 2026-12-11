@@ -4,7 +4,7 @@
 #pragma once
 
 #include <cstddef>
-#include <string_view>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -236,10 +236,16 @@ public:
   u32 ImportFunction(u32 type_index);
   u32 GetNumImportedFunctions() const { return static_cast<u32>(m_imported_function_types.size()); }
 
-  // Builds the module with the given body as its only defined function (exported as "b").
-  // A non-empty name goes in the "name" section, where browser and Node profilers show it.
-  std::vector<u8> Build(const FunctionBody& body, u32 body_type_index,
-                        std::string_view function_name = {}) const;
+  // A function the module defines. A non-empty name goes in the "name" section, where browser
+  // and Node profilers show it.
+  struct DefinedFunction
+  {
+    const FunctionBody* body;
+    u32 type_index;
+    std::string name;
+  };
+  // Builds the module with the given functions, exported as "b0", "b1"...
+  std::vector<u8> Build(const std::vector<DefinedFunction>& functions) const;
 
 private:
   struct FunctionType

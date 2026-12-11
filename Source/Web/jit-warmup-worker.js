@@ -1,7 +1,8 @@
 // Gets V8 to compile JIT functions with its optimizing compiler (see WarmUpCalls in JitWasm.cpp).
 //
-// Each message has a module compiled by the JIT, which this makes another instance of, with the
-// imported global "w" = 1 so that the function only runs to a return after all its code. Enough
+// Each message has a module compiled by the JIT and the index of one of its functions. This makes
+// another instance of the module, with the imported global "w" = 1 so that the function (export
+// b<index>) only runs to a return after all its code. Enough
 // calls use up V8's tiering budget for it, and V8 then optimizes it in the background. The
 // optimized code belongs to the module, so the emulation thread's instance uses it too.
 //
@@ -15,11 +16,11 @@ const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
 const unused = () => 0;
 let queue = [];
 
-function warm({ module, numFuncs, calls, memory }) {
+function warm({ module, numFuncs, calls, index, memory }) {
   // The imported functions are never called; V8 only needs them to be callable.
   const env = { m: memory, t: table, w: warmUp };
   for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
-  const run = new WebAssembly.Instance(module, { e: env }).exports.b;
+  const run = new WebAssembly.Instance(module, { e: env }).exports['b' + index];
   for (let i = 0; i < calls; i++) run();
 }
 

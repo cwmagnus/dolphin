@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,14 +40,35 @@
 
 // Implemented in Source/Web/library_dolphin.js.
 extern "C" {
-u32 dolphin_jit_wasm_install(const u8* code, u32 size, const u32* functions, u32 num_functions,
-                             u32 warm_up_calls);
+// A function pointer (an index in the function table) for a function installed later.
+u32 dolphin_jit_wasm_reserve();
+// Installs a module that imports `imports` (function pointers) as e.f0, e.f1... and exports
+// functions b0, b1..., which become the reserved function pointers `functions`. `warm_up_calls`
+// has a number for each (see WarmUpCalls). Returns whether that worked.
+u32 dolphin_jit_wasm_install(const u8* code, u32 size, const u32* imports, u32 num_imports,
+                             const u32* functions, const u32* warm_up_calls, u32 num_functions);
 void dolphin_jit_wasm_release(u32 function);
 // Has V8 optimize a function installed with warm_up_calls (see WarmUpCalls).
 void dolphin_jit_wasm_warm_up(u32 function);
 }
 
 using namespace WasmGen;
+
+struct JitWasm::ModuleBatch
+{
+  ModuleBuilder module;
+  // The imported functions, by function pointer.
+  std::vector<u32> imports;
+  struct Function
+  {
+    FunctionBody body;
+    u32 type;
+    // The function pointer reserved for it.
+    u32 function;
+    u32 address;
+  };
+  std::vector<Function> functions;
+};
 
 namespace
 {
@@ -246,6 +268,8 @@ void HelperUpdateGatherPipe(GPFifo::GPFifoManager* gpfifo)
 {
   gpfifo->UpdateGatherPipe();
 }
+
+u64 s_installed_modules = 0;
 
 template <typename T>
 u32 Ptr(T* pointer)
@@ -640,7 +664,9 @@ public:
     u32* speculation_misses;
   };
 
-  explicit BlockCompiler(const Context& context) : c(context), ppc(context.ppc_state)
+  BlockCompiler(const Context& context, JitWasm::ModuleBatch& batch)
+      : c(context), ppc(context.ppc_state), m_batch(batch), module(batch.module),
+        imports(batch.imports)
   {
     type_v = module.AddFunctionType({}, {});
     type_i = module.AddFunctionType({ValType::I32}, {});
@@ -4709,8 +4735,17 @@ public:
 
   // The block's exits with fixed targets, for JitBlock::linkData.
   std::vector<JitBlock::LinkData> TakeLinks() { return std::move(links); }
-  // Size of the module Compile installed.
-  u32 CodeSize() const { return code_size; }
+  // Size of the function Compile made.
+  u32 CodeSize() const { return static_cast<u32>(f.GetCode().size()); }
+
+  // Adds the function Compile made to the batch, and returns the function pointer it gets when
+  // the batch's module is installed.
+  u32 Commit()
+  {
+    const u32 function = dolphin_jit_wasm_reserve();
+    m_batch.functions.push_back({std::move(f), type_v, function, region_entry});
+    return function;
+  }
 
   // Emits one block of the region (see Compile).
   void CompileBlock(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
@@ -4955,10 +4990,9 @@ public:
   // branches to with fixed targets (see JitWasm::GatherRegion). They share one function and its
   // register locals: a loop around a br_table on local region_index picks the block, and exits
   // to a block of the region jump there while downcount is positive (EndBlockTo).
-  // Returns the function pointer, or 0 on failure.
   // `blocks` are in address order, and the function is entered at blocks[entry_index].
   // `exit_cache_storage` has room for `max_caches` inline caches of dynamic exits.
-  u32 Compile(const std::vector<SubBlock>& blocks, u32 entry_index,
+  void Compile(const std::vector<SubBlock>& blocks, u32 entry_index,
               UGeckoInstruction* instruction_storage, u32* link_slot_storage,
               u32* exit_cache_storage, u32 max_caches,
               const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions,
@@ -5078,53 +5112,23 @@ public:
     // Warm-up calls land here, after all the function's code.
     f.End();
     f.Return();
-
-    const u32 block_start = region_entry;
-    const std::vector<u8> bytes = module.Build(f, type_v, fmt::format("blk_{:08x}", block_start));
-
-    // Debug aid: $DOLPHIN_JITWASM_DUMP_DIR gets each block's module as blk_<address>.wasm.
-    if (const char* dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR"))
-    {
-      if (std::FILE* file = std::fopen(fmt::format("{}/blk_{:08x}.wasm", dir, block_start).c_str(), "wb"))
-      {
-        std::fwrite(bytes.data(), 1, bytes.size(), file);
-        std::fclose(file);
-      }
-    }
-    code_size = static_cast<u32>(bytes.size());
-    const u32 installed =
-        dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
-                                 static_cast<u32>(imports.size()), WarmUpCalls(bytes.size()));
-    if (installed == 0)
-    {
-      // Debug aid: dump the bytes of modules that failed to compile, for post-mortem.
-      if (const char* dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR"))
-      {
-        if (std::FILE* file =
-                std::fopen(fmt::format("{}/failed_{:08x}.wasm", dir, block_start).c_str(), "wb"))
-        {
-          std::fwrite(bytes.data(), 1, bytes.size(), file);
-          std::fclose(file);
-        }
-      }
-    }
-    return installed;
   }
 
 private:
   const Context& c;
   PowerPC::PowerPCState& ppc;
 
-  ModuleBuilder module;
+  // The module's types and imports are the batch's: every function of it uses the same indices.
+  JitWasm::ModuleBatch& m_batch;
+  ModuleBuilder& module;
   FunctionBody f{0};
-  std::vector<u32> imports;
+  std::vector<u32>& imports;
   u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii, type_iiii_i;
   // Scratch locals.
   u32 ea, value, entry, a, b, cr;
   // Floating point scratch locals: i64 bit patterns and f64 operands / results.
   u32 bits0, bits1, fa, fb, fc, fr0, fr1;
   u32 va, vb, vc, vr;
-  u32 code_size = 0;
   // Slow-path condition accumulated over several results.
   u32 slow;
   // Batching (see BatchSafeOp): set once a fast path in this block had to fall back, and then the
@@ -5202,6 +5206,12 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
   // Every block starts in the Cached Interpreter then.
   if (m_tier_up_runs != 0)
     m_code_space_size = 32 * 1024 * 1024;
+  // $DOLPHIN_JITWASM_BATCH: the most blocks that got hot to compile into one module, 1 for a
+  // module each. $DOLPHIN_JITWASM_BATCH_US: how long the first of them waits for more.
+  if (const char* const functions = std::getenv("DOLPHIN_JITWASM_BATCH"))
+    m_batch_functions = std::max<u32>(static_cast<u32>(std::strtoul(functions, nullptr, 10)), 1);
+  if (const char* const wait = std::getenv("DOLPHIN_JITWASM_BATCH_US"))
+    m_batch_wait_us = std::strtoll(wait, nullptr, 10);
 }
 
 JitWasm::~JitWasm()
@@ -5234,7 +5244,11 @@ void JitWasm::ClearCache()
 {
   s_cache_clears++;
   s_link_generation++;
+  m_pending_blocks.clear();
   CachedInterpreter::ClearCache();
+  // What was compiled for the next module is gone with its blocks (the function pointers were
+  // released as they were destroyed).
+  m_batch.reset();
 }
 
 std::array<u64, 7> JitWasm::GetExitCounts()
@@ -5314,7 +5328,23 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
 {
   // The operands live in the block's code, which is ordinary memory.
   CountRunOperands& counter = const_cast<CountRunOperands&>(operands);
-  if (++counter.runs == counter.jit->m_tier_up_runs)
+  JitWasm& jit = *counter.jit;
+  if (++counter.runs < jit.m_tier_up_runs) [[likely]]
+    return sizeof(AnyCallback) + sizeof(operands);
+
+  // Hot. It waits here for others to share a module with (see m_batch), and when there are
+  // enough or the first has waited long enough, the next of them to run sets it off.
+  const s64 now = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  if (counter.runs == jit.m_tier_up_runs)
+  {
+    if (jit.m_pending_blocks.empty())
+      jit.m_pending_since_us = now;
+    jit.m_pending_blocks.push_back(counter.block->effectiveAddress);
+  }
+  if (jit.m_pending_blocks.size() >= jit.m_batch_functions ||
+      now - jit.m_pending_since_us >= jit.m_batch_wait_us)
   {
     // The block is compiled at its next run. All blocks need the same number of runs: the first
     // of a function or a loop then gets there first, and its region takes the others along (see
@@ -5355,7 +5385,47 @@ void JitWasm::Jit(u32 address)
                  m_code_bytes >> 20, m_functions.size());
     ClearCache();
   }
-  CachedInterpreter::Jit(address);
+
+  // All that is compiled here goes into one module (see m_batch).
+  m_batch_open = true;
+  if (m_hot_blocks.contains(address) && !m_pending_blocks.empty())
+  {
+    // A block that got hot is due, and with it the others that wait: in the order they got hot,
+    // so that the first of a function or a loop gets the region (see CountRun).
+    const std::vector<u32> pending = std::move(m_pending_blocks);
+    m_pending_blocks.clear();
+    const u64 cache_clears = s_cache_clears;
+    bool compiled = false;
+    for (const u32 pending_address : pending)
+    {
+      if (pending_address == address)
+      {
+        if (!compiled)
+          CachedInterpreter::Jit(address);
+        compiled = true;
+        continue;
+      }
+      // Clearing the cache took the pending blocks along.
+      if (s_cache_clears != cache_clears)
+        break;
+      // Not what a region compiled meanwhile took along (it reset the count), and only what
+      // can't fail to be read, which would raise an exception in the middle of nowhere.
+      JitBlock* const cold = GetPendingBlock(pending_address);
+      if (cold == nullptr || !m_system.GetMMU().TryReadInstruction(pending_address).valid)
+        continue;
+      m_hot_blocks.insert(pending_address);
+      GetBlockCache()->EraseSingleBlock(*cold);
+      CachedInterpreter::Jit(pending_address);
+    }
+    if (!compiled)
+      CachedInterpreter::Jit(address);
+  }
+  else
+  {
+    CachedInterpreter::Jit(address);
+  }
+  m_batch_open = false;
+  InstallBatch();
 }
 
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
@@ -5374,6 +5444,8 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   // block starts in the Cached Interpreter, behind a callback that counts its runs.
   // Hot blocks stay hot: when they are invalidated, or the cache is cleared, they are compiled
   // again at their first run.
+  if (m_failed_blocks.contains(em_address))
+    return CachedInterpreter::DoJit(em_address, b, next_pc);
   if (m_tier_up_runs != 0 && !m_hot_blocks.contains(em_address))
   {
     Write(CountRun, {this, b, 0});
@@ -5395,6 +5467,7 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   Write(RunWasmBlock, {function});
   if (HasWriteFailed())
   {
+    m_batch->functions.pop_back();
     dolphin_jit_wasm_release(FunctionPtr(function));
     return false;
   }
@@ -5404,7 +5477,82 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   m_functions.emplace(function, std::move(data));
   s_code_bytes = m_code_bytes;
   s_functions = m_functions.size();
+  if (!m_batch_open)
+    InstallBatch();
   return true;
+}
+
+void JitWasm::InstallBatch()
+{
+  if (!m_batch)
+    return;
+  ModuleBatch& batch = *m_batch;
+  if (!batch.functions.empty())
+  {
+    Common::WebStats::ScopedTimer timer(Common::WebStats::jit_compile_us);
+    std::vector<ModuleBuilder::DefinedFunction> defined;
+    std::vector<u32> functions, warm_up_calls;
+    for (const ModuleBatch::Function& function : batch.functions)
+    {
+      defined.push_back({&function.body, function.type, fmt::format("blk_{:08x}", function.address)});
+      functions.push_back(function.function);
+      warm_up_calls.push_back(WarmUpCalls(function.body.GetCode().size()));
+    }
+    const std::vector<u8> bytes = batch.module.Build(defined);
+    const u32 first = batch.functions[0].address;
+
+    // Debug aid: $DOLPHIN_JITWASM_DUMP_DIR gets each module as blk_<address of its first block>.wasm.
+    static const char* const dump_dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR");
+    if (dump_dir)
+    {
+      if (std::FILE* file = std::fopen(fmt::format("{}/blk_{:08x}.wasm", dump_dir, first).c_str(), "wb"))
+      {
+        std::fwrite(bytes.data(), 1, bytes.size(), file);
+        std::fclose(file);
+      }
+    }
+    s_installed_modules++;
+    if (!dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()),
+                                  batch.imports.data(), static_cast<u32>(batch.imports.size()),
+                                  functions.data(), warm_up_calls.data(),
+                                  static_cast<u32>(functions.size())))
+    {
+      // A bug in the code generator. The function pointers don't work: the blocks go, and are
+      // left to the Cached Interpreter from now on.
+      ERROR_LOG_FMT(DYNA_REC, "JitWasm: the module of {} blocks from {:08x} failed to install",
+                    functions.size(), first);
+      std::vector<JitBlock*> blocks;
+      for (const ModuleBatch::Function& function : batch.functions)
+      {
+        m_failed_blocks.insert(function.address);
+        JitBlock* const block =
+            GetBlockCache()->GetBlockFromStartAddress(function.address, m_ppc_state.feature_flags);
+        if (block && GetWasmFunction(*block) ==
+                         reinterpret_cast<void (*)()>(static_cast<uintptr_t>(function.function)))
+        {
+          blocks.push_back(block);
+        }
+      }
+      for (JitBlock* const block : blocks)
+        GetBlockCache()->EraseSingleBlock(*block);
+    }
+  }
+  m_batch.reset();
+}
+
+JitBlock* JitWasm::GetPendingBlock(u32 address)
+{
+  JitBlock* const block =
+      GetBlockCache()->GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
+  if (block == nullptr || block->normalEntry == nullptr)
+    return nullptr;
+  AnyCallback callback;
+  std::memcpy(&callback, block->normalEntry, sizeof(callback));
+  if (callback != AnyCallbackCast(CountRun))
+    return nullptr;
+  CountRunOperands operands;
+  std::memcpy(&operands, block->normalEntry + sizeof(callback), sizeof(operands));
+  return operands.runs >= m_tier_up_runs ? block : nullptr;
 }
 
 void (*JitWasm::GetWasmFunction(const JitBlock& block))()
@@ -5665,24 +5813,22 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
   data.link_slots = std::make_unique<u32[]>(total_instructions + blocks.size());
   data.exit_caches = std::make_unique<u32[]>(4 * max_exit_caches);
 
+  if (!m_batch)
+    m_batch = std::make_unique<ModuleBatch>();
   u32 function = 0;
   for (const bool conservative_writes : {false, true})
   {
-    BlockCompiler compiler(context);
-    function = compiler.Compile(
+    BlockCompiler compiler(context, *m_batch);
+    compiler.Compile(
         blocks, entry_index, data.instructions.get(), data.link_slots.get(),
         data.exit_caches.get(), max_exit_caches,
         [this](const PPCAnalyst::CodeOp& op) { return ShouldHandleFPExceptionForInstruction(&op); },
         conservative_writes);
     if (compiler.NeedsConservativeWrites())
-    {
-      if (function != 0)
-        dolphin_jit_wasm_release(function);
-      function = 0;
       continue;
-    }
     links = compiler.TakeLinks();
     data.code_size = compiler.CodeSize();
+    function = compiler.Commit();
     break;
   }
   if (function == 0)

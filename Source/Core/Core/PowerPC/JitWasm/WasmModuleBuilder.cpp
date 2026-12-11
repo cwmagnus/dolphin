@@ -208,9 +208,10 @@ u32 ModuleBuilder::ImportFunction(u32 type_index)
   return static_cast<u32>(m_imported_function_types.size() - 1);
 }
 
-std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_index,
-                                     std::string_view function_name) const
+std::vector<u8> ModuleBuilder::Build(const std::vector<DefinedFunction>& functions) const
 {
+  const u32 num_imports = static_cast<u32>(m_imported_function_types.size());
+  const u32 num_functions = static_cast<u32>(functions.size());
   std::vector<u8> out = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
 
   // Type section.
@@ -265,23 +266,34 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
   // Function section.
   {
     std::vector<u8> s;
-    WriteU32(s, 1);
-    WriteU32(s, body_type_index);
+    WriteU32(s, num_functions);
+    for (const DefinedFunction& function : functions)
+      WriteU32(s, function.type_index);
     WriteSection(out, 3, s);
   }
 
   // Export section.
   {
     std::vector<u8> s;
-    WriteU32(s, 1);
-    WriteName(s, "b");
-    s.push_back(0x00);  // function
-    WriteU32(s, static_cast<u32>(m_imported_function_types.size()));
+    WriteU32(s, num_functions);
+    for (u32 i = 0; i < num_functions; i++)
+    {
+      WriteName(s, "b" + std::to_string(i));
+      s.push_back(0x00);  // function
+      WriteU32(s, num_imports + i);
+    }
     WriteSection(out, 7, s);
   }
 
   // Code section, and before it the branch hints, which are relative to the function's locals.
   {
+    std::vector<u8> code;
+    WriteU32(code, num_functions);
+    std::vector<u8> hints;
+    u32 functions_with_hints = 0;
+    for (u32 i = 0; i < num_functions; i++)
+    {
+    const FunctionBody& body = *functions[i].body;
     std::vector<u8> func;
     // Locals, run-length encoded.
     std::vector<std::pair<u32, ValType>> groups;
@@ -300,36 +312,42 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     }
     if (!body.GetHints().empty())
     {
-      std::vector<u8> s;
-      WriteName(s, "metadata.code.branch_hint");
-      WriteU32(s, 1);
-      WriteU32(s, static_cast<u32>(m_imported_function_types.size()));
-      WriteU32(s, static_cast<u32>(body.GetHints().size()));
+      functions_with_hints++;
+      WriteU32(hints, num_imports + i);
+      WriteU32(hints, static_cast<u32>(body.GetHints().size()));
       for (const auto& [offset, likely] : body.GetHints())
       {
-        WriteU32(s, static_cast<u32>(func.size()) + offset);
-        s.push_back(1);
-        s.push_back(likely);
+        WriteU32(hints, static_cast<u32>(func.size()) + offset);
+        hints.push_back(1);
+        hints.push_back(likely);
       }
-      WriteSection(out, 0, s);
     }
     func.insert(func.end(), body.GetCode().begin(), body.GetCode().end());
     func.push_back(Op::End);
 
-    std::vector<u8> s;
-    WriteU32(s, 1);
-    WriteU32(s, static_cast<u32>(func.size()));
-    s.insert(s.end(), func.begin(), func.end());
-    WriteSection(out, 10, s);
+    WriteU32(code, static_cast<u32>(func.size()));
+    code.insert(code.end(), func.begin(), func.end());
+    }
+    if (functions_with_hints != 0)
+    {
+      std::vector<u8> s;
+      WriteName(s, "metadata.code.branch_hint");
+      WriteU32(s, functions_with_hints);
+      s.insert(s.end(), hints.begin(), hints.end());
+      WriteSection(out, 0, s);
+    }
+    WriteSection(out, 10, code);
   }
 
   // Custom "name" section, function names subsection.
-  if (!function_name.empty())
   {
     std::vector<u8> names;
-    WriteU32(names, 1);
-    WriteU32(names, static_cast<u32>(m_imported_function_types.size()));
-    WriteName(names, std::string(function_name));
+    WriteU32(names, num_functions);
+    for (u32 i = 0; i < num_functions; i++)
+    {
+      WriteU32(names, num_imports + i);
+      WriteName(names, functions[i].name);
+    }
 
     std::vector<u8> s;
     WriteName(s, "name");

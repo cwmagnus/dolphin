@@ -79,9 +79,18 @@ private:
     u32 runs;
   };
   static s32 CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands);
+  // The cold block at an address that has run often enough to be compiled, or nullptr.
+  JitBlock* GetPendingBlock(u32 address);
+
+  // Builds one module of the functions compiled since the last, and installs it: their function
+  // pointers work from then on.
+  void InstallBatch();
 
 
 public:
+  // The functions compiled since the last module was installed (see InstallBatch).
+  struct ModuleBatch;
+
   // One block of a region compiled into one function (see GatherRegion).
   struct RegionBlock
   {
@@ -144,4 +153,19 @@ private:
   // Addresses of blocks that have run m_tier_up_runs times. Kept when the cache is cleared.
   std::unordered_set<u32> m_hot_blocks;
   u32 m_tier_up_runs = 32;
+
+  // The browser's cost of a module is mostly per module, not per function or byte (45
+  // microseconds for a module of one function, 5 per function in a module of 64). So blocks that
+  // get hot wait in the Cached Interpreter, in m_pending_blocks, until there are
+  // m_batch_functions of them or the first has waited m_batch_wait_us: then they are compiled
+  // into one module, in the order they got hot (see Jit).
+  std::unique_ptr<ModuleBatch> m_batch;
+  // Jit is compiling: DoJit leaves installing the module to it.
+  bool m_batch_open = false;
+  std::vector<u32> m_pending_blocks;
+  s64 m_pending_since_us = 0;
+  u32 m_batch_functions = 32;
+  s64 m_batch_wait_us = 2000;
+  // Blocks of a module the browser rejected: they stay in the Cached Interpreter.
+  std::unordered_set<u32> m_failed_blocks;
 };

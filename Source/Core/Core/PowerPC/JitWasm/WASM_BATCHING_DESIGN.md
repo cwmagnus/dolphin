@@ -656,3 +656,36 @@ build, minutes apart; another program was using it). Compare runs that alternate
 - Single core in the browser: 107% in the race (dual core 265%). The CPU thread then also
   decodes the graphics and makes the WebGL calls (20% of its time, half of that readPixels).
 - There is no audio backend in the web build.
+
+## Session 12 (2026-12-11) -- several functions per module
+
+The browser's cost of a module is mostly per module. A benchmark (Node, 1024 functions of 7 KiB,
+`new WebAssembly.Module` + `Instance` + table): 45 microseconds per function with a module each,
+19 with 4 per module, 8 with 16, 5 with 64.
+
+So blocks that get hot (see tier-up) wait in the Cached Interpreter, in `m_pending_blocks`,
+until there are 32 of them or the first has waited 2 ms. The next of them to run is erased as
+before, and `JitWasm::Jit` then compiles all that wait, in the order they got hot, into one
+module (`ModuleBatch`: the functions share the module's types and imports). Function pointers
+are reserved first (`dolphin_jit_wasm_reserve`), so that blocks are written and linked as
+before, and the module is installed at the end. `$DOLPHIN_JITWASM_BATCH=1` is a module each.
+
+| | a module each | up to 32 per module |
+|---|---|---|
+| race from the save state (mean, two pairs) | 236.7, 240.8% | 247.5, 246.0% |
+| race: process memory after 60 s | 1572, 1586 MiB | 1482, 1472 MiB |
+| race: functions | 9857 | 10436 |
+| Chrome cold boot, 70 s: JIT time within pauses over 100 ms | 622, 638 ms | 515, 485 ms |
+| Chrome cold boot: pauses over 100 ms | 7 (1.8 s in all) | 7 - 8 (1.7 - 1.9 s) |
+
+The pauses of a cold boot are not shorter: most of their time is not compiling (a pause of 342 ms
+has 149 ms of it). What is left is the game's new code running in the Cached Interpreter, and
+Chrome's stalls of 60 - 120 ms in `new WebAssembly.Module` (see above), which also hit modules of
+one function.
+
+A module the browser rejects takes its blocks back to the Cached Interpreter for good
+(`m_failed_blocks`).
+
+Chrome note: the same Chrome process gets slower with every reload of the page (race 250% in a
+fresh one, 215% after some twenty sessions, and then the warm-up worker costs another 25%
+instead of nothing). Measure in a Chrome that was just started.

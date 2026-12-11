@@ -12,18 +12,23 @@
 addToLibrary({
   // ---- WebAssembly JIT (Source/Core/Core/PowerPC/JitWasm) ----------------------------------------
   //
-  // Compiles one JIT block (a module built by JitWasm::ModuleBuilder) and returns a function
-  // pointer to it, i.e. its index in this thread's function table, or 0 on failure. The module
-  // imports the shared memory as e.m, the function table as e.t and the functions given by
-  // function pointer as e.f0, e.f1...
-  // Function tables aren't shared between threads; blocks only ever run on the CPU thread, which
-  // is also the thread that installs them.
+  // Function pointers are indices in this thread's function table. Function tables aren't shared
+  // between threads; blocks only ever run on the CPU thread, which is also the thread that
+  // installs them.
   // `noWarmUp` is the global "w" = 0 that installed functions import. `modules` has what
   // dolphin_jit_wasm_warm_up needs for each installed function, by function pointer.
   $dolphinJit: { noWarmUp: undefined, modules: new Map() },
-  dolphin_jit_wasm_install__deps: ['$addFunction', '$getWasmTableEntry', '$CMD_CALL_HANDLER',
-                                   '$dolphinJit'],
-  dolphin_jit_wasm_install: (code, size, funcs, num_funcs, warm_up_calls) => {
+
+  // Returns a function pointer for a function that dolphin_jit_wasm_install provides later.
+  dolphin_jit_wasm_reserve__deps: ['$getEmptyTableSlot'],
+  dolphin_jit_wasm_reserve: () => getEmptyTableSlot(),
+
+  // Compiles a module of JIT functions (built by WasmGen::ModuleBuilder) and makes its exports
+  // b0, b1... the reserved function pointers at `funcs`. Returns 1, or 0 on failure. The module
+  // imports the shared memory as e.m, the function table as e.t and the functions given by
+  // function pointer at `imports` as e.f0, e.f1...
+  dolphin_jit_wasm_install__deps: ['$setWasmTableEntry', '$getWasmTableEntry', '$dolphinJit'],
+  dolphin_jit_wasm_install: (code, size, imports, num_imports, funcs, warm_up_calls, num_funcs) => {
     try {
       // WebAssembly.Module doesn't accept views of shared memory, so copy the bytes.
       const bytes = HEAPU8.slice(code, code + size);
@@ -33,34 +38,39 @@ addToLibrary({
       // The table lets blocks tail-call each other (block linking).
       dolphinJit.noWarmUp ??= new WebAssembly.Global({ value: 'i32', mutable: false }, 0);
       const env = { m: wasmMemory, t: wasmTable, w: dolphinJit.noWarmUp };
-      for (let i = 0; i < num_funcs; i++) {
-        env['f' + i] = getWasmTableEntry(HEAPU32[(funcs >> 2) + i]);
+      for (let i = 0; i < num_imports; i++) {
+        env['f' + i] = getWasmTableEntry(HEAPU32[(imports >> 2) + i]);
       }
       const instance = new WebAssembly.Instance(module, { e: env });
-      const func = addFunction(instance.exports.b);
+      for (let i = 0; i < num_funcs; i++) {
+        const func = HEAPU32[(funcs >> 2) + i];
+        setWasmTableEntry(func, instance.exports['b' + i]);
+        const calls = HEAPU32[(warm_up_calls >> 2) + i];
+        if (calls) dolphinJit.modules.set(func, [module, num_imports, calls, i]);
+      }
       // Installing takes about 0.1 ms; say so when the browser stalls (a pause in the game).
       const end = performance.now();
       if (end - start > 20) {
-        err(`[jit] slow install: ${size} bytes, module ${(compiled - start).toFixed(1)} ms, ` +
-            `instance and table ${(end - compiled).toFixed(1)} ms`);
+        err(`[jit] slow install: ${size} bytes, ${num_funcs} functions, module ` +
+            `${(compiled - start).toFixed(1)} ms, instance and table ${(end - compiled).toFixed(1)} ms`);
       }
-      if (warm_up_calls) dolphinJit.modules.set(func, [module, num_funcs, warm_up_calls]);
-      return func;
+      return 1;
     } catch (e) {
-      err(`JitWasm: failed to install block: ${e}`);
+      err(`JitWasm: failed to install a module: ${e}`);
       return 0;
     }
   },
 
-  dolphin_jit_wasm_release__deps: ['$removeFunction'],
+  dolphin_jit_wasm_release__deps: ['$setWasmTableEntry', '$freeTableIndexes', '$dolphinJit'],
   dolphin_jit_wasm_release: (func) => {
     dolphinJit.modules.delete(func);
-    removeFunction(func);
+    setWasmTableEntry(func, null);
+    freeTableIndexes.push(func);
   },
 
   // Gets V8 to optimize a hot function now (see WarmUpCalls in JitWasm.cpp): sends its module to
-  // the page's Module.dolphinJitWarmUp(module, num_funcs, calls, memory), which has a helper
-  // worker run it with the imported global "w" set to 1.
+  // the page's Module.dolphinJitWarmUp(module, num_imports, calls, index, memory), which has a
+  // helper worker run export b<index> with the imported global "w" set to 1.
   dolphin_jit_wasm_warm_up__deps: ['$dolphinJit', '$CMD_CALL_HANDLER'],
   dolphin_jit_wasm_warm_up: (func) => {
     const info = dolphinJit.modules.get(func);

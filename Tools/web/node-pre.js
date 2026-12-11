@@ -33,7 +33,7 @@ if (process.env.DOLPHIN_MEM_REPORT && !ENVIRONMENT_IS_PTHREAD) {
 // Optimizes JIT functions off the emulation thread, like the page does with
 // Source/Web/jit-warmup-worker.js (see WarmUpCalls in JitWasm.cpp).
 let jitWarmUpWorker;
-Module['dolphinJitWarmUp'] = (module, numFuncs, calls, memory) => {
+Module['dolphinJitWarmUp'] = (module, numFuncs, calls, index, memory) => {
   if (!jitWarmUpWorker) {
     const { Worker } = require('worker_threads');
     jitWarmUpWorker = new Worker(`
@@ -41,15 +41,15 @@ Module['dolphinJitWarmUp'] = (module, numFuncs, calls, memory) => {
       const warmUp = new WebAssembly.Global({ value: 'i32', mutable: false }, 1);
       const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
       const unused = () => 0;
-      parentPort.on('message', ({ module, numFuncs, calls, memory }) => {
+      parentPort.on('message', ({ module, numFuncs, calls, index, memory }) => {
         const env = { m: memory, t: table, w: warmUp };
         for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
-        const run = new WebAssembly.Instance(module, { e: env }).exports.b;
+        const run = new WebAssembly.Instance(module, { e: env }).exports['b' + index];
         for (let i = 0; i < calls; i++) run();
       });`, { eval: true });
     jitWarmUpWorker.unref();
   }
-  jitWarmUpWorker.postMessage({ module, numFuncs, calls, memory });
+  jitWarmUpWorker.postMessage({ module, numFuncs, calls, index, memory });
 };
 
 Module['preRun'] = Module['preRun'] || [];
