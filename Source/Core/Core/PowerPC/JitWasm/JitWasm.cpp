@@ -10,17 +10,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <fmt/format.h>
 
 #include "Common/BitSet.h"
 #include "Common/Logging/Log.h"
+#include "Common/Swap.h"
+#include "Common/WebStats.h"
 #include "Core/CoreTiming.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
+#include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
@@ -34,8 +39,11 @@
 
 // Implemented in Source/Web/library_dolphin.js.
 extern "C" {
-u32 dolphin_jit_wasm_install(const u8* code, u32 size, const u32* functions, u32 num_functions);
+u32 dolphin_jit_wasm_install(const u8* code, u32 size, const u32* functions, u32 num_functions,
+                             u32 warm_up_calls);
 void dolphin_jit_wasm_release(u32 function);
+// Has V8 optimize a function installed with warm_up_calls (see WarmUpCalls).
+void dolphin_jit_wasm_warm_up(u32 function);
 }
 
 using namespace WasmGen;
@@ -96,6 +104,148 @@ void HelperWrite32(PowerPC::MMU* mmu, u32 value, u32 address)
   mmu->Write<u32>(value, address);
 }
 
+// Quantized paired single loads and stores (psq_l, psq_st with integer types), like Helper_Quantize
+// and Helper_Dequantize in Interpreter_LoadStorePaired.cpp, but directly on host memory. `gqr` is
+// the GQR's half for the access: the type in bits 0-2, the scale in bits 8-13.
+constexpr std::array<float, 64> MakeQuantizeTable(bool dequantize)
+{
+  std::array<float, 64> table{};
+  for (int i = 0; i < 64; i++)
+  {
+    const int scale = i < 32 ? i : i - 64;
+    const bool divide = (scale < 0) != dequantize;
+    const float power = static_cast<float>(1ULL << (scale < 0 ? -scale : scale));
+    table[i] = divide ? 1.0f / power : power;
+  }
+  return table;
+}
+constexpr std::array<float, 64> s_quantize_table = MakeQuantizeTable(false);
+constexpr std::array<float, 64> s_dequantize_table = MakeQuantizeTable(true);
+
+template <typename T>
+u32 QuantizeStore(u8* host, const double* ps, u32 scale, u32 single)
+{
+  constexpr float min = static_cast<float>(std::numeric_limits<T>::min());
+  constexpr float max = static_cast<float>(std::numeric_limits<T>::max());
+  const u32 count = single ? 1 : 2;
+  for (u32 i = 0; i < count; i++)
+  {
+    const float value = static_cast<float>(ps[i]) * s_quantize_table[scale];
+    const auto result = static_cast<std::make_unsigned_t<T>>(T(std::clamp(value, min, max)));
+    if constexpr (sizeof(T) == 1)
+    {
+      host[i] = result;
+    }
+    else
+    {
+      const u16 swapped = Common::swap16(result);
+      std::memcpy(host + 2 * i, &swapped, sizeof(swapped));
+    }
+  }
+  return count * sizeof(T);
+}
+
+template <typename T>
+void DequantizeLoad(const u8* host, double* ps, u32 scale, u32 single)
+{
+  const auto load = [&](u32 i) {
+    std::make_unsigned_t<T> value;
+    if constexpr (sizeof(T) == 1)
+      value = host[i];
+    else
+      value = Common::swap16(host + 2 * i);
+    return static_cast<double>(static_cast<float>(static_cast<T>(value)) *
+                               s_dequantize_table[scale]);
+  };
+  const double ps0 = load(0);
+  const double ps1 = single ? 1.0 : load(1);
+  ps[0] = ps0;
+  ps[1] = ps1;
+}
+
+// Returns the number of bytes written.
+u32 HelperQuantizeStore(u8* host, const double* ps, u32 gqr, u32 single)
+{
+  const u32 scale = (gqr >> 8) & 0x3F;
+  switch (gqr & 7)
+  {
+  case QUANTIZE_U8:
+    return QuantizeStore<u8>(host, ps, scale, single);
+  case QUANTIZE_U16:
+    return QuantizeStore<u16>(host, ps, scale, single);
+  case QUANTIZE_S8:
+    return QuantizeStore<s8>(host, ps, scale, single);
+  default:  // QUANTIZE_S16
+    return QuantizeStore<s16>(host, ps, scale, single);
+  }
+}
+
+void HelperDequantizeLoad(const u8* host, double* ps, u32 gqr, u32 single)
+{
+  const u32 scale = (gqr >> 8) & 0x3F;
+  switch (gqr & 7)
+  {
+  case QUANTIZE_U8:
+    return DequantizeLoad<u8>(host, ps, scale, single);
+  case QUANTIZE_U16:
+    return DequantizeLoad<u16>(host, ps, scale, single);
+  case QUANTIZE_S8:
+    return DequantizeLoad<s8>(host, ps, scale, single);
+  default:  // QUANTIZE_S16
+    return DequantizeLoad<s16>(host, ps, scale, single);
+  }
+}
+
+// Idle skipping for threads that poll with OSYieldThread ("while (!done) OSYieldThread();"), which
+// the analyzer's idle loop detection can't see. With no other thread ready, each round saves and
+// restores the thread's context just to run it again, which can take a large part of a frame.
+// Called when OSYieldThread returns: if the same thread yielded from the same place moments ago,
+// with the same stack and nonvolatile registers, and nothing but that round ran in between, then it
+// is waiting for something only an event can change. Skip to the next one, like an idle loop.
+u64 s_yield_skips = 0;
+u64 s_yield_returns = 0;
+void HelperYieldReturn(CoreTiming::CoreTimingManager* core_timing, PowerPC::PowerPCState* ppc_state,
+                       u32 return_address)
+{
+  // A round takes a few hundred cycles. Another thread (or an interrupt handler) doing real work
+  // in between takes it over this.
+  constexpr u64 MAX_ROUND_CYCLES = 1500;
+  // Rounds that must look the same before skipping.
+  constexpr u32 MIN_ROUNDS = 2;
+  struct Round
+  {
+    u32 return_address;
+    u32 stack_pointer;
+    std::array<u32, 18> nonvolatile;  // r14-r31
+    bool operator==(const Round&) const = default;
+  };
+  static Round s_last{};
+  static u64 s_last_ticks = 0;
+  static u32 s_rounds = 0;
+
+  s_yield_returns++;
+  Round round{return_address, ppc_state->gpr[1], {}};
+  std::copy_n(&ppc_state->gpr[14], round.nonvolatile.size(), round.nonvolatile.begin());
+  const u64 ticks = core_timing->GetTicks();
+  const bool same = round == s_last && ticks - s_last_ticks <= MAX_ROUND_CYCLES;
+  s_rounds = same ? s_rounds + 1 : 0;
+  s_last = round;
+  s_last_ticks = ticks;
+  if (s_rounds < MIN_ROUNDS || ppc_state->downcount <= 0)
+    return;
+
+  s_yield_skips++;
+  // The next round is measured from the event that the skip goes to.
+  s_last_ticks += static_cast<u64>(ppc_state->downcount);
+  core_timing->Idle();
+}
+
+// Sends the gather pipe's full 32-byte blocks to the FIFO (after inline gather pipe writes).
+void HelperUpdateGatherPipe(GPFifo::GPFifoManager* gpfifo)
+{
+  gpfifo->UpdateGatherPipe();
+}
+
 template <typename T>
 u32 Ptr(T* pointer)
 {
@@ -116,9 +266,40 @@ u32 FunctionPtr(F function)
 u64 s_executed_instructions = 0;
 u64 s_executed_blocks = 0;
 // How blocks were left: linked slot, fast block map, back to the dispatcher, exception check.
-std::array<u64, 4> s_exit_counts{};
+// Exits: 0 linked, 1 through the fast map, 2 back to the dispatcher, 3 exception checks, 4 back to
+// the dispatcher because downcount ran out, 5 through an exit's inline cache.
+std::array<u64, 6> s_exit_counts{};
 // Entries from the dispatcher (RunWasmBlock).
 u64 s_dispatcher_entries = 0;
+// Blocks compiled, and full cache clears.
+u64 s_compiled_blocks = 0;
+// Bumped whenever a block is destroyed: inline caches of exits (see LinkToNextBlock) filled in an
+// older generation may name a released function, and are not used.
+u32 s_link_generation = 1;
+// Warm-up: V8 runs new functions with its baseline compiler (Liftoff), and compiles them with its
+// optimizing compiler (TurboFan, about 3x faster code here) once they have used up a tiering
+// budget of about 13M bytes of machine code, charged by the size passed at each return. Blocks
+// leave through tail calls, so one that runs once per frame can take minutes to get there. Pages
+// can't set V8's flags, but the optimized code belongs to the module, which all of its instances
+// share: hot functions (see JitWasm::RunWasmBlock) go to a helper worker (dolphinJitWarmUp), which
+// makes another instance with the imported global "w" set to 1. Then the function goes straight to
+// a return after all of its code, and enough calls use up the budget. Warming up every function
+// instead overloads V8's compile threads, which also compile new blocks. Returns how many calls
+// that takes (0 = off).
+u32 WarmUpCalls(size_t module_size)
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_WARMUP") == nullptr;
+  if (!enabled)
+    return 0;
+  return std::clamp<u32>(static_cast<u32>(6'000'000 / std::max<size_t>(module_size, 1)), 200, 20000);
+}
+u64 s_cache_clears = 0;
+bool UseRegions()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_REGIONS") == nullptr;
+  return enabled;
+}
+
 bool CountInstructions()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_COUNT") != nullptr;
@@ -132,6 +313,27 @@ std::FILE* GetDumpFile()
     return path ? std::fopen(path, "w") : nullptr;
   }();
   return file;
+}
+
+// $DOLPHIN_JITWASM_PROFILE: count how often each compiled block runs; the headless status writes
+// the top blocks (weighted by their instruction count) to that file.
+struct BlockCounter
+{
+  u64 count = 0;
+  u32 address = 0;
+  u32 region = 0;
+  u32 num_instructions = 0;
+  std::string listing;
+};
+std::vector<std::unique_ptr<BlockCounter>> s_block_counters;
+bool ProfileBlocks()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_PROFILE") != nullptr;
+  return enabled;
+}
+bool WantListing()
+{
+  return GetDumpFile() != nullptr || ProfileBlocks();
 }
 
 // Generates the WebAssembly function for one block.
@@ -161,6 +363,10 @@ public:
     u32 run_wasm_block_callback;
     // FEATURE_FLAG_PERFMON: call UpdatePerformanceMonitor at the end of the block.
     bool perfmon;
+    // Stores to this 4 KiB page (0xCC008000, when the BATs map it to the gather pipe) go straight
+    // to the gather pipe, like Jit64's fast FIFO writes; 0 = none.
+    GPFifo::GPFifoManager& gpfifo;
+    u32 gather_pipe_page;
   };
 
   explicit BlockCompiler(const Context& context) : c(context), ppc(context.ppc_state)
@@ -170,6 +376,8 @@ public:
     type_ii = module.AddFunctionType({ValType::I32, ValType::I32}, {});
     type_ii_i = module.AddFunctionType({ValType::I32, ValType::I32}, {ValType::I32});
     type_iii = module.AddFunctionType({ValType::I32, ValType::I32, ValType::I32}, {});
+    type_iiii_i = module.AddFunctionType(
+        {ValType::I32, ValType::I32, ValType::I32, ValType::I32}, {ValType::I32});
     type_iiii =
         module.AddFunctionType({ValType::I32, ValType::I32, ValType::I32, ValType::I32}, {});
 
@@ -178,6 +386,7 @@ public:
     exit_kind = f.AddLocal(ValType::I32);
     exit_cycles = f.AddLocal(ValType::I32);
     exit_link_slot = f.AddLocal(ValType::I32);
+    exit_cache = f.AddLocal(ValType::I32);
     exit_target = f.AddLocal(ValType::I32);
     entry = f.AddLocal(ValType::I32);
     a = f.AddLocal(ValType::I32);
@@ -235,6 +444,8 @@ public:
     {
       f.LocalGet(local);
       f.LocalSet(gpr_locals[r]);
+      if (!written_gprs[r])
+        unexpected_write = region;
       written_gprs[r] = true;
       return;
     }
@@ -265,13 +476,16 @@ public:
   }
 
   // Leaves the block through the shared exit code in Compile, with `cycles` taken off downcount.
-  void ExitBlock(ExitKind kind, u32 link_slot = 0)
+  void ExitBlock(ExitKind kind, u32 link_slot = 0) { ExitBlock(kind, link_slot, downcount); }
+  void ExitBlock(ExitKind kind, u32 link_slot, u32 cycles, u32 cache = 0)
   {
+    f.I32Const(cache);
+    f.LocalSet(exit_cache);
     f.I32Const(static_cast<u32>(kind));
     f.LocalSet(exit_kind);
     f.I32Const(link_slot);
     f.LocalSet(exit_link_slot);
-    f.I32Const(downcount);
+    f.I32Const(cycles);
     f.LocalSet(exit_cycles);
     f.Br(f.Depth() - exit_depth);
   }
@@ -284,6 +498,44 @@ public:
   // at the target block's function (direct block linking, see WriteLinkBlock).
   void EndBlockTo(u32 target)
   {
+    const auto it = std::find(region_starts.begin(), region_starts.end(), target);
+    const u32 target_index = static_cast<u32>(it - region_starts.begin());
+    if (region && it != region_starts.end() && target_index > current_block)
+    {
+      // A block later in the function (the blocks are in address order): branch to it directly.
+      // Downcount is only checked on backward jumps and exits, which every loop goes through.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.StoreAbs32End(&ppc.downcount);
+      f.Br(f.Depth() - label_depths[target_index]);
+      return;
+    }
+    if (region && it != region_starts.end())
+    {
+      // A block of this region (see Compile): take the cycles off downcount now, and while it's
+      // positive go on in this function, with the registers still in locals.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
+      f.StoreAbs32End(&ppc.downcount);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.If();
+      f.I32Const(static_cast<u32>(it - region_starts.begin()));
+      f.LocalSet(region_index);
+      f.Br(f.Depth() - dispatch_depth);
+      f.End();
+      // Out of cycles: back to the dispatcher.
+      f.I32Const(target);
+      f.LocalSet(exit_target);
+      ExitBlock(ExitKind::Next, 0, 0);
+      return;
+    }
     f.I32Const(target);
     f.LocalSet(exit_target);
     ExitBlock(ExitKind::Next, AddLinkSlot(target));
@@ -292,14 +544,24 @@ public:
   {
     f.LocalGet(local);
     f.LocalSet(exit_target);
-    ExitBlock(ExitKind::Next);
+    ExitBlock(ExitKind::Next, 0, downcount, AddExitCache());
   }
   // After an Interpreter instruction that set npc.
   void EndBlockFromNpc()
   {
     f.LoadAbs32(&ppc.npc);
     f.LocalSet(exit_target);
-    ExitBlock(ExitKind::Next);
+    ExitBlock(ExitKind::Next, 0, downcount, AddExitCache());
+  }
+
+  // Returns the address of a new inline cache for a dynamic exit, or 0 if none are left.
+  u32 AddExitCache()
+  {
+    if (num_exit_caches >= max_exit_caches)
+      return 0;
+    u32* const cache = &exit_caches[4 * num_exit_caches++];
+    std::fill_n(cache, 4, 0);
+    return Ptr(cache);
   }
 
   // Returns the address of a new link slot for an exit to `target`.
@@ -401,6 +663,34 @@ public:
       f.End();
       f.End();
 
+      // A dynamic exit's inline cache: the last target it went to and that block's function,
+      // valid in the same link generation and with the same feature flags.
+      f.LocalGet(exit_cache);
+      f.If();
+      {
+        f.LocalGet(exit_cache);
+        f.Load(Op::I32Load, 0, 2);
+        f.LocalGet(exit_target);
+        f.Emit(Op::I32Eq);
+        f.LocalGet(exit_cache);
+        f.Load(Op::I32Load, 8, 2);
+        f.LoadAbs32(&s_link_generation);
+        f.Emit(Op::I32Eq);
+        f.Emit(Op::I32And);
+        f.LocalGet(exit_cache);
+        f.Load(Op::I32Load, 12, 2);
+        f.LoadAbs32(&ppc.feature_flags);
+        f.Emit(Op::I32Eq);
+        f.Emit(Op::I32And);
+        f.If();
+        CountExit(5);
+        f.LocalGet(exit_cache);
+        f.Load(Op::I32Load, 4, 2);
+        f.ReturnCallIndirect(type_v);
+        f.End();
+      }
+      f.End();
+
       // block = fast_block_map[(target >> 2) & MASK]
       f.LocalGet(exit_target);
       f.I32Const(2);
@@ -434,10 +724,28 @@ public:
           f.Emit(Op::I32Eq);
           f.If();
           {
-            // Tail call the function stored in RunWasmBlockOperands, right after the callback.
+            // Tail call the function stored in RunWasmBlockOperands, right after the callback,
+            // and remember it in the exit's inline cache.
             CountExit(1);
             f.LocalGet(entry);
             f.Load(Op::I32Load, 4, 2);
+            f.LocalSet(a);
+            f.LocalGet(exit_cache);
+            f.If();
+            f.LocalGet(exit_cache);
+            f.LocalGet(exit_target);
+            f.Store(Op::I32Store, 0, 2);
+            f.LocalGet(exit_cache);
+            f.LocalGet(a);
+            f.Store(Op::I32Store, 4, 2);
+            f.LocalGet(exit_cache);
+            f.LoadAbs32(&s_link_generation);
+            f.Store(Op::I32Store, 8, 2);
+            f.LocalGet(exit_cache);
+            f.LoadAbs32(&ppc.feature_flags);
+            f.Store(Op::I32Store, 12, 2);
+            f.End();
+            f.LocalGet(a);
             f.ReturnCallIndirect(type_v);
           }
           f.End();
@@ -445,6 +753,11 @@ public:
         f.End();
       }
       f.End();
+    }
+    if (CountInstructions())
+    {
+      f.Else();
+      CountExit(4);
     }
     f.End();
   }
@@ -536,6 +849,8 @@ public:
     {
       f.LocalGet(local);
       f.LocalSet(cr_locals[field]);
+      if (!written_crs[field])
+        unexpected_write = region;
       written_crs[field] = true;
       return;
     }
@@ -712,25 +1027,33 @@ public:
   // Compares locals a and b into CR field `field`, like Interpreter::Helper_IntCompare.
   void Compare(u32 field, bool is_signed)
   {
-    // index = (a < b ? LT : a > b ? GT : EQ) | SO, looked up in ConditionRegister::s_crTable.
-    f.I32Const(PowerPC::CR_LT);
-    f.I32Const(PowerPC::CR_GT);
-    f.I32Const(PowerPC::CR_EQ);
+    // Like Jit64, the field is the 64-bit difference of the extended operands: EQ is its low word
+    // being 0, GT it being positive and LT bit 62 (see ConditionRegister). Unlike Jit64, SO
+    // (bit 59) comes from XER: cleared in the difference, set when XER[SO] is, and an equal result
+    // with SO set gets bit 63 so that it doesn't read as GT.
+    const u8 extend = is_signed ? Op::I64ExtendI32S : Op::I64ExtendI32U;
     f.LocalGet(a);
+    f.Emit(extend);
     f.LocalGet(b);
-    f.Emit(is_signed ? Op::I32GtS : Op::I32GtU);
-    f.Emit(Op::Select);
-    f.LocalGet(a);
-    f.LocalGet(b);
-    f.Emit(is_signed ? Op::I32LtS : Op::I32LtU);
-    f.Emit(Op::Select);
+    f.Emit(extend);
+    f.Emit(Op::I64Sub);
+    f.LocalTee(bits0);
+    f.I64Const(~(s64{1} << PowerPC::CR_EMU_SO_BIT));
+    f.Emit(Op::I64And);
     LoadXerSO();
-    f.Emit(Op::I32Or);
-    f.I32Const(3);
-    f.Emit(Op::I32Shl);
-    f.LocalSet(value);
-    f.LocalGet(value);
-    f.Load(Op::I64Load, Ptr(PowerPC::ConditionRegister::s_crTable.data()), 3);
+    f.LocalTee(entry);
+    f.Emit(Op::I64ExtendI32U);
+    f.I64Const(PowerPC::CR_EMU_SO_BIT);
+    f.Emit(Op::I64Shl);
+    f.Emit(Op::I64Or);
+    f.LocalGet(entry);
+    f.LocalGet(bits0);
+    f.Emit(Op::I64Eqz);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I64ExtendI32U);
+    f.I64Const(63);
+    f.Emit(Op::I64Shl);
+    f.Emit(Op::I64Or);
     f.LocalSet(cr);
     StoreCRField(field, cr);
   }
@@ -985,6 +1308,43 @@ public:
     f.End();
   }
 
+  // Pushes 1 if the address in local ea is in the gather pipe page (see Context::gather_pipe_page).
+  void PushIsGatherPipe()
+  {
+    f.LocalGet(ea);
+    f.I32Const(~0xFFF);
+    f.Emit(Op::I32And);
+    f.I32Const(c.gather_pipe_page);
+    f.Emit(Op::I32Eq);
+  }
+
+  // After writing `size` bytes at the gather pipe pointer (in local a): advance it, and send full
+  // 32-byte blocks to the FIFO, like GPFifoManager::FastWrite32 + CheckGatherPipe.
+  void FinishGatherPipeWrite(u32 size)
+  {
+    f.I32Const(size);
+    f.LocalSet(b);
+    FinishGatherPipeWriteLocal(b);
+  }
+  void FinishGatherPipeWriteLocal(u32 size_local)
+  {
+    f.StoreAbs32Begin();
+    f.LocalGet(a);
+    f.LocalGet(size_local);
+    f.Emit(Op::I32Add);
+    f.LocalTee(a);
+    f.StoreAbs32End(&ppc.gather_pipe_ptr);
+    f.LocalGet(a);
+    f.LoadAbs32(&ppc.gather_pipe_base_ptr);
+    f.Emit(Op::I32Sub);
+    f.I32Const(GPFifo::GATHER_PIPE_SIZE);
+    f.Emit(Op::I32GeU);
+    f.If();
+    f.I32Const(Ptr(&c.gpfifo));
+    f.Call(Import(FunctionPtr(&HelperUpdateGatherPipe), type_i));
+    f.End();
+  }
+
   // Integer load. The effective address must be in local ea.
   void EmitLoad(u32 rd, u32 size, bool sign_extend, bool update, u32 ra)
   {
@@ -1067,6 +1427,25 @@ public:
     const u8 store_op = size == 1 ? Op::I32Store8 : size == 2 ? Op::I32Store16 : Op::I32Store;
     LoadGpr(rs);
     f.LocalSet(value);
+    // Pushes the value to store, in guest byte order.
+    const auto push_swapped = [&] {
+      if (size == 4)
+      {
+        ByteSwap32(value);
+      }
+      else if (size == 2)
+      {
+        f.LocalGet(value);
+        f.I32Const(0xFFFF);
+        f.Emit(Op::I32And);
+        f.LocalSet(b);
+        ByteSwap16(b);
+      }
+      else
+      {
+        f.LocalGet(value);
+      }
+    };
 
     f.Block();
     if (c.page_mappings)
@@ -1084,23 +1463,22 @@ public:
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
       f.Emit(Op::I32And);
       f.Emit(Op::I32Add);
-      if (size == 4)
-      {
-        ByteSwap32(value);
-      }
-      else if (size == 2)
-      {
-        f.LocalGet(value);
-        f.I32Const(0xFFFF);
-        f.Emit(Op::I32And);
-        f.LocalSet(b);
-        ByteSwap16(b);
-      }
-      else
-      {
-        f.LocalGet(value);
-      }
+      push_swapped();
       f.Store(store_op, 0, 0);
+      if (update)
+        StoreGprFromLocal(ra, ea);
+      f.Br(1);
+      f.End();
+    }
+    if (c.gather_pipe_page)
+    {
+      PushIsGatherPipe();
+      f.If();
+      f.LoadAbs32(&ppc.gather_pipe_ptr);
+      f.LocalTee(a);
+      push_swapped();
+      f.Store(store_op, 0, 0);
+      FinishGatherPipeWrite(size);
       if (update)
         StoreGprFromLocal(ra, ea);
       f.Br(1);
@@ -1181,6 +1559,162 @@ public:
     f.End();
   }
 
+  // Pushes an f64 constant.
+  void F64Const(double value)
+  {
+    f.I64Const(std::bit_cast<s64>(value));
+    f.Emit(Op::F64ReinterpretI64);
+  }
+
+  // mfcr: rD = CR, from the eight fields.
+  void EmitMfcr(u32 rd)
+  {
+    for (u32 field = 0; field < 8; field++)
+    {
+      PushCRField4(field);
+      if (field != 7)
+      {
+        f.I32Const(4 * (7 - field));
+        f.Emit(Op::I32Shl);
+      }
+      if (field != 0)
+        f.Emit(Op::I32Or);
+    }
+    f.LocalSet(value);
+    StoreGprFromLocal(rd, value);
+  }
+
+  // mtcrf: the fields selected by CRM from rS.
+  void EmitMtcrf(u32 crm, u32 rs)
+  {
+    for (u32 field = 0; field < 8; field++)
+    {
+      if ((crm & (0x80 >> field)) == 0)
+        continue;
+      LoadGpr(rs);
+      if (field != 7)
+      {
+        f.I32Const(4 * (7 - field));
+        f.Emit(Op::I32ShrU);
+      }
+      f.I32Const(0xF);
+      f.Emit(Op::I32And);
+      SetCRField4(field);
+    }
+  }
+
+  // mfspr XER / mtspr XER (also available in user mode): XER is kept as xer_stringctrl, xer_ca
+  // and xer_so_ov (PowerPCState::GetXER / SetXER).
+  void EmitMfXer(u32 rd)
+  {
+    f.I32Const(0);
+    f.Load(Op::I32Load16U, Ptr(&ppc.xer_stringctrl), 1);
+    f.I32Const(0);
+    f.Load(Op::I32Load8U, Ptr(&ppc.xer_ca), 0);
+    f.I32Const(XER_CA_SHIFT);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+    f.I32Const(0);
+    f.Load(Op::I32Load8U, Ptr(&ppc.xer_so_ov), 0);
+    f.I32Const(XER_OV_SHIFT);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Or);
+    f.LocalSet(value);
+    f.StoreAbs32Begin();
+    f.LocalGet(value);
+    f.StoreAbs32End(&ppc.spr[SPR_XER]);
+    StoreGprFromLocal(rd, value);
+  }
+  void EmitMtXer(u32 rs)
+  {
+    LoadGpr(rs);
+    f.LocalSet(value);
+    f.StoreAbs32Begin();
+    f.LocalGet(value);
+    f.StoreAbs32End(&ppc.spr[SPR_XER]);
+    // xer_stringctrl = BYTE_COUNT (bits 0-6) + BYTE_CMP (bits 8-15) << 8
+    f.I32Const(0);
+    f.LocalGet(value);
+    f.I32Const(0xFF7F);
+    f.Emit(Op::I32And);
+    f.Store(Op::I32Store16, Ptr(&ppc.xer_stringctrl), 1);
+    f.I32Const(0);
+    f.LocalGet(value);
+    f.I32Const(XER_CA_SHIFT);
+    f.Emit(Op::I32ShrU);
+    f.I32Const(1);
+    f.Emit(Op::I32And);
+    f.Store(Op::I32Store8, Ptr(&ppc.xer_ca), 0);
+    // xer_so_ov = (SO << 1) | OV
+    f.I32Const(0);
+    f.LocalGet(value);
+    f.I32Const(XER_OV_SHIFT);
+    f.Emit(Op::I32ShrU);
+    f.Store(Op::I32Store8, Ptr(&ppc.xer_so_ov), 0);
+  }
+
+  // rfi ends the block. Inline when in supervisor mode, address translation (MSR[DR, IR], the
+  // feature flags) stays the same, no page table update is pending and no exception is pending:
+  // then it only writes MSR and goes to SRR0. Otherwise the Interpreter runs it.
+  void EmitRfi(const PPCAnalyst::CodeOp& op)
+  {
+    UReg_MSR pr{};
+    pr.PR = 1;
+    UReg_MSR translation{};
+    translation.DR = 1;
+    translation.IR = 1;
+    constexpr u32 mask = 0x87C0FFFF;
+
+    // b = new MSR = ((MSR & ~mask) | (SRR1 & mask)) & ~MSR[13]
+    f.LoadAbs32(&ppc.msr.Hex);
+    f.LocalTee(a);
+    f.I32Const(~mask);
+    f.Emit(Op::I32And);
+    f.LoadAbs32(&ppc.spr[SPR_SRR1]);
+    f.I32Const(mask);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Or);
+    f.I32Const(0xFFFBFFFF);
+    f.Emit(Op::I32And);
+    f.LocalSet(b);
+
+    f.LocalGet(a);
+    f.I32Const(pr.Hex);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    f.LocalGet(a);
+    f.LocalGet(b);
+    f.Emit(Op::I32Xor);
+    f.I32Const(translation.Hex);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.LoadAbs32(&ppc.Exceptions);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.I32Const(0);
+    f.Load(Op::I32Load8U, Ptr(&ppc.pagetable_update_pending), 0);
+    f.Emit(Op::I32Eqz);
+    f.Emit(Op::I32And);
+    f.If();
+    {
+      f.StoreAbs32Begin();
+      f.LocalGet(b);
+      f.StoreAbs32End(&ppc.msr.Hex);
+      f.LoadAbs32(&ppc.spr[SPR_SRR0]);
+      f.LocalSet(value);
+      EndBlockToLocal(value);
+    }
+    f.Else();
+    {
+      StoreConst(&ppc.pc, op.address);
+      StoreConst(&ppc.npc, op.address + 4);
+      EmitInterpreterCall(op);
+      EndBlockFromNpc();
+    }
+    f.End();
+  }
+
   // mtmsr ends the block. Inline when it's in supervisor mode, leaves the address translation
   // (feature flags), FE0 and FE1 alone, and no exception is pending (the Interpreter's mtmsr
   // would take it right away): then it only writes MSR, and the block links to the next
@@ -1227,6 +1761,41 @@ public:
       EndBlockFromNpc();
     }
     f.End();
+  }
+
+  // Whether `address` is the final blr of the SDK's OSYieldThread (see HelperYieldReturn):
+  //   enabled = OSDisableInterrupts(); SelectThread(TRUE); OSRestoreInterrupts(enabled);
+  bool IsYieldThreadReturn(u32 address) const
+  {
+    static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_YIELD_SKIP") == nullptr;
+    if (!enabled)
+      return false;
+    // Word by word; 0 stands for any bl.
+    static constexpr std::array<u32, 15> CODE{
+        0x7C0802A6,  // mflr r0
+        0x90010004,  // stw r0, 4(r1)
+        0x9421FFF0,  // stwu r1, -16(r1)
+        0x93E1000C,  // stw r31, 12(r1)
+        0,           // bl OSDisableInterrupts
+        0x3BE30000,  // addi r31, r3, 0
+        0x38600001,  // li r3, 1
+        0,           // bl SelectThread
+        0x7FE3FB78,  // mr r3, r31
+        0,           // bl OSRestoreInterrupts
+        0x80010014,  // lwz r0, 20(r1)
+        0x83E1000C,  // lwz r31, 12(r1)
+        0x38210010,  // addi r1, r1, 16
+        0x7C0803A6,  // mtlr r0
+        0x4E800020,  // blr
+    };
+    const u32 start = address - 4 * (static_cast<u32>(CODE.size()) - 1);
+    for (u32 i = static_cast<u32>(CODE.size()); i-- > 0;)
+    {
+      const auto word = c.mmu.TryReadInstruction(start + 4 * i);
+      if (!word.valid || (CODE[i] ? word.hex != CODE[i] : (word.hex & 0xFC000003) != 0x48000001))
+        return false;
+    }
+    return true;
   }
 
   // b, bc, bclr and bcctr: leave the block directly if the branch is taken (with the target in a
@@ -1277,6 +1846,14 @@ public:
       f.I32Const(~3);
       f.Emit(Op::I32And);
       f.LocalSet(value);
+      if (is_lr && inst.hex == 0x4E800020 && IsYieldThreadReturn(op.address))
+      {
+        FlushGprs(written_gprs);
+        f.I32Const(Ptr(&c.core_timing));
+        f.I32Const(Ptr(&ppc));
+        f.LocalGet(value);
+        f.Call(Import(FunctionPtr(&HelperYieldReturn), type_iii));
+      }
       BranchCondition(inst.BO_2, inst.BI_2, is_lr);
       f.If();
       if (inst.LK_3)
@@ -1640,7 +2217,8 @@ public:
   // and within one BAT page, and the Interpreter otherwise.
   template <typename Fast>
   void FPMemoryAccess(const PPCAnalyst::CodeOp& op, u32 size,
-                      const std::function<void()>& extra_check, Fast fast)
+                      const std::function<void()>& extra_check, Fast fast, bool store = false,
+                      const std::function<void()>& fallback = nullptr)
   {
     f.Block();
     f.LocalGet(ea);
@@ -1680,6 +2258,106 @@ public:
         f.LocalSet(a);
         fast();
         f.Br(2);
+      }
+      f.End();
+      if (store && c.gather_pipe_page)
+      {
+        PushIsGatherPipe();
+        f.If();
+        f.LoadAbs32(&ppc.gather_pipe_ptr);
+        f.LocalSet(a);
+        fast();
+        FinishGatherPipeWrite(size);
+        f.Br(2);
+        f.End();
+      }
+    }
+    f.End();
+    if (fallback)
+      fallback();
+    else
+      EmitInterpreterCall(op);
+    f.End();
+  }
+
+  // psq_l and psq_st with an integer type: the conversion is in HelperQuantizeStore and
+  // HelperDequantizeLoad, which get a host pointer to RAM (or the gather pipe). Invalid types,
+  // other addresses and paired singles being off go to the Interpreter.
+  void EmitQuantizedLoadStore(const PPCAnalyst::CodeOp& op, bool store, bool update)
+  {
+    const UGeckoInstruction inst = op.inst;
+    const u32 type_shift = store ? 0 : 16;
+    const auto push_arguments = [&] {
+      f.LocalGet(a);
+      f.I32Const(PSAddress(inst.RS, 0));
+      f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
+      f.I32Const(type_shift);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(inst.W);
+    };
+
+    f.Block();
+    // HID2[LSQE], a type of 4 or more, and no page crossing.
+    f.LoadAbs32(&ppc.spr[SPR_HID2]);
+    f.I32Const(31);
+    f.Emit(Op::I32ShrU);
+    f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
+    f.I32Const(type_shift + 2);
+    f.Emit(Op::I32ShrU);
+    f.Emit(Op::I32And);
+    f.If();
+    {
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+      f.Emit(Op::I32And);
+      f.LocalTee(b);
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 4);
+      f.Emit(Op::I32LeU);
+      f.If();
+      {
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+        f.LocalTee(entry);
+        f.If();
+        {
+          f.LocalGet(entry);
+          f.LocalGet(b);
+          f.Emit(Op::I32Add);
+          f.LocalSet(a);
+          push_arguments();
+          if (store)
+          {
+            f.Call(Import(FunctionPtr(&HelperQuantizeStore), type_iiii_i));
+            f.Emit(Op::Drop);
+          }
+          else
+          {
+            f.Call(Import(FunctionPtr(&HelperDequantizeLoad), type_iiii));
+          }
+          if (update)
+            StoreGprFromLocal(inst.RA, ea);
+          f.Br(3);
+        }
+        f.End();
+        if (store && c.gather_pipe_page)
+        {
+          PushIsGatherPipe();
+          f.If();
+          f.LoadAbs32(&ppc.gather_pipe_ptr);
+          f.LocalSet(a);
+          push_arguments();
+          f.Call(Import(FunctionPtr(&HelperQuantizeStore), type_iiii_i));
+          f.LocalSet(b);
+          FinishGatherPipeWriteLocal(b);
+          if (update)
+            StoreGprFromLocal(inst.RA, ea);
+          f.Br(3);
+          f.End();
+        }
       }
       f.End();
     }
@@ -1755,7 +2433,7 @@ public:
       }
       if (update)
         StoreGprFromLocal(op.inst.RA, ea);
-    });
+    }, true);
   }
 
   // Pushes 1 if paired single loads and stores are enabled (HID2[LSQE]) and GQR `gqr` has the
@@ -1772,7 +2450,7 @@ public:
     f.Emit(Op::I32And);
   }
 
-  // psq_l, psq_lu, psq_st, psq_stu with float quantization (other types use the Interpreter).
+  // psq_l, psq_lu, psq_st, psq_stu: inline with float quantization, else EmitQuantizedLoadStore.
   void EmitPairedLoadStore(const PPCAnalyst::CodeOp& op, bool store, bool update)
   {
     const UGeckoInstruction inst = op.inst;
@@ -1814,7 +2492,8 @@ public:
           }
           if (update)
             StoreGprFromLocal(inst.RA, ea);
-        });
+        },
+        store, [&] { EmitQuantizedLoadStore(op, store, update); });
   }
 
   // Scalar arithmetic: fadd(s), fsub(s), fmul(s), fdiv(s).
@@ -2219,6 +2898,41 @@ public:
           StorePS(inst.FD, 1, fr0);
         });
         return true;
+      case 15:  // fctiwz: in range (not NaN), the result is the truncated integer.
+        LoadPS(inst.FB, 0);
+        f.LocalSet(fb);
+        f.LocalGet(fb);
+        F64Const(2147483648.0);
+        f.Emit(Op::F64Lt);
+        f.LocalGet(fb);
+        F64Const(-2147483649.0);
+        f.Emit(Op::F64Gt);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Eqz);
+        FastOrInterpreter(op, [&] {
+          // 0xFFF80000'00000000 | value, and bit 32 for -0 (as ConvertToInteger).
+          f.LocalGet(fb);
+          f.Emit(Op::I32TruncF64S);
+          f.LocalTee(value);
+          f.Emit(Op::I64ExtendI32U);
+          f.I64Const(static_cast<s64>(0xFFF8000000000000ULL));
+          f.Emit(Op::I64Or);
+          f.LocalGet(value);
+          f.Emit(Op::I32Eqz);
+          f.LocalGet(fb);
+          f.Emit(Op::I64ReinterpretF64);
+          f.I64Const(63);
+          f.Emit(Op::I64ShrU);
+          f.Emit(Op::I32WrapI64);
+          f.Emit(Op::I32And);
+          f.Emit(Op::I64ExtendI32U);
+          f.I64Const(32);
+          f.Emit(Op::I64Shl);
+          f.Emit(Op::I64Or);
+          f.LocalSet(bits0);
+          StorePSBits(inst.FD, 0, bits0);
+        });
+        return true;
       case 72:  // fmr
         EmitFPSignOp(inst.FD, inst.FB, 1, 0);
         return true;
@@ -2395,6 +3109,8 @@ public:
         PushCRField4(inst.CRFS);
         SetCRField4(inst.CRFD);
         return true;
+      case 150:  // isync (nothing to do, as in the Interpreter)
+        return true;
       default:
         return EmitCRLogical(inst);
       }
@@ -2414,6 +3130,15 @@ public:
       WriteResult(inst.RA, inst.Rc);
       return true;
     }
+    case 23:  // rlwnmx
+      LoadGpr(inst.RS);
+      LoadGpr(inst.RB);
+      f.Emit(Op::I32Rotl);
+      f.I32Const(MakeRotationMask(inst.MB, inst.ME));
+      f.Emit(Op::I32And);
+      f.LocalSet(value);
+      WriteResult(inst.RA, inst.Rc);
+      return true;
     case 21:  // rlwinmx
       LoadGpr(inst.RS);
       f.I32Const(static_cast<s32>(inst.SH));
@@ -2631,11 +3356,153 @@ public:
         StoreGprFromLocal(inst.RD, value);
       });
       return true;
+    case 19:  // mfcr
+      EmitMfcr(inst.RD);
+      return true;
+    case 144:  // mtcrf
+      EmitMtcrf(inst.CRM, inst.RS);
+      return true;
+    case 792:  // srawx
+    {
+      // a = rS, b = min(shift, 31), value = rS >> b
+      LoadGpr(inst.RS);
+      f.LocalSet(a);
+      LoadGpr(inst.RB);
+      f.I32Const(0x3F);
+      f.Emit(Op::I32And);
+      f.LocalTee(entry);
+      f.I32Const(31);
+      f.LocalGet(entry);
+      f.I32Const(32);
+      f.Emit(Op::I32LtU);
+      f.Emit(Op::Select);
+      f.LocalSet(b);
+      f.LocalGet(a);
+      f.LocalGet(b);
+      f.Emit(Op::I32ShrS);
+      f.LocalSet(value);
+      // XER[CA] = negative, and any 1 bits shifted out (all of them for shifts of 32 and more).
+      f.I32Const(0);
+      f.LocalGet(a);
+      f.I32Const(31);
+      f.Emit(Op::I32ShrU);
+      f.LocalGet(value);
+      f.LocalGet(b);
+      f.Emit(Op::I32Shl);
+      f.LocalGet(a);
+      f.Emit(Op::I32Ne);
+      f.LocalGet(entry);
+      f.I32Const(5);
+      f.Emit(Op::I32ShrU);
+      f.Emit(Op::I32Or);
+      f.Emit(Op::I32And);
+      f.Store(Op::I32Store8, Ptr(&ppc.xer_ca), 0);
+      WriteResult(inst.RA, inst.Rc);
+      return true;
+    }
+    case 1014:  // dcbz: clear the line if the data cache is on and it's in RAM
+    {
+      if (!c.page_mappings)
+        return false;
+      UReg_HID0 dce{};
+      dce.DCE = 1;
+      ComputeEAIndexed(inst.RA, inst.RB);
+      f.Block();
+      f.LoadAbs32(&ppc.spr[SPR_HID0]);
+      f.I32Const(dce.Hex);
+      f.Emit(Op::I32And);
+      // Low MEM1 has a hack (see Interpreter::dcbz).
+      f.I32Const(0);
+      f.LocalGet(ea);
+      f.I32Const(static_cast<s32>(0x80000000));
+      f.Emit(Op::I32Sub);
+      f.I32Const(0x8000);
+      f.Emit(Op::I32GeU);
+      f.Emit(Op::Select);
+      f.If();
+      {
+        f.LocalGet(ea);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+        f.LocalTee(entry);
+        f.If();
+        f.LocalGet(entry);
+        f.LocalGet(ea);
+        f.I32Const((PowerPC::BAT_PAGE_SIZE - 1) & ~31);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Add);
+        f.LocalSet(a);
+        for (u32 offset = 0; offset < 32; offset += 8)
+        {
+          f.LocalGet(a);
+          f.I64Const(0);
+          f.Store(Op::I64Store, offset, 3);
+        }
+        f.Br(2);
+        f.End();
+      }
+      f.End();
+      EmitInterpreterCall(op);
+      f.End();
+      return true;
+    }
+    case 598:  // sync
+    case 854:  // eieio
+    case 278:  // dcbt
+    case 246:  // dcbtst
+      return true;
+    case 54:  // dcbst: nothing to do without data cache emulation when the address is mapped
+    {
+      if (!c.page_mappings)
+        return false;
+      ComputeEAIndexed(inst.RA, inst.RB);
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+      f.Emit(Op::I32Eqz);
+      f.If();
+      EmitInterpreterCall(op);
+      f.End();
+      return true;
+    }
     case 339:  // mfspr
     case 467:  // mtspr
     {
       const u32 index = ((inst.SPR & 0x1F) << 5) + ((inst.SPR >> 5) & 0x1F);
       const bool is_read = inst.SUBOP10 == 339;
+      if (index == SPR_XER)
+      {
+        if (is_read)
+          EmitMfXer(inst.RD);
+        else
+          EmitMtXer(inst.RD);
+        return true;
+      }
+      if (index == SPR_HID0 && !is_read)
+      {
+        // A plain write unless it sets ICFI (instruction cache flash invalidate).
+        UReg_HID0 icfi{};
+        icfi.ICFI = 1;
+        SupervisorOnly(op, [&] {
+          LoadGpr(inst.RD);
+          f.I32Const(icfi.Hex);
+          f.Emit(Op::I32And);
+          f.If();
+          EmitInterpreterCall(op);
+          f.Else();
+          f.StoreAbs32Begin();
+          LoadGpr(inst.RD);
+          f.StoreAbs32End(&ppc.spr[index]);
+          f.End();
+        });
+        return true;
+      }
       if (is_read ? !IsPlainMfspr(index) : !IsPlainMtspr(index))
         return false;
       auto body = [&] {
@@ -2823,45 +3690,31 @@ public:
   // The block's exits with fixed targets, for JitBlock::linkData.
   std::vector<JitBlock::LinkData> TakeLinks() { return std::move(links); }
 
-  // Compiles the block. Returns the function pointer, or 0 on failure.
-  u32 Compile(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
-              u32 block_start, u32 next_pc, UGeckoInstruction* instruction_storage,
-              u32* link_slot_storage,
-              const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions)
+  // Emits one block of the region (see Compile).
+  void CompileBlock(const PPCAnalyst::CodeBuffer& code_buffer, u32 num_instructions, bool broken,
+                    u32 block_start, u32 next_pc, u32 index_base,
+                    const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions)
   {
-    instructions = instruction_storage;
-    link_slots = link_slot_storage;
     UReg_MSR fp_mask{};
     fp_mask.FP = 1;
+    downcount = 0;
+    num_load_stores = 0;
+    num_fp = 0;
 
-    // Cache every GPR the block uses in a local, loaded here.
-    for (u32 i = 0; i < num_instructions; i++)
+    BlockCounter* counter = nullptr;
+    if (ProfileBlocks())
     {
-      const PPCAnalyst::CodeOp& op = code_buffer[i];
-      if (op.skip)
-        continue;
-      cached_gprs |= op.regsIn | op.regsOut;
-      cached_crs |= op.crIn | op.crOut;
-      if (op.inst.OPCD == 46 || op.inst.OPCD == 47)  // lmw, stmw
-      {
-        for (u32 r = op.inst.RD; r < 32; r++)
-          cached_gprs[r] = true;
-      }
-    }
-    for (const int r : cached_gprs)
-    {
-      gpr_locals[r] = f.AddLocal(ValType::I32);
-      f.LoadAbs32(&ppc.gpr[r]);
-      f.LocalSet(gpr_locals[r]);
-    }
-    for (const int field : cached_crs)
-    {
-      cr_locals[field] = f.AddLocal(ValType::I64);
+      counter = s_block_counters.emplace_back(std::make_unique<BlockCounter>()).get();
+      counter->address = block_start;
+      counter->region = region_entry;
+      counter->num_instructions = num_instructions;
       f.I32Const(0);
-      f.Load(Op::I64Load, Ptr(&ppc.cr.fields[field]), 3);
-      f.LocalSet(cr_locals[field]);
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&counter->count), 3);
+      f.I64Const(1);
+      f.Emit(Op::I64Add);
+      f.Store(Op::I64Store, Ptr(&counter->count), 3);
     }
-
     if (CountInstructions())
     {
       f.I32Const(0);
@@ -2877,10 +3730,6 @@ public:
       f.Emit(Op::I64Add);
       f.Store(Op::I64Store, Ptr(&s_executed_blocks), 3);
     }
-
-    // Every exit branches out of this block to the exit code (ExitBlock).
-    f.Block();
-    exit_depth = f.Depth();
 
     bool first_fp_instruction_found = false;
     bool ended = false;
@@ -2916,7 +3765,7 @@ public:
         first_fp_instruction_found = true;
       }
 
-      current_index = i;
+      current_index = index_base + i;
 
       // Inline branches leave the block themselves.
       if (op.canEndBlock && op.opinfo->type == OpType::Branch)
@@ -2926,7 +3775,7 @@ public:
         if (EmitBranch(op, block_start, next ? std::optional<u32>(next->address) : std::nullopt,
                        unconditional))
         {
-          if (GetDumpFile())
+          if (WantListing())
           {
             listing += ' ';
             listing += PPCTables::GetInstructionName(op.inst, op.address);
@@ -2938,11 +3787,21 @@ public:
         }
       }
 
+      // rfi: usually returns from an exception handler or switches threads.
+      if (op.inst.OPCD == 19 && op.inst.SUBOP10 == 50)
+      {
+        EmitRfi(op);
+        if (WantListing())
+          listing += " rfi";
+        ended = true;
+        continue;
+      }
+
       // mtmsr: usually just enables or disables interrupts.
       if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 146)
       {
         EmitMtmsr(op);
-        if (GetDumpFile())
+        if (WantListing())
           listing += " mtmsr";
         ended = true;
         continue;
@@ -2959,7 +3818,7 @@ public:
       const bool inlined = EmitInline(op);
       if (!inlined)
         EmitInterpreterCall(op);
-      if (GetDumpFile())
+      if (WantListing())
       {
         listing += inlined ? " " : " *";
         listing += PPCTables::GetInstructionName(op.inst, op.address);
@@ -3024,15 +3883,146 @@ public:
       else
         EndBlockFromNpc();
     }
+    if (counter)
+      counter->listing = listing;
+  }
+
+  using SubBlock = JitWasm::RegionBlock;
+
+  // Set when a region wrote a register that the analyzer didn't list as an output: compile it
+  // again with `conservative_writes`.
+  bool NeedsConservativeWrites() const { return unexpected_write; }
+
+  // Compiles a region: the first block, where the function is entered, and other blocks it
+  // branches to with fixed targets (see JitWasm::GatherRegion). They share one function and its
+  // register locals: a loop around a br_table on local region_index picks the block, and exits
+  // to a block of the region jump there while downcount is positive (EndBlockTo).
+  // Returns the function pointer, or 0 on failure.
+  // `blocks` are in address order, and the function is entered at blocks[entry_index].
+  // `exit_cache_storage` has room for `max_caches` inline caches of dynamic exits.
+  u32 Compile(const std::vector<SubBlock>& blocks, u32 entry_index,
+              UGeckoInstruction* instruction_storage, u32* link_slot_storage,
+              u32* exit_cache_storage, u32 max_caches,
+              const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions,
+              bool conservative_writes)
+  {
+    instructions = instruction_storage;
+    link_slots = link_slot_storage;
+    exit_caches = exit_cache_storage;
+    max_exit_caches = max_caches;
+    region_entry = blocks[entry_index].start;
+    region = blocks.size() > 1;
+
+    // Cache every GPR and CR field the region uses in a local, loaded here. In a region, the
+    // registers written are known up front: an Interpreter call in one block must see what
+    // another block (run before it, but compiled after it) left in the locals.
+    BitSet32 out_gprs;
+    BitSet8 out_crs;
+    for (const SubBlock& block : blocks)
+    {
+      region_starts.push_back(block.start);
+      for (u32 i = 0; i < block.num_instructions; i++)
+      {
+        const PPCAnalyst::CodeOp& op = (*block.code_buffer)[i];
+        if (op.skip)
+          continue;
+        cached_gprs |= op.regsIn | op.regsOut;
+        cached_crs |= op.crIn | op.crOut;
+        out_gprs |= op.regsOut;
+        out_crs |= op.crOut;
+        if (op.inst.OPCD == 46 || op.inst.OPCD == 47)  // lmw, stmw
+        {
+          for (u32 r = op.inst.RD; r < 32; r++)
+          {
+            cached_gprs[r] = true;
+            if (op.inst.OPCD == 46)
+              out_gprs[r] = true;
+          }
+        }
+      }
+    }
+    if (region)
+    {
+      written_gprs = conservative_writes ? cached_gprs : out_gprs;
+      written_crs = conservative_writes ? cached_crs : out_crs;
+    }
+    // Warm-up (see WarmUpCalls): with the imported global "w" set, go straight to the return
+    // after all the function's code.
+    f.Block();
+    f.GlobalGet(0);
+    f.BrIf(0);
+
+    for (const int r : cached_gprs)
+    {
+      gpr_locals[r] = f.AddLocal(ValType::I32);
+      f.LoadAbs32(&ppc.gpr[r]);
+      f.LocalSet(gpr_locals[r]);
+    }
+    for (const int field : cached_crs)
+    {
+      cr_locals[field] = f.AddLocal(ValType::I64);
+      f.I32Const(0);
+      f.Load(Op::I64Load, Ptr(&ppc.cr.fields[field]), 3);
+      f.LocalSet(cr_locals[field]);
+    }
+
+    // Every exit branches out of this block to the exit code (ExitBlock).
+    f.Block();
+    exit_depth = f.Depth();
+
+    const u32 num_blocks = static_cast<u32>(blocks.size());
+    if (region)
+    {
+      region_index = f.AddLocal(ValType::I32);
+      if (entry_index != 0)
+      {
+        f.I32Const(entry_index);
+        f.LocalSet(region_index);
+      }
+      f.Loop();
+      dispatch_depth = f.Depth();
+      std::vector<u32> depths(num_blocks);
+      label_depths.resize(num_blocks);
+      for (u32 j = 0; j < num_blocks; j++)
+      {
+        // The innermost block (opened last) ends right before block 0's code.
+        f.Block();
+        label_depths[num_blocks - 1 - j] = f.Depth();
+        depths[j] = j;
+      }
+      f.LocalGet(region_index);
+      f.BrTable(depths, 0);
+    }
+
+    u32 index_base = 0;
+    for (u32 k = 0; k < num_blocks; k++)
+    {
+      if (region)
+        f.End();
+      const SubBlock& block = blocks[k];
+      current_block = k;
+      listing.clear();
+      CompileBlock(*block.code_buffer, block.num_instructions, block.broken, block.start,
+                   block.next_pc, index_base, should_check_fp_exceptions);
+      index_base += block.num_instructions;
+      if (std::FILE* dump = GetDumpFile())
+      {
+        fmt::print(dump, "{}{:08x} n={}:{}\n", k == entry_index ? "" : "  + ", block.start,
+                   block.num_instructions, listing);
+        std::fflush(dump);
+      }
+    }
+    if (region)
+      f.End();
     f.End();
     EmitExitCode();
+    // Warm-up calls land here, after all the function's code.
+    f.End();
+    f.Return();
 
-    if (std::FILE* dump = GetDumpFile())
-    {
-      fmt::print(dump, "{:08x} n={}:{}\n", block_start, num_instructions, listing);
-      std::fflush(dump);
-    }
+    const u32 block_start = region_entry;
     const std::vector<u8> bytes = module.Build(f, type_v, fmt::format("blk_{:08x}", block_start));
+
     // Debug aid: $DOLPHIN_JITWASM_DUMP_DIR gets each block's module as blk_<address>.wasm.
     if (const char* dir = std::getenv("DOLPHIN_JITWASM_DUMP_DIR"))
     {
@@ -3043,7 +4033,7 @@ public:
       }
     }
     return dolphin_jit_wasm_install(bytes.data(), static_cast<u32>(bytes.size()), imports.data(),
-                                    static_cast<u32>(imports.size()));
+                                    static_cast<u32>(imports.size()), WarmUpCalls(bytes.size()));
   }
 
 private:
@@ -3053,7 +4043,7 @@ private:
   ModuleBuilder module;
   FunctionBody f{0};
   std::vector<u32> imports;
-  u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii;
+  u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii, type_iiii_i;
   // Scratch locals.
   u32 ea, value, entry, a, b, cr;
   // Floating point scratch locals: i64 bit patterns and f64 operands / results.
@@ -3078,6 +4068,13 @@ private:
   u32 exit_cycles = 0;
   // Locals: the link slot of the exit taken (or 0), and the address to continue at.
   u32 exit_link_slot = 0;
+  // Local: the inline cache of a dynamic exit (4 words: target, function, generation, feature
+  // flags), or 0.
+  u32 exit_cache = 0;
+  // Inline cache storage (4 words per dynamic exit) and how many are used / available.
+  u32* exit_caches = nullptr;
+  u32 num_exit_caches = 0;
+  u32 max_exit_caches = 0;
   u32 exit_target = 0;
 
   // Link slots (one per exit with a fixed target at most, so num_instructions + 1) and the
@@ -3094,6 +4091,18 @@ private:
 
   // The block's instructions, * marking Interpreter calls (for GetDumpFile).
   std::string listing;
+
+  // Regions (see Compile): the blocks' start addresses, the local with the block to run, and the
+  // depth of the dispatch loop.
+  bool region = false;
+  std::vector<u32> region_starts;
+  u32 region_entry = 0;
+  u32 region_index = 0;
+  u32 dispatch_depth = 0;
+  // The depth of each block's label (code after it runs that block), and the block being compiled.
+  std::vector<u32> label_depths;
+  u32 current_block = 0;
+  bool unexpected_write = false;
 
   u32 downcount = 0;
   u32 num_load_stores = 0;
@@ -3121,19 +4130,66 @@ u64 JitWasm::GetExecutedBlocks()
   return s_executed_blocks;
 }
 
-std::array<u64, 4> JitWasm::GetExitCounts()
+std::array<u64, 2> JitWasm::GetYieldCounts()
 {
-  return {s_exit_counts[0], s_exit_counts[1], s_exit_counts[2], s_dispatcher_entries};
+  return {s_yield_returns, s_yield_skips};
+}
+
+std::array<u64, 2> JitWasm::GetCompileCounts()
+{
+  return {s_compiled_blocks, s_cache_clears};
+}
+
+void JitWasm::ClearCache()
+{
+  s_cache_clears++;
+  s_link_generation++;
+  CachedInterpreter::ClearCache();
+}
+
+std::array<u64, 7> JitWasm::GetExitCounts()
+{
+  return {s_exit_counts[0], s_exit_counts[1], s_exit_counts[2], s_exit_counts[3], s_exit_counts[4],
+          s_exit_counts[5], s_dispatcher_entries};
+}
+
+void JitWasm::WriteBlockProfile()
+{
+  const char* path = std::getenv("DOLPHIN_JITWASM_PROFILE");
+  if (!path)
+    return;
+  std::vector<const BlockCounter*> sorted;
+  u64 total = 0;
+  for (const auto& counter : s_block_counters)
+  {
+    sorted.push_back(counter.get());
+    total += counter->count * counter->num_instructions;
+  }
+  std::sort(sorted.begin(), sorted.end(), [](const BlockCounter* a, const BlockCounter* b) {
+    return a->count * a->num_instructions > b->count * b->num_instructions;
+  });
+  std::FILE* file = std::fopen(path, "w");
+  if (!file)
+    return;
+  for (size_t i = 0; i < std::min<size_t>(sorted.size(), 3000); i++)
+  {
+    const BlockCounter& c = *sorted[i];
+    fmt::print(file, "{:5.2f}% {:08x} r{:08x} x{} n={}:{}\n",
+               total ? 100.0 * c.count * c.num_instructions / total : 0.0, c.address, c.region, c.count,
+               c.num_instructions, c.listing);
+  }
+  std::fclose(file);
 }
 
 bool JitWasm::Init()
 {
   if (!CachedInterpreter::Init())
     return false;
-  // Longer blocks: go on after conditional branches that aren't taken, and follow unconditional
-  // branches and calls (like Jit64). $DOLPHIN_JITWASM_NO_CONTINUE / _NO_FOLLOW turn them off, for
-  // comparisons.
-  if (std::getenv("DOLPHIN_JITWASM_NO_CONTINUE") == nullptr)
+  // Longer blocks: follow unconditional branches and calls (like Jit64). With regions (see
+  // GatherRegion), blocks end at conditional branches, and the region holds both ways: each
+  // address is compiled once. Without them, blocks go on after conditional branches that aren't
+  // taken. $DOLPHIN_JITWASM_NO_REGIONS / _NO_CONTINUE / _NO_FOLLOW turn these off, for comparisons.
+  if (!UseRegions() && std::getenv("DOLPHIN_JITWASM_NO_CONTINUE") == nullptr)
     analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
   if (std::getenv("DOLPHIN_JITWASM_NO_FOLLOW") == nullptr)
     analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
@@ -3145,6 +4201,18 @@ bool JitWasm::Init()
 
 s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands)
 {
+  // The dispatcher enters a block after every CoreTiming slice (over 100,000 times per second),
+  // so counting entries samples where the time goes. Functions seen a few times are hot: get V8
+  // to optimize them now (see WarmUpCalls). The operands live in the block's code, which is
+  // ordinary memory.
+  constexpr u32 HOT_SAMPLES = 8;
+  if (operands.samples < HOT_SAMPLES) [[unlikely]]
+  {
+    RunWasmBlockOperands& counter = const_cast<RunWasmBlockOperands&>(operands);
+    if (++counter.samples == HOT_SAMPLES)
+      dolphin_jit_wasm_warm_up(FunctionPtr(operands.function));
+  }
+
   if (CountInstructions())
     s_dispatcher_entries++;
   operands.function();
@@ -3173,6 +4241,9 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
 
   js.blockStart = em_address;
   js.curBlock = b;
+  s_compiled_blocks++;
+  Common::WebStats::ScopedTimer timer(Common::WebStats::jit_compile_us);
+  Common::WebStats::jit_compiles++;
 
   BlockData data;
   std::vector<JitBlock::LinkData> links;
@@ -3209,6 +4280,7 @@ void (*JitWasm::GetWasmFunction(const JitBlock& block))()
 
 void JitWasm::OnBlockDestroyed(const JitBlock& block)
 {
+  s_link_generation++;
   void (*const function)() = GetWasmFunction(block);
   const auto it = function ? m_functions.find(function) : m_functions.end();
   if (it == m_functions.end())
@@ -3231,13 +4303,101 @@ void JitWasm::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* d
   std::memcpy(source.exitPtrs, &slot, sizeof(slot));
 }
 
+void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
+{
+  // Limits: blocks per region, instructions in all of them, instructions per added block, and how
+  // far from the first block a target may be.
+  constexpr size_t MAX_BLOCKS = 96;
+  constexpr u32 MAX_INSTRUCTIONS = 2048;
+  constexpr u32 MAX_BLOCK_INSTRUCTIONS = 256;
+  constexpr u32 WINDOW = 0x2000;
+
+  const u32 entry = blocks[0].start;
+  u32 total = blocks[0].num_instructions;
+  const auto add = [&](u32 target) {
+    if (blocks.size() >= MAX_BLOCKS || target - (entry - WINDOW) > 2 * WINDOW)
+      return;
+    for (const RegionBlock& block : blocks)
+    {
+      if (block.start == target)
+        return;
+    }
+    const size_t slot = blocks.size() - 1;
+    if (slot >= m_region_analysis.size())
+    {
+      auto analysis = std::make_unique<RegionAnalysis>();
+      analysis->code_buffer.resize(MAX_BLOCK_INSTRUCTIONS);
+      analysis->code_block.m_stats = &analysis->stats;
+      analysis->code_block.m_gpa = &analysis->gpa;
+      analysis->code_block.m_fpa = &analysis->fpa;
+      m_region_analysis.push_back(std::move(analysis));
+    }
+    RegionAnalysis& analysis = *m_region_analysis[slot];
+    analysis.code_block.m_physical_addresses = {};
+    const u32 next_pc = analyzer.Analyze(target, &analysis.code_block, &analysis.code_buffer,
+                                         analysis.code_buffer.size());
+    const u32 n = analysis.code_block.m_num_instructions;
+    if (analysis.code_block.m_memory_exception || n == 0 || total + n > MAX_INSTRUCTIONS)
+      return;
+    for (u32 i = 0; i < n; i++)
+    {
+      if (HLE::TryReplaceFunction(m_ppc_symbol_db, analysis.code_buffer[i].address,
+                                  PowerPC::CoreMode::JIT))
+      {
+        return;
+      }
+    }
+    total += n;
+    blocks.push_back({&analysis.code_buffer, n, analysis.code_block.m_broken, target, next_pc});
+  };
+
+  for (size_t k = 0; k < blocks.size(); k++)
+  {
+    // A copy: adding blocks can move the vector.
+    const RegionBlock block = blocks[k];
+    const PPCAnalyst::CodeBuffer& code = *block.code_buffer;
+    const PPCAnalyst::CodeOp* last = nullptr;
+    for (u32 i = 0; i < block.num_instructions; i++)
+    {
+      const PPCAnalyst::CodeOp& op = code[i];
+      if (op.skip)
+        continue;
+      last = &op;
+      // b and bc without LK (calls stay separate).
+      if ((op.inst.OPCD != 18 && op.inst.OPCD != 16) || op.inst.LK)
+        continue;
+      const u32 target = (op.inst.AA ? 0 : op.address) +
+                         (op.inst.OPCD == 18 ? SignExt26(op.inst.LI << 2) :
+                                               SignExt16(s16(op.inst.BD << 2)));
+      // A branch the analyzer followed goes on in the block.
+      u32 j = i + 1;
+      while (j < block.num_instructions && code[j].skip)
+        j++;
+      if (j < block.num_instructions && code[j].address == target)
+        continue;
+      add(target);
+    }
+    // Where the block runs on to: after its end, or after a last branch that isn't always taken.
+    const auto always_taken = [](UGeckoInstruction inst) {
+      if (inst.OPCD == 18)
+        return true;
+      const u32 bo = inst.OPCD == 16 ? inst.BO : inst.BO_2;
+      return (bo & BO_DONT_DECREMENT_FLAG) != 0 && (bo & BO_DONT_CHECK_CONDITION) != 0;
+    };
+    if (block.broken)
+      add(block.next_pc);
+    else if (last && last->opinfo->type == OpType::Branch && !always_taken(last->inst))
+      add(last->address + 4);
+  }
+}
+
+// Where games write GX commands (the gather pipe), through the uncached BAT mapping.
+constexpr u32 GATHER_PIPE_ADDRESS = 0xCC008000;
+
 void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                              std::vector<JitBlock::LinkData>& links))()
 {
   const u32 num_instructions = code_block.m_num_instructions;
-  data.instructions = std::make_unique<UGeckoInstruction[]>(std::max<u32>(num_instructions, 1));
-  // At most one exit with a fixed target per instruction, plus the end of the block.
-  data.link_slots = std::make_unique<u32[]>(num_instructions + 1);
 
   auto& power_pc = m_system.GetPowerPC();
   auto& memory = m_system.GetMemory();
@@ -3256,6 +4416,9 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                 offsetof(RunWasmBlockOperands, function) == 0);
   static_assert(sizeof(CPUEmuFeatureFlags) == 4);
 
+  // $DOLPHIN_JITWASM_NO_GATHER_PIPE sends FIFO writes through the MMU, for comparisons.
+  static const bool inline_gather_pipe = std::getenv("DOLPHIN_JITWASM_NO_GATHER_PIPE") == nullptr;
+
   const BlockCompiler::Context context{m_ppc_state,
                                        m_system.GetInterpreter(),
                                        power_pc,
@@ -3265,13 +4428,68 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                        jo.memcheck,
                                        GetBlockCache()->GetFastBlockMapFallback(),
                                        FunctionPtr(AnyCallbackCast(RunWasmBlock)),
-                                       (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0};
-  BlockCompiler compiler(context);
-  const u32 function = compiler.Compile(
-      m_code_buffer, num_instructions, code_block.m_broken, js.blockStart, next_pc,
-      data.instructions.get(), data.link_slots.get(),
-      [this](const PPCAnalyst::CodeOp& op) { return ShouldHandleFPExceptionForInstruction(&op); });
-  links = compiler.TakeLinks();
+                                       (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0,
+                                       m_system.GetGPFifo(),
+                                       inline_memory && inline_gather_pipe &&
+                                               m_system.GetMMU().IsOptimizableGatherPipeWrite(
+                                                   GATHER_PIPE_ADDRESS) ?
+                                           GATHER_PIPE_ADDRESS :
+                                           0};
+  std::vector<RegionBlock> blocks{{&m_code_buffer, num_instructions, code_block.m_broken,
+                                   js.blockStart, next_pc}};
+  // Performance monitor counts are per block; keep those blocks alone.
+  if (UseRegions() && !context.perfmon)
+    GatherRegion(blocks);
+  // The block is invalidated when any of the region's code changes.
+  for (size_t k = 1; k < blocks.size(); k++)
+  {
+    for (const auto& [range_start, range_end] :
+         m_region_analysis[k - 1]->code_block.m_physical_addresses)
+    {
+      code_block.m_physical_addresses.insert(range_start, range_end);
+    }
+  }
+  // Address order, so that most branches within the region go forward (see EndBlockTo).
+  std::sort(blocks.begin(), blocks.end(),
+            [](const RegionBlock& a, const RegionBlock& b) { return a.start < b.start; });
+  const u32 entry_index = static_cast<u32>(
+      std::find_if(blocks.begin(), blocks.end(),
+                   [this](const RegionBlock& block) { return block.start == js.blockStart; }) -
+      blocks.begin());
+
+  u32 total_instructions = 0;
+  // Dynamic exits: at most one per instruction that can end a block, plus the end of each block.
+  u32 max_exit_caches = static_cast<u32>(blocks.size());
+  for (const RegionBlock& block : blocks)
+  {
+    total_instructions += block.num_instructions;
+    for (u32 i = 0; i < block.num_instructions; i++)
+      max_exit_caches += (*block.code_buffer)[i].canEndBlock ? 1 : 0;
+  }
+  data.instructions = std::make_unique<UGeckoInstruction[]>(std::max<u32>(total_instructions, 1));
+  // At most one exit with a fixed target per instruction, plus the end of each block.
+  data.link_slots = std::make_unique<u32[]>(total_instructions + blocks.size());
+  data.exit_caches = std::make_unique<u32[]>(4 * max_exit_caches);
+
+  u32 function = 0;
+  for (const bool conservative_writes : {false, true})
+  {
+    BlockCompiler compiler(context);
+    function = compiler.Compile(
+        blocks, entry_index, data.instructions.get(), data.link_slots.get(),
+        data.exit_caches.get(), max_exit_caches,
+        [this](const PPCAnalyst::CodeOp& op) { return ShouldHandleFPExceptionForInstruction(&op); },
+        conservative_writes);
+    if (compiler.NeedsConservativeWrites())
+    {
+      if (function != 0)
+        dolphin_jit_wasm_release(function);
+      function = 0;
+      continue;
+    }
+    links = compiler.TakeLinks();
+    break;
+  }
   if (function == 0)
   {
     WARN_LOG_FMT(DYNA_REC, "JitWasm: failed to compile block at {:08x}", js.blockStart);

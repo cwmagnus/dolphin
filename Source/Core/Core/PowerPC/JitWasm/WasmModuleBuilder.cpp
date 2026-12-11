@@ -109,6 +109,12 @@ void FunctionBody::LocalSet(u32 index)
   EmitU32(index);
 }
 
+void FunctionBody::GlobalGet(u32 index)
+{
+  Emit(Op::GlobalGet);
+  EmitU32(index);
+}
+
 void FunctionBody::LocalTee(u32 index)
 {
   Emit(Op::LocalTee);
@@ -119,6 +125,15 @@ void FunctionBody::Br(u32 depth)
 {
   Emit(Op::Br);
   EmitU32(depth);
+}
+
+void FunctionBody::BrTable(const std::vector<u32>& depths, u32 default_depth)
+{
+  Emit(Op::BrTable);
+  EmitU32(static_cast<u32>(depths.size()));
+  for (const u32 depth : depths)
+    EmitU32(depth);
+  EmitU32(default_depth);
 }
 
 void FunctionBody::BrIf(u32 depth)
@@ -215,10 +230,11 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     WriteSection(out, 1, s);
   }
 
-  // Import section: the shared memory, the function table, then the functions.
+  // Import section: the shared memory, the function table, the immutable i32 global "w" (global 0,
+  // see BlockCompiler::Compile), then the functions.
   {
     std::vector<u8> s;
-    WriteU32(s, 2 + static_cast<u32>(m_imported_function_types.size()));
+    WriteU32(s, 3 + static_cast<u32>(m_imported_function_types.size()));
     WriteName(s, "e");
     WriteName(s, "m");
     s.push_back(0x02);  // memory
@@ -231,6 +247,11 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     s.push_back(0x70);  // funcref
     s.push_back(0x00);  // limits: minimum only
     WriteU32(s, 0);
+    WriteName(s, "e");
+    WriteName(s, "w");
+    s.push_back(0x03);  // global
+    s.push_back(static_cast<u8>(ValType::I32));
+    s.push_back(0x00);  // immutable
     for (u32 i = 0; i < m_imported_function_types.size(); i++)
     {
       WriteName(s, "e");

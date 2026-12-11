@@ -1,0 +1,34 @@
+// Gets V8 to compile JIT functions with its optimizing compiler (see WarmUpCalls in JitWasm.cpp).
+//
+// Each message has a module compiled by the JIT, which this makes another instance of, with the
+// imported global "w" = 1 so that the function only runs to a return after all its code. Enough
+// calls use up V8's tiering budget for it, and V8 then optimizes it in the background. The
+// optimized code belongs to the module, so the emulation thread's instance uses it too.
+//
+// The JIT only sends functions that run often. Optimizing compiles share V8's compile threads with
+// the emulation thread's own module compiles, so this takes a few at a time, oldest first.
+const STEP_MS = 25;
+const MODULES_PER_STEP = 4;
+
+const warmUp = new WebAssembly.Global({ value: 'i32', mutable: false }, 1);
+const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+const unused = () => 0;
+let queue = [];
+
+function warm({ module, numFuncs, calls, memory }) {
+  // The imported functions are never called; V8 only needs them to be callable.
+  const env = { m: memory, t: table, w: warmUp };
+  for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
+  const run = new WebAssembly.Instance(module, { e: env }).exports.b;
+  for (let i = 0; i < calls; i++) run();
+}
+
+function step() {
+  queue.splice(0, MODULES_PER_STEP).forEach(warm);
+  if (queue.length > 0) setTimeout(step, STEP_MS);
+}
+
+onmessage = ({ data }) => {
+  queue.push(data);
+  if (queue.length === 1) setTimeout(step, 0);
+};

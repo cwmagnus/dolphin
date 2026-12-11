@@ -16,6 +16,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/SPSCQueue.h"
 #include "Common/ScopeGuard.h"
+#include "Common/WebStats.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/CPUThreadConfigCallback.h"
@@ -355,6 +356,11 @@ void CoreTimingManager::Advance()
 
   int cyclesExecuted = m_globals.slice_length - DowncountToCycles(ppc_state.downcount);
   m_globals.global_timer += cyclesExecuted;
+#ifdef __EMSCRIPTEN__
+  Common::WebStats::emulated_us.store(
+      m_globals.global_timer * 1000000 / m_system.GetSystemTimers().GetTicksPerSecond(),
+      std::memory_order_relaxed);
+#endif
   m_last_oc_factor = m_config_oc_factor;
   m_globals.last_OC_factor_inverted = m_config_oc_inv_factor;
   m_globals.slice_length = MAX_SLICE_LENGTH;

@@ -30,6 +30,7 @@ namespace Op
 {
 enum : u8
 {
+  Nop = 0x01,
   Block = 0x02,
   Loop = 0x03,
   If = 0x04,
@@ -37,6 +38,7 @@ enum : u8
   End = 0x0B,
   Br = 0x0C,
   BrIf = 0x0D,
+  BrTable = 0x0E,
   Return = 0x0F,
   Call = 0x10,
   ReturnCallIndirect = 0x13,  // tail call extension
@@ -45,6 +47,7 @@ enum : u8
   LocalGet = 0x20,
   LocalSet = 0x21,
   LocalTee = 0x22,
+  GlobalGet = 0x23,
   I32Load = 0x28,
   I64Load = 0x29,
   F32Load = 0x2A,
@@ -122,6 +125,7 @@ enum : u8
   F64Mul = 0xA2,
   F64Div = 0xA3,
   I32WrapI64 = 0xA7,
+  I32TruncF64S = 0xAA,
   I64ExtendI32S = 0xAC,
   I64ExtendI32U = 0xAD,
   F32DemoteF64 = 0xB6,
@@ -156,8 +160,11 @@ public:
   void LocalGet(u32 index);
   void LocalSet(u32 index);
   void LocalTee(u32 index);
+  void GlobalGet(u32 index);
   void Br(u32 depth);
   void BrIf(u32 depth);
+  // Branches to depths[index] (the index is on the stack), or to default_depth if out of range.
+  void BrTable(const std::vector<u32>& depths, u32 default_depth);
   // Structured control without a result value.
   void If();
   void Block();

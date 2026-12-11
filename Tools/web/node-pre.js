@@ -10,6 +10,29 @@
 // It's a comma-separated list of `time_ms:key[:hold_ms]`, times counted from startup, e.g.
 // `8000:Return,12000:X,13000:Up:2000`. Hold time defaults to 150 ms. `time_ms:@save:/path.sav`
 // saves a state instead, e.g. `90000:@save:/host2/after-intro.sav`.
+
+// Optimizes JIT functions off the emulation thread, like the page does with
+// Source/Web/jit-warmup-worker.js (see WarmUpCalls in JitWasm.cpp).
+let jitWarmUpWorker;
+Module['dolphinJitWarmUp'] = (module, numFuncs, calls, memory) => {
+  if (!jitWarmUpWorker) {
+    const { Worker } = require('worker_threads');
+    jitWarmUpWorker = new Worker(`
+      const { parentPort } = require('worker_threads');
+      const warmUp = new WebAssembly.Global({ value: 'i32', mutable: false }, 1);
+      const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+      const unused = () => 0;
+      parentPort.on('message', ({ module, numFuncs, calls, memory }) => {
+        const env = { m: memory, t: table, w: warmUp };
+        for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
+        const run = new WebAssembly.Instance(module, { e: env }).exports.b;
+        for (let i = 0; i < calls; i++) run();
+      });`, { eval: true });
+    jitWarmUpWorker.unref();
+  }
+  jitWarmUpWorker.postMessage({ module, numFuncs, calls, memory });
+};
+
 Module['preRun'] = Module['preRun'] || [];
 Module['preRun'].push(function () {
   FS.mkdir('/host');

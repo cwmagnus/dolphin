@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <xxhash.h>
 
 #include "Common/Align.h"
 #include "Common/Assert.h"
@@ -24,6 +25,7 @@
 #include "Common/MathUtil.h"
 #include "Common/MemoryUtil.h"
 #include "Common/ScopeGuard.h"
+#include "Common/WebStats.h"
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/ConfigManager.h"
@@ -62,6 +64,17 @@ static const int TEXTURE_KILL_THRESHOLD = 64;
 static const int TEXTURE_POOL_KILL_THRESHOLD = 3;
 
 static int xfb_count = 0;
+
+// Texture hashes only need to be stable within a session. WebAssembly has no CRC32 instructions,
+// so Common::GetHash64 falls back to a slow MurmurHash3 there: hash whole textures with XXH3.
+static u64 TextureHash(const u8* src, u32 len, u32 samples)
+{
+#ifdef __EMSCRIPTEN__
+  if (samples == 0)
+    return XXH3_64bits(src, len);
+#endif
+  return Common::GetHash64(src, len, samples);
+}
 
 std::unique_ptr<TextureCacheBase> g_texture_cache;
 
@@ -1371,6 +1384,7 @@ RcTcacheEntry TextureCacheBase::Load(u32 stage)
 
 RcTcacheEntry TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
 {
+  Common::WebStats::ScopedTimer timer(Common::WebStats::texture_us);
   // if this stage was not invalidated by changes to texture registers, keep the current texture
   if (!force_reload && TMEM::IsValid(stage) && m_bound_textures[stage])
   {
@@ -1461,14 +1475,14 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
 
   // TODO: This doesn't hash GB tiles for preloaded RGBA8 textures (instead, it's hashing more data
   // from the low tmem bank than it should)
-  base_hash = Common::GetHash64(texture_info.GetData(), texture_info.GetTextureSize(),
+  base_hash = TextureHash(texture_info.GetData(), texture_info.GetTextureSize(),
                                 textureCacheSafetyColorSampleSize);
   u32 palette_size = 0;
   if (texture_info.GetPaletteSize())
   {
     palette_size = *texture_info.GetPaletteSize();
     full_hash =
-        base_hash ^ Common::GetHash64(texture_info.GetTlutAddress(), *texture_info.GetPaletteSize(),
+        base_hash ^ TextureHash(texture_info.GetTlutAddress(), *texture_info.GetPaletteSize(),
                                       textureCacheSafetyColorSampleSize);
   }
   else
@@ -3153,7 +3167,7 @@ u64 TCacheEntry::CalculateHash() const
   u8* ptr = memory.GetPointerForRange(addr, size_in_bytes);
   if (memory_stride == bytes_per_row)
   {
-    return Common::GetHash64(ptr, size_in_bytes, hash_sample_size);
+    return TextureHash(ptr, size_in_bytes, hash_sample_size);
   }
   else
   {
@@ -3172,7 +3186,7 @@ u64 TCacheEntry::CalculateHash() const
     {
       // Multiply by a prime number to mix the hash up a bit. This prevents identical blocks from
       // canceling each other out
-      temp_hash = (temp_hash * 397) ^ Common::GetHash64(ptr, bytes_per_row, samples_per_row);
+      temp_hash = (temp_hash * 397) ^ TextureHash(ptr, bytes_per_row, samples_per_row);
       ptr += memory_stride;
     }
     return temp_hash;

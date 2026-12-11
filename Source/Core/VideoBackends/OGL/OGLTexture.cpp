@@ -7,6 +7,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/GL/GLUtil.h"
 #include "Common/MsgHandler.h"
+#include "Common/WebStats.h"
 
 #include "VideoBackends/OGL/OGLConfig.h"
 #include "VideoBackends/OGL/OGLGfx.h"
@@ -523,6 +524,8 @@ void OGLStagingTexture::CopyFromTexture(const AbstractTexture* src,
   if (m_client_memory)
   {
     // Synchronous read straight into CPU memory (see UseClientMemoryStagingBuffers).
+    Common::WebStats::ScopedTimer timer(Common::WebStats::readback_us);
+    Common::WebStats::readbacks++;
     GetOGLGfx()->BindSharedReadFramebuffer();
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gltex->GetGLTextureId(),
                               src_level, src_layer);

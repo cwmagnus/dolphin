@@ -87,6 +87,17 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
     StartUp.bCopyWiiSaveNetplay = netplay_settings->savedata_load;
   }
 
+#ifdef __EMSCRIPTEN__
+  // The page's CPU threading setting comes on the command line. Make it win over the game's default
+  // settings (Data/Sys/GameSettings), which page users can't change.
+  if (const std::shared_ptr<Config::Layer> command_line =
+          Config::GetLayer(Config::LayerType::CommandLine))
+  {
+    if (command_line->Exists(Config::MAIN_CPU_THREAD.GetLocation()))
+      Config::SetCurrent(Config::MAIN_CPU_THREAD, command_line->Get(Config::MAIN_CPU_THREAD));
+  }
+#endif
+
   // Override out-of-region languages/countries to prevent games from crashing or behaving oddly
   if (!Config::Get(Config::MAIN_OVERRIDE_REGION_SETTINGS))
   {

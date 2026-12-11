@@ -34,6 +34,7 @@ public:
   bool DoJit(u32 address, JitBlock* b, u32 nextPC) override;
   void OnBlockDestroyed(const JitBlock& block) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
+  void ClearCache() override;
 
   const char* GetName() const override { return "WebAssembly JIT"; }
 
@@ -43,16 +44,36 @@ public:
   static u64 GetExecutedBlocks();
   // Block exits so far: through a link slot, the fast block map, back to the dispatcher, and to
   // the exception check.
-  static std::array<u64, 4> GetExitCounts();
+  static std::array<u64, 7> GetExitCounts();
+  // Debug: blocks compiled and full cache clears so far.
+  static std::array<u64, 2> GetCompileCounts();
+  // Debug: returns from OSYieldThread, and how many skipped to the next event.
+  static std::array<u64, 2> GetYieldCounts();
+  // Debug: writes the most run blocks to $DOLPHIN_JITWASM_PROFILE, if set.
+  static void WriteBlockProfile();
 
 private:
   struct RunWasmBlockOperands
   {
     void (*function)();
-    u32 : 32;
+    // Runs from the dispatcher, up to HOT_SAMPLES (see RunWasmBlock).
+    u32 samples;
   };
   static s32 RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOperands& operands);
 
+
+public:
+  // One block of a region compiled into one function (see GatherRegion).
+  struct RegionBlock
+  {
+    const PPCAnalyst::CodeBuffer* code_buffer;
+    u32 num_instructions;
+    bool broken;
+    u32 start;
+    u32 next_pc;
+  };
+
+private:
   // Memory a block's generated code refers to, which must live as long as the function.
   struct BlockData
   {
@@ -61,6 +82,8 @@ private:
     // Link slots: function pointers of the blocks that exits with fixed targets go to, or 0
     // (JitBlock::LinkData::exitPtrs points here).
     std::unique_ptr<u32[]> link_slots;
+    // Inline caches of dynamic exits (4 words each).
+    std::unique_ptr<u32[]> exit_caches;
   };
 
   // Compiles the analyzed block (code_block / m_code_buffer) and returns a function pointer to
@@ -71,6 +94,20 @@ private:
   static void (*GetWasmFunction(const JitBlock& block))();
 
   bool BlockHasFunctionHooks() const;
+
+  // Adds blocks that the region's blocks branch to with fixed targets, close to the first block,
+  // up to a size limit. Their code buffers are m_region_buffers.
+  void GatherRegion(std::vector<RegionBlock>& blocks);
+  // Analyzer output for the region's other blocks (the first is code_block / m_code_buffer).
+  struct RegionAnalysis
+  {
+    PPCAnalyst::CodeBlock code_block;
+    PPCAnalyst::CodeBuffer code_buffer;
+    PPCAnalyst::BlockStats stats;
+    PPCAnalyst::BlockRegStats gpa;
+    PPCAnalyst::BlockRegStats fpa;
+  };
+  std::vector<std::unique_ptr<RegionAnalysis>> m_region_analysis;
 
   // Installed functions (by function pointer) and their data.
   std::unordered_map<void (*)(), BlockData> m_functions;

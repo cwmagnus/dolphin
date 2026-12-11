@@ -120,7 +120,7 @@ if(EMSCRIPTEN)
     )
 
     # Copy the page next to the build output.
-    foreach(web_file index.html main.js serve.py)
+    foreach(web_file index.html main.js jit-warmup-worker.js serve.py)
       add_custom_command(TARGET dolphin-nogui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui>/${web_file}"

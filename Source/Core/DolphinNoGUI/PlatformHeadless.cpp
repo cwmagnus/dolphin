@@ -83,9 +83,19 @@ void PlatformHeadless::MainLoop()
       if (JitWasm::GetExecutedBlocks() != 0)
       {
         const auto exits = JitWasm::GetExitCounts();
-        std::fprintf(stdout, "[exits] linked %.1fM  map %.1fM  returned %.1fM  dispatcher entries %.1fM\n",
-                     exits[0] / 1e6, exits[1] / 1e6, exits[2] / 1e6, exits[3] / 1e6);
+        std::fprintf(stdout,
+                     "[exits] linked %.1fM  map %.1fM  cached %.1fM  returned %.1fM (downcount %.1fM)  "
+                     "exceptions %.1fM  dispatcher entries %.1fM\n",
+                     exits[0] / 1e6, exits[1] / 1e6, exits[5] / 1e6, exits[2] / 1e6, exits[4] / 1e6,
+                     exits[3] / 1e6, exits[6] / 1e6);
       }
+      const auto compiles = JitWasm::GetCompileCounts();
+      std::fprintf(stdout, "[jit] compiled %llu  cache clears %llu  yields %llu  skips %llu\n",
+                   static_cast<unsigned long long>(compiles[0]),
+                   static_cast<unsigned long long>(compiles[1]),
+                   static_cast<unsigned long long>(JitWasm::GetYieldCounts()[0]),
+                   static_cast<unsigned long long>(JitWasm::GetYieldCounts()[1]));
+      JitWasm::WriteBlockProfile();
       std::fflush(stdout);
     }
 #endif

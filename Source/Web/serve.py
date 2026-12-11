@@ -14,7 +14,7 @@ into its storage without a file picker.
 
 Remote control, for driving a page opened with ?remote (see "Remote control" in main.js):
   POST /control            body {"op": ..., "args": {...}}  -> {"id": N}   (queues a command)
-  GET  /control?after=N&since=T   commands after N queued at or after T (Unix time; the page
+  GET  /control?after=N&since=T&channel=C   commands after N queued at or after T (Unix time; the page
                                   polls this with T = when it loaded, so a reloaded page doesn't
                                   replay commands meant for the previous one)
   POST /control/result?id=N                                               (the page reports back)
@@ -77,9 +77,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if url.path == "/control":
             after = int(query.get("after", ["-1"])[0])
             oldest = float(query.get("since", ["0"])[0])
+            channel = query.get("channel", [""])[0]
             with control_lock:
-                self.send_json([{k: v for k, v in c.items() if k != "time"}
-                                for c in control_commands if c["id"] > after and c["time"] >= oldest])
+                self.send_json([{k: v for k, v in c.items() if k not in ("time", "channel")}
+                                for c in control_commands
+                                if c["id"] > after and c["time"] >= oldest and c["channel"] == channel])
             return
         if url.path == "/control/result":
             command_id = int(query.get("id", ["-1"])[0])
@@ -104,7 +106,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             with control_lock:
                 command_id = len(control_commands)
                 control_commands.append({"id": command_id, "op": command["op"],
-                                         "args": command.get("args", {}), "time": time.time()})
+                                         "args": command.get("args", {}), "time": time.time(),
+                                         "channel": command.get("channel", "")})
             self.send_json({"id": command_id})
             return
         if url.path == "/control/result":

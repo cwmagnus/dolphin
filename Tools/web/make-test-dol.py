@@ -377,6 +377,9 @@ def selftest_program(seed, count):
     a.words.append((31 << 26) | (24 << 21) | (83 << 1))  # mfmsr r24
     a.ori(24, 24, 0x2000)
     a.words.append((31 << 26) | (24 << 21) | (146 << 1))  # mtmsr r24
+    mfspr(24, 1008)  # HID0[DCE], for dcbz
+    a.ori(24, 24, 0x4000)
+    mtspr(1008, 24)
     mfspr(24, 920)
     a.words.append((25 << 26) | (24 << 21) | (24 << 16) | 0xE000)  # oris r24, r24, 0xE000
     mtspr(920, 24)
@@ -397,9 +400,50 @@ def selftest_program(seed, count):
 
     a.label("start")
     for _ in range(count):
-        kind = rng.randrange(184)
+        kind = rng.randrange(198)
         rc = rng.getrandbits(1)
-        if kind >= 178:
+        if kind >= 192:
+            # rlwnm(.), sraw(.) with shifts up to 63 and beyond, and dcbz of a line of the buffer.
+            which = rng.randrange(3)
+            if which == 0:
+                ra = reg()
+                a.words.append((23 << 26) | (reg() << 21) | (ra << 16) | (reg() << 11) |
+                               (rng.randrange(32) << 6) | (rng.randrange(32) << 1) | rc)
+                fold(ra)
+            elif which == 1:
+                ra = reg()
+                a.words.append((31 << 26) | (reg() << 21) | (ra << 16) | (reg() << 11) | (792 << 1) | rc)
+                fold(ra)
+                fold_spr(1)  # XER
+            else:
+                line = rng.randrange(8) * 32
+                a.li(24, line + rng.randrange(32))
+                a.words.append((31 << 26) | (31 << 16) | (24 << 11) | (1014 << 1))  # dcbz r31, r24
+                a.lwz(24, line + 4 * rng.randrange(8), 31)
+                fold(24)
+                a.stw(reg(), line + 4 * rng.randrange(8), 31)  # keep the buffer from going all zero
+            if rc and which < 2:
+                fold_cr()
+        elif kind >= 184:
+            # System register moves and cache / sync instructions: mtcrf (not cr7), mtxer,
+            # fctiwz, and isync / sync / eieio / dcbst, which change nothing.
+            which = rng.randrange(4)
+            if which == 0:
+                crm = rng.getrandbits(8) & 0xFE
+                a.words.append((31 << 26) | (reg() << 21) | (crm << 12) | (144 << 1))  # mtcrf
+                fold_cr()
+            elif which == 1:
+                mtspr(1, reg())  # mtxer
+                fold_spr(1)
+            elif which == 2:
+                frt = freg()
+                fp_x(63, 15, frt, 0, freg())  # fctiwz
+                fold_fp(frt)
+            else:
+                a.words.append(rng.choice([0x4C00012C, 0x7C0004AC, 0x7C0006AC]))  # isync, sync, eieio
+                a.words.append((31 << 26) | (31 << 11) | (54 << 1))  # dcbst 0, r31 (the buffer)
+                fold(reg())
+        elif kind >= 178:
             # Calls and computed jumps: bl to a subroutine that returns with blr, or a jump
             # through CTR (bctr) to an address computed with bl / mflr.
             unique = len(a.words)

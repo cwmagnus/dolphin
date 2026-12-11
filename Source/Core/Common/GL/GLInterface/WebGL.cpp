@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "Common/CommonTypes.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/Logging/Log.h"
+#include "Common/WebStats.h"
 
 // Implemented in Source/Web/library_dolphin.js.
 extern "C" {
@@ -36,6 +38,43 @@ std::atomic<u32> s_display_height{480};
 // page falls behind, so the rendering thread never builds up a backlog of ImageBitmaps.
 std::atomic<int> s_frames_in_flight{0};
 constexpr int MAX_FRAMES_IN_FLIGHT = 2;
+
+// Logs long gaps between presented frames (stutter), with the compile work done meanwhile.
+void ReportHitch()
+{
+  namespace WebStats = Common::WebStats;
+  static auto s_last = std::chrono::steady_clock::now();
+  static u64 s_jit_us = 0, s_shader_us = 0, s_readback_us = 0, s_texture_us = 0, s_emulated_us = 0;
+  static u32 s_jit_count = 0, s_shader_count = 0, s_readback_count = 0;
+  const auto now = std::chrono::steady_clock::now();
+  const double gap_ms = std::chrono::duration<double, std::milli>(now - s_last).count();
+  const u64 jit_us = WebStats::jit_compile_us, shader_us = WebStats::shader_compile_us;
+  const u32 jit_count = WebStats::jit_compiles, shader_count = WebStats::shader_compiles;
+  const u64 readback_us = WebStats::readback_us, texture_us = WebStats::texture_us;
+  const u32 readback_count = WebStats::readbacks;
+  const u64 emulated_us = WebStats::emulated_us;
+  if (gap_ms >= 100)
+  {
+    // Emulated time that passed meanwhile: about as much means the game itself took that long.
+    std::fprintf(stdout,
+                 "[hitch] %.0f ms between frames (emulated %.0f ms): JIT %u blocks %.1f ms, "
+                 "shaders %u %.1f ms, readbacks %u %.1f ms, textures %.1f ms\n",
+                 gap_ms, (emulated_us - s_emulated_us) / 1000.0, jit_count - s_jit_count,
+                 (jit_us - s_jit_us) / 1000.0,
+                 shader_count - s_shader_count, (shader_us - s_shader_us) / 1000.0,
+                 readback_count - s_readback_count, (readback_us - s_readback_us) / 1000.0,
+                 (texture_us - s_texture_us) / 1000.0);
+  }
+  s_last = now;
+  s_jit_us = jit_us;
+  s_shader_us = shader_us;
+  s_jit_count = jit_count;
+  s_shader_count = shader_count;
+  s_readback_us = readback_us;
+  s_texture_us = texture_us;
+  s_readback_count = readback_count;
+  s_emulated_us = emulated_us;
+}
 
 std::atomic<u32> s_next_canvas_id{0};
 
@@ -155,6 +194,7 @@ void GLContextWebGL::Update()
 
 void GLContextWebGL::Swap()
 {
+  ReportHitch();
   if (s_capture_requested.exchange(false))
   {
     // The finished frame is in the default framebuffer until the present below takes it.

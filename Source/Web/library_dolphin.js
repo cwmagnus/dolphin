@@ -18,19 +18,26 @@ addToLibrary({
   // function pointer as e.f0, e.f1...
   // Function tables aren't shared between threads; blocks only ever run on the CPU thread, which
   // is also the thread that installs them.
-  dolphin_jit_wasm_install__deps: ['$addFunction', '$getWasmTableEntry'],
-  dolphin_jit_wasm_install: (code, size, funcs, num_funcs) => {
+  // `noWarmUp` is the global "w" = 0 that installed functions import. `modules` has what
+  // dolphin_jit_wasm_warm_up needs for each installed function, by function pointer.
+  $dolphinJit: { noWarmUp: undefined, modules: new Map() },
+  dolphin_jit_wasm_install__deps: ['$addFunction', '$getWasmTableEntry', '$CMD_CALL_HANDLER',
+                                   '$dolphinJit'],
+  dolphin_jit_wasm_install: (code, size, funcs, num_funcs, warm_up_calls) => {
     try {
       // WebAssembly.Module doesn't accept views of shared memory, so copy the bytes.
       const bytes = HEAPU8.slice(code, code + size);
       const module = new WebAssembly.Module(bytes);
       // The table lets blocks tail-call each other (block linking).
-      const env = { m: wasmMemory, t: wasmTable };
+      dolphinJit.noWarmUp ??= new WebAssembly.Global({ value: 'i32', mutable: false }, 0);
+      const env = { m: wasmMemory, t: wasmTable, w: dolphinJit.noWarmUp };
       for (let i = 0; i < num_funcs; i++) {
         env['f' + i] = getWasmTableEntry(HEAPU32[(funcs >> 2) + i]);
       }
       const instance = new WebAssembly.Instance(module, { e: env });
-      return addFunction(instance.exports.b);
+      const func = addFunction(instance.exports.b);
+      if (warm_up_calls) dolphinJit.modules.set(func, [module, num_funcs, warm_up_calls]);
+      return func;
     } catch (e) {
       err(`JitWasm: failed to install block: ${e}`);
       return 0;
@@ -38,7 +45,21 @@ addToLibrary({
   },
 
   dolphin_jit_wasm_release__deps: ['$removeFunction'],
-  dolphin_jit_wasm_release: (func) => removeFunction(func),
+  dolphin_jit_wasm_release: (func) => {
+    dolphinJit.modules.delete(func);
+    removeFunction(func);
+  },
+
+  // Gets V8 to optimize a hot function now (see WarmUpCalls in JitWasm.cpp): sends its module to
+  // the page's Module.dolphinJitWarmUp(module, num_funcs, calls, memory), which has a helper
+  // worker run it with the imported global "w" set to 1.
+  dolphin_jit_wasm_warm_up__deps: ['$dolphinJit', '$CMD_CALL_HANDLER'],
+  dolphin_jit_wasm_warm_up: (func) => {
+    const info = dolphinJit.modules.get(func);
+    if (!info || !ENVIRONMENT_IS_PTHREAD) return;
+    dolphinJit.modules.delete(func);
+    postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinJitWarmUp', args: [...info, wasmMemory] });
+  },
 
   // ---- WebGL ------------------------------------------------------------------------------------
 

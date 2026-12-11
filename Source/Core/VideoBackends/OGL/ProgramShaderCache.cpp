@@ -20,6 +20,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/Version.h"
+#include "Common/WebStats.h"
 
 #include "Core/ConfigManager.h"
 #include "Core/System.h"
@@ -352,9 +353,16 @@ GLuint ProgramShaderCache::CompileSingleShader(GLenum type, std::string_view cod
   };
 
   glShaderSource(result, num_strings, src.data(), src_sizes.data());
-  glCompileShader(result);
+  bool compiled;
+  {
+    // WebGL compiles when the status is queried.
+    Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
+    Common::WebStats::shader_compiles++;
+    glCompileShader(result);
+    compiled = CheckShaderCompileResult(result, type, code);
+  }
 
-  if (!CheckShaderCompileResult(result, type, code))
+  if (!compiled)
   {
     // Don't try to use this shader
     glDeleteShader(result);
@@ -631,6 +639,7 @@ PipelineProgram* ProgramShaderCache::GetPipelineProgram(const GLVertexFormat* ve
 
     // Link program.
     prog->shader.SetProgramBindings(false);
+    Common::WebStats::ScopedTimer timer(Common::WebStats::shader_compile_us);
     glLinkProgram(prog->shader.glprogid);
 
     // Restore VAO binding after linking.

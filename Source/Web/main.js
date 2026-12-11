@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), dualCore: $('dual-core'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -180,8 +180,15 @@ function updateButtons() {
   ui.boot.disabled = busy || !selectedGame;
   ui.stop.disabled = !running;
   ui.backend.disabled = running || finished;
-  ui.dualCore.disabled = running || finished;
+  ui.threading.disabled = running || finished;
+  if (!running && !finished) ui.threading.value = localStorage.getItem(threadingKey()) ?? '';
 }
+
+// The CPU threading choice is remembered per game.
+function threadingKey() {
+  return `dolphin.threading.${selectedGame ?? ''}`;
+}
+$('threading').addEventListener('change', (e) => localStorage.setItem(threadingKey(), e.target.value));
 
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
 function boot(state = null) {
@@ -199,8 +206,14 @@ function boot(state = null) {
     '--platform', 'web',
     '--user', '/opfs/User',
     '--video_backend', ui.backend.value,
-    // Dual core runs GPU emulation on its own thread, which also owns the WebGL context.
-    '--config', `Dolphin.Core.CPUThread=${ui.dualCore.checked ? 'True' : 'False'}`,
+    // CPUThread = dual core: GPU emulation on its own thread, which also owns the WebGL context. This
+    // overrides the game's default settings on web (see BootManager::BootCore). The two threads can
+    // desync ("Unknown Opcode"): seen in Pokemon XD, also with SyncGPU. GPUDeterminismMode's
+    // fake-completion would avoid that, but draws nothing in web builds so far.
+    ...{
+      dual: ['--config', 'Dolphin.Core.CPUThread=True'],
+      single: ['--config', 'Dolphin.Core.CPUThread=False'],
+    }[ui.threading.value] ?? [],
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
@@ -232,6 +245,9 @@ function onStopped(code) {
   updateButtons();
 }
 
+// Helper worker for Module.dolphinJitWarmUp.
+let jitWarmUpWorker;
+
 var Module = {
   // Debug switches for the C++ side, e.g. ?env=DOLPHIN_WEB_NO_DUAL_SOURCE=1 (read with getenv).
   preRun: [(module) => {
@@ -258,6 +274,11 @@ var Module = {
   },
 
   // Called from the rendering thread via library_dolphin.js.
+  // Optimizes JIT functions off the emulation thread (see WarmUpCalls in JitWasm.cpp).
+  dolphinJitWarmUp: (module, numFuncs, calls, memory) => {
+    jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
+    jitWarmUpWorker.postMessage({ module, numFuncs, calls, memory });
+  },
   dolphinPresentFrame: (bitmap) => {
     presentedFrames++;
     if (ui.screen.hidden) bitmap.close();
@@ -463,11 +484,12 @@ const remoteCommands = {
     await copyServerStateToStorage(name);
     return 'copied';
   },
-  async boot({ game, state }) {
+  async boot({ game, state, threading }) {
     while (!runtimeReady) await new Promise((r) => setTimeout(r, 200));
     selectedGame = game;
     await refreshLibrary();
     if (selectedGame !== game) throw new Error(`${game} is not in the library.`);
+    if (threading !== undefined) ui.threading.value = threading;
     boot(state ?? null);
     return 'started';
   },
@@ -507,13 +529,16 @@ const remoteCommands = {
   },
 };
 
+// ?remote=NAME listens on channel NAME only (commands posted with "channel": NAME), so several
+// pages can be driven separately; plain ?remote is the default channel.
 async function runRemoteControl() {
   const since = Date.now() / 1000;
+  const channel = encodeURIComponent(new URLSearchParams(location.search).get('remote') ?? '');
   let after = -1;
   for (;;) {
     let commands = [];
     try {
-      commands = await (await fetch(`control?after=${after}&since=${since}`)).json();
+      commands = await (await fetch(`control?after=${after}&since=${since}&channel=${channel}`)).json();
     } catch {
       // Server restarting; try again.
     }
@@ -551,8 +576,14 @@ function checkSupport() {
   await navigator.storage.persist?.();
   await refreshLibrary();
 
+  // Emulation threads are workers that load this script again when a game starts. Give them the copy
+  // that this page has (and whose WebAssembly module it loads now): if the server got a new build
+  // in the meantime, they would otherwise run the new script on the old module and crash.
+  const source = await (await fetch('dolphin-emu-nogui.js')).blob();
   const script = document.createElement('script');
-  script.src = 'dolphin-emu-nogui.js';
+  script.src = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+  Module.mainScriptUrlOrBlob = script.src;
+  Module.locateFile = (path) => new URL(path, location.href).href;
   script.onerror = () => showNotice('Could not load dolphin-emu-nogui.js.', true);
   document.body.append(script);
 
