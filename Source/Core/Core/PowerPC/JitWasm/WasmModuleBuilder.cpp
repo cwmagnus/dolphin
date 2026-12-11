@@ -280,7 +280,7 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     WriteSection(out, 7, s);
   }
 
-  // Code section.
+  // Code section, and before it the branch hints, which are relative to the function's locals.
   {
     std::vector<u8> func;
     // Locals, run-length encoded.
@@ -297,6 +297,21 @@ std::vector<u8> ModuleBuilder::Build(const FunctionBody& body, u32 body_type_ind
     {
       WriteU32(func, count);
       func.push_back(static_cast<u8>(type));
+    }
+    if (!body.GetHints().empty())
+    {
+      std::vector<u8> s;
+      WriteName(s, "metadata.code.branch_hint");
+      WriteU32(s, 1);
+      WriteU32(s, static_cast<u32>(m_imported_function_types.size()));
+      WriteU32(s, static_cast<u32>(body.GetHints().size()));
+      for (const auto& [offset, likely] : body.GetHints())
+      {
+        WriteU32(s, static_cast<u32>(func.size()) + offset);
+        s.push_back(1);
+        s.push_back(likely);
+      }
+      WriteSection(out, 0, s);
     }
     func.insert(func.end(), body.GetCode().begin(), body.GetCode().end());
     func.push_back(Op::End);

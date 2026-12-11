@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -172,6 +173,21 @@ public:
   void BrTable(const std::vector<u32>& depths, u32 default_depth);
   // Structured control without a result value.
   void If();
+  // Branch hints (the "metadata.code.branch_hint" custom section): the If or BrIf emitted next is
+  // usually taken (the If's first arm runs), or usually not. Engines that know the section keep
+  // the unlikely side out of the way: out of line, and with its register spills.
+  void Likely() { m_hints.emplace_back(static_cast<u32>(m_code.size()), u8(1)); }
+  void Unlikely() { m_hints.emplace_back(static_cast<u32>(m_code.size()), u8(0)); }
+  void IfLikely()
+  {
+    Likely();
+    If();
+  }
+  void IfUnlikely()
+  {
+    Unlikely();
+    If();
+  }
   void Block();
   void Loop();
   void Else() { Emit(Op::Else); }
@@ -198,12 +214,15 @@ public:
 
   const std::vector<u8>& GetCode() const { return m_code; }
   const std::vector<ValType>& GetLocals() const { return m_locals; }
+  // (offset in GetCode(), 1 = likely) in emission order.
+  const std::vector<std::pair<u32, u8>>& GetHints() const { return m_hints; }
 
 private:
   u32 m_num_params;
   u32 m_depth = 0;
   std::vector<ValType> m_locals;
   std::vector<u8> m_code;
+  std::vector<std::pair<u32, u8>> m_hints;
 };
 
 class ModuleBuilder

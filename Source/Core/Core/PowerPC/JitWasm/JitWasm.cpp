@@ -801,7 +801,7 @@ public:
       f.LocalGet(entry);
       f.I32Const(0);
       f.Emit(Op::I32GtS);
-      f.If();
+      f.IfLikely();
       f.I32Const(static_cast<u32>(it - region_starts.begin()));
       f.LocalSet(region_index);
       f.Br(f.Depth() - dispatch_depth);
@@ -866,7 +866,7 @@ public:
     f.StoreAbs32End(&ppc.downcount);
 
     f.LocalGet(exit_kind);
-    f.If();
+    f.IfUnlikely();
     CountExit(3);
     f.I32Const(Ptr(&c.power_pc));
     f.Call(Import(FunctionPtr(&HelperCheckExceptions), type_i));
@@ -924,7 +924,7 @@ public:
     f.LoadAbs32(&ppc.downcount);
     f.I32Const(0);
     f.Emit(Op::I32GtS);
-    f.If();
+    f.IfLikely();
     {
       // A linked exit: tail call the function in its slot.
       f.LocalGet(exit_link_slot);
@@ -932,7 +932,7 @@ public:
       f.LocalGet(exit_link_slot);
       f.Load(Op::I32Load, 0, 2);
       f.LocalTee(entry);
-      f.If();
+      f.IfLikely();
       CountExit(0);
       f.LocalGet(entry);
       f.ReturnCallIndirect(type_v);
@@ -958,7 +958,7 @@ public:
         f.LoadAbs32(&ppc.feature_flags);
         f.Emit(Op::I32Eq);
         f.Emit(Op::I32And);
-        f.If();
+        f.IfLikely();
         CountExit(5);
         f.LocalGet(exit_cache);
         f.Load(Op::I32Load, 4, 2);
@@ -977,7 +977,7 @@ public:
       f.Emit(Op::I32Shl);
       f.Load(Op::I32Load, Ptr(c.fast_block_map), 2);
       f.LocalTee(entry);
-      f.If();
+      f.IfLikely();
       {
         // block->effectiveAddress == target && block->feature_flags == ppc.feature_flags
         f.LocalGet(entry);
@@ -989,7 +989,7 @@ public:
         f.LoadAbs32(&ppc.feature_flags);
         f.Emit(Op::I32Eq);
         f.Emit(Op::I32And);
-        f.If();
+        f.IfLikely();
         {
           // entry = block->normalEntry; is its first callback RunWasmBlock?
           f.LocalGet(entry);
@@ -998,7 +998,7 @@ public:
           f.Load(Op::I32Load, 0, 2);
           f.I32Const(c.run_wasm_block_callback);
           f.Emit(Op::I32Eq);
-          f.If();
+          f.IfLikely();
           {
             // Tail call the function stored in RunWasmBlockOperands, right after the callback,
             // and remember it in the exit's inline cache.
@@ -1386,12 +1386,12 @@ public:
   void EmitDirtyCheck(const PPCAnalyst::CodeOp& op)
   {
     f.LocalGet(block_slow);
-    f.If();
+    f.IfUnlikely();
     EmitReplay(op);
     f.LoadAbs32(&ppc.Exceptions);
     f.I32Const(EXCEPTION_DSI | EXCEPTION_PROGRAM | EXCEPTION_FPU_UNAVAILABLE);
     f.Emit(Op::I32And);
-    f.If();
+    f.IfUnlikely();
     ExitBlock(ExitKind::CheckExceptions);
     f.End();
     // Also the registers the op writes that nothing before it wrote: the exit code writes back
@@ -1453,7 +1453,7 @@ public:
     f.LoadAbs32(&ppc.msr.Hex);
     f.I32Const(pr.Hex);
     f.Emit(Op::I32And);
-    f.If();
+    f.IfUnlikely();
     EmitInterpreterCall(op);
     f.Else();
     body();
@@ -1596,7 +1596,7 @@ public:
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 4 * count);
       f.Emit(Op::I32LeU);
       f.Emit(Op::I32And);
-      f.If();
+      f.IfLikely();
       {
         f.LocalGet(ea);
         f.I32Const(PowerPC::BAT_INDEX_SHIFT);
@@ -1605,7 +1605,7 @@ public:
         f.Emit(Op::I32Shl);
         f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
         f.LocalTee(entry);
-        f.If();
+        f.IfLikely();
         {
           // a = host address of the first word
           f.LocalGet(entry);
@@ -1711,7 +1711,7 @@ public:
       f.Emit(Op::I32Shl);
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.LocalTee(entry);
-      f.If();
+      f.IfLikely();
       f.LocalGet(entry);
       f.LocalGet(ea);
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
@@ -1740,7 +1740,7 @@ public:
     TestDSI();
     if (c.memcheck)
     {
-      f.If();
+      f.IfUnlikely();
       CheckExceptionsAndReturn(current_address);
       f.Else();
       finish();
@@ -1750,7 +1750,7 @@ public:
     else
     {
       f.Emit(Op::I32Eqz);
-      f.If();
+      f.IfLikely();
       finish();
       f.End();
     }
@@ -1793,7 +1793,7 @@ public:
       f.Emit(Op::I32Shl);
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.LocalTee(entry);
-      f.If();
+      f.IfLikely();
       f.LocalGet(entry);
       f.LocalGet(ea);
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
@@ -1830,7 +1830,7 @@ public:
     {
       // Only the slow path can raise a DSI; leave the block for it right here.
       TestDSI();
-      f.If();
+      f.IfUnlikely();
       CheckExceptionsAndReturn(current_address);
       if (update)
       {
@@ -1844,7 +1844,7 @@ public:
     {
       TestDSI();
       f.Emit(Op::I32Eqz);
-      f.If();
+      f.IfLikely();
       StoreGprFromLocal(ra, ea);
       f.End();
     }
@@ -2032,7 +2032,7 @@ public:
     f.Load(Op::I32Load8U, Ptr(&ppc.pagetable_update_pending), 0);
     f.Emit(Op::I32Eqz);
     f.Emit(Op::I32And);
-    f.If();
+    f.IfLikely();
     {
       f.StoreAbs32Begin();
       f.LocalGet(b);
@@ -2082,7 +2082,7 @@ public:
     f.LoadAbs32(&ppc.Exceptions);
     f.Emit(Op::I32Eqz);
     f.Emit(Op::I32And);
-    f.If();
+    f.IfLikely();
     {
       f.StoreAbs32Begin();
       f.LocalGet(value);
@@ -2340,7 +2340,7 @@ public:
   void FastOrInterpreter(const PPCAnalyst::CodeOp& op, Fast fast)
   {
     f.Emit(Op::I32Eqz);
-    f.If();
+    f.IfLikely();
     fast();
     f.Else();
     if (batching)
@@ -2437,7 +2437,7 @@ public:
     f.Emit(Op::I32And);
     f.I32Const(0x7F80'0000);
     f.Emit(Op::I32LeU);
-    f.If();
+    f.IfLikely();
     f.LocalGet(value);
     f.Emit(Op::F32ReinterpretI32);
     f.Emit(Op::F64PromoteF32);
@@ -2501,7 +2501,7 @@ public:
     f.Emit(Op::I64And);
     f.Emit(Op::I64Eqz);
     f.Emit(Op::I32Or);
-    f.If();
+    f.IfLikely();
     {
       f.LocalGet(bits);
       f.I64Const(32);
@@ -2582,7 +2582,7 @@ public:
       extra_check();
       f.Emit(Op::I32And);
     }
-    f.If();
+    f.IfLikely();
     {
       f.LocalGet(ea);
       f.I32Const(PowerPC::BAT_INDEX_SHIFT);
@@ -2591,7 +2591,7 @@ public:
       f.Emit(Op::I32Shl);
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.LocalTee(entry);
-      f.If();
+      f.IfLikely();
       {
         f.LocalGet(entry);
         f.LocalGet(ea);
@@ -2848,7 +2848,7 @@ public:
         f.Emit(Op::I32And);
         f.I32Const(gqr_now);
         f.Emit(Op::I32Eq);
-        f.If();
+        f.IfLikely();
         emit_inline();
         if (store)
         {
@@ -2875,7 +2875,7 @@ public:
         f.LocalGet(entry);
         f.I32Const(MISSES);
         f.Emit(Op::I32Eq);
-        f.If();
+        f.IfUnlikely();
         f.I32Const(Ptr(c.jit));
         f.I32Const(op.address);
         f.Call(Import(FunctionPtr(&HelperRespeculate), type_ii));
@@ -2918,7 +2918,7 @@ public:
       f.Emit(Op::I32ShrU);
     }
     f.Emit(Op::I32And);
-    f.If();
+    f.IfLikely();
     {
       f.LocalGet(ea);
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
@@ -2926,7 +2926,7 @@ public:
       f.LocalTee(b);
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 4);
       f.Emit(Op::I32LeU);
-      f.If();
+      f.IfLikely();
       {
         f.LocalGet(ea);
         f.I32Const(PowerPC::BAT_INDEX_SHIFT);
@@ -2935,7 +2935,7 @@ public:
         f.Emit(Op::I32Shl);
         f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
         f.LocalTee(entry);
-        f.If();
+        f.IfLikely();
         {
           f.LocalGet(entry);
           f.LocalGet(b);
@@ -3130,7 +3130,7 @@ public:
         EmitSimd(V128Or);
         EmitSimd(V128AnyTrue);
         f.Emit(Op::I32Eqz);
-        f.If();
+        f.IfLikely();
         f.LocalGet(a);
         swap32(vr);
         EmitSimd(V128Store64Lane);
@@ -3155,7 +3155,7 @@ public:
         EmitSimd(F32x4Ne);
         EmitSimd(V128AnyTrue);
         f.Emit(Op::I32Eqz);
-        f.If();
+        f.IfLikely();
         f.I32Const(0);
         f.LocalGet(vr);
         EmitSimd(F64x2PromoteLowF32x4);
@@ -4351,7 +4351,7 @@ public:
       f.I32Const(0x8000);
       f.Emit(Op::I32GeU);
       f.Emit(Op::Select);
-      f.If();
+      f.IfLikely();
       {
         f.LocalGet(ea);
         f.I32Const(PowerPC::BAT_INDEX_SHIFT);
@@ -4360,7 +4360,7 @@ public:
         f.Emit(Op::I32Shl);
         f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
         f.LocalTee(entry);
-        f.If();
+        f.IfLikely();
         f.LocalGet(entry);
         f.LocalGet(ea);
         f.I32Const((PowerPC::BAT_PAGE_SIZE - 1) & ~31);
@@ -4398,7 +4398,7 @@ public:
       f.Emit(Op::I32Shl);
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.Emit(Op::I32Eqz);
-      f.If();
+      f.IfUnlikely();
       EmitInterpreterCall(op);
       f.End();
       return true;
@@ -4425,7 +4425,7 @@ public:
           LoadGpr(inst.RD);
           f.I32Const(icfi.Hex);
           f.Emit(Op::I32And);
-          f.If();
+          f.IfUnlikely();
           EmitInterpreterCall(op);
           f.Else();
           f.StoreAbs32Begin();
@@ -4503,7 +4503,7 @@ public:
         f.Emit(Op::I32And);
         f.Emit(Op::I32Or);
       }
-      f.If();
+      f.IfUnlikely();
       if (is_signed)
       {
         f.LocalGet(a);
@@ -4713,7 +4713,7 @@ public:
         f.I32Const(fp_mask.Hex);
         f.Emit(Op::I32And);
         f.Emit(Op::I32Eqz);
-        f.If();
+        f.IfUnlikely();
         f.StoreAbs32Begin();
         f.LoadAbs32(&ppc.Exceptions);
         f.I32Const(EXCEPTION_FPU_UNAVAILABLE);
@@ -4801,7 +4801,7 @@ public:
         f.LoadAbs32(&ppc.Exceptions);
         f.I32Const(EXCEPTION_DSI | EXCEPTION_PROGRAM);
         f.Emit(Op::I32And);
-        f.If();
+        f.IfUnlikely();
         CheckExceptionsAndReturn(op.address);
         f.End();
       }
@@ -4920,6 +4920,7 @@ public:
     // after all the function's code.
     f.Block();
     f.GlobalGet(0);
+    f.Unlikely();
     f.BrIf(0);
 
     for (const int r : cached_gprs)

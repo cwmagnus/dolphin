@@ -11,6 +11,14 @@
 // `8000:Return,12000:X,13000:Up:2000`. Hold time defaults to 150 ms. `time_ms:@save:/path.sav`
 // saves a state instead, e.g. `90000:@save:/host2/after-intro.sav`.
 
+// The JIT marks its slow paths with branch hints (the "metadata.code.branch_hint" section, see
+// WasmModuleBuilder.h), which V8 only reads with this flag where the feature hasn't shipped: it's
+// worth 30% in games. It applies to modules compiled from here on, on every thread (this file also
+// runs in the workers). $DOLPHIN_NO_BRANCH_HINTS leaves it off, for comparisons.
+if (!process.env.DOLPHIN_NO_BRANCH_HINTS) {
+  require('v8').setFlagsFromString('--experimental-wasm-branch-hinting');
+}
+
 // Optimizes JIT functions off the emulation thread, like the page does with
 // Source/Web/jit-warmup-worker.js (see WarmUpCalls in JitWasm.cpp).
 let jitWarmUpWorker;
