@@ -416,3 +416,58 @@ manageable. `DOLPHIN_JITWASM_DUMP_DIR` + emsdk's `wasm-dis --enable-simd` shows 
 3. Hoist per-instruction checks that can't change inside a block (HID2[LSQE], the GQR compare)
    to once per block when no instruction between can write them.
 4. Float psq_l/psq_st with v128 (byte swap shuffle, promote/demote both lanes).
+
+## Session 9 (2026-12-11/12) -- gameplay benchmark, cache bound, branch hints
+
+### Gameplay benchmark (use this, not only the intro movie)
+The intro movie is THP decoding: paired-single loops in six hot regions. A race is the opposite:
+4700 distinct regions in a minute, the top 10 are 4% of the time, 8.5 instructions per block,
+24 instructions per function entry, and the mix is lwz 12%, addi 10%, bcx 8%, stw 7%, lfs 5%.
+`Tools/web/mkw_local.sh` documents the recipe: the A button every 1.5 s gets from the title screen
+into a Grand Prix race, `@save` writes a state there, and runs start from it
+(`DOLPHIN_STATE=/host/mkw_race.sav DOLPHIN_INPUT_SCRIPT=3000:X:600000 DOLPHIN_MEAN=240-310`).
+60 s runs repeat within 1%.
+
+### Memory: the cache is bounded now
+Private memory was 3.0 GB at 40k compiled blocks (1.3 GB with the Cached Interpreter). It follows
+the bytes of WebAssembly installed, about 12-15 bytes per byte (Liftoff code + TurboFan code +
+metadata; `--liftoff-only` and `--no-liftoff` each save ~0.7 GB, the warm-up nothing); an
+uncalled 800-5000 byte module alone is only ~5 KB. `JitWasm::Jit` clears the cache above 128 MiB
+of installed WebAssembly (`$DOLPHIN_JITWASM_CACHE_MB`): 2.4 GB in the same run, same speed. A
+40 MiB limit survives 81 clears (slowly), which exercises the clear path. The headless status line
+shows `installed N (M MiB)`.
+
+### Branch hints: +31% in the race
+Every memory access, FP operation and exit has a slow path that calls a helper and merges back.
+V8 laid the slow code out in line and, because of its call, spilled the values live across it on
+the fast path too. The functions now have a `metadata.code.branch_hint` section
+(`FunctionBody::IfLikely/IfUnlikely/Likely/Unlikely`) marking 40 tests. Slow paths are rare in
+fact: 0.9M helper reads/writes per ~2000M loads and stores.
+- Race: 162% -> 212%. Intro movie: unchanged (148 -> 151%), its loops had no slow paths that
+  mattered.
+- V8 13.6 (Node 24) needs `--experimental-wasm-branch-hinting`; `Tools/web/node-pre.js` sets it
+  with `v8.setFlagsFromString` before any module is compiled (`$DOLPHIN_NO_BRANCH_HINTS` leaves
+  it off). Chrome ships the feature from about 136/137, Firefox has an implementation, Safari
+  doesn't; engines without it ignore the section.
+- New code generator rule: every `If` whose direction is known gets a hint. An unhinted slow
+  path costs spills on the fast path.
+
+### Soak
+Nine minutes of wall time in races from the state (24 emulated minutes): 220-232%, private
+memory flat at 2.36-2.40 GB, 11k functions / 93 MiB installed, no errors.
+
+### Measured and rejected
+- Register transfer at function boundaries: 9.0 loads per entry and 6.9 stores per exit for 24
+  instructions. That is under 3% of the executed x86 instructions, so per-exit flush sets or
+  live-in loads aren't worth their dataflow analysis.
+- A MEM1 range check instead of the page table lookup saves 2 of ~14 instructions per access.
+- `--wasm-tiering-budget` 10x lower/100x lower/4x higher: 134%/122%/152% vs 162% (race). The
+  default is right. Region limits 512..4096: flat. No regions: 109% vs 162%. No SIMD: 158%.
+- TexDecoder_DecodeXFB + ReadTexels are 3-4% with the Null backend only.
+
+### Next
+1. FP register caching can be retried now that slow paths are deferred: the earlier attempts
+   lost to spills around merging calls. Entries are frequent (24 instructions), so load lazily
+   (first use in a block) and write through, rather than load at entry/flush at exit.
+2. Outside the JIT (now ~40% of the thread in a race): the generic vertex loader is ~10%.
+3. Regions with several entries (session 8's item 2) for memory.
