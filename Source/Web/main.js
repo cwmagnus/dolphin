@@ -159,7 +159,8 @@ async function importFromServer(name) {
 
 // ---- Display ---------------------------------------------------------------------------------
 
-const screenContext = ui.screen.getContext('bitmaprenderer');
+const screenContext = ui.screen.getContext(
+    'webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
 
 function updateDisplaySize() {
   const rect = ui.screen.getBoundingClientRect();
@@ -248,6 +249,76 @@ function onStopped(code) {
 // Helper worker for Module.dolphinJitWarmUp.
 let jitWarmUpWorker;
 
+// The newest frame from the rendering thread that hasn't been shown: { memory, pixels, width,
+// height }, RGBA in linear memory with the bottom row first (see dolphin_webgl_present in
+// library_dolphin.js). The pixels are only valid until the frame is acknowledged.
+let pendingFrame = null;
+let frameRequested = false;
+let screenState = null;
+
+// Sets up drawing a texture over the whole screen canvas.
+function initScreen() {
+  const gl = screenContext;
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    return shader;
+  };
+  const program = gl.createProgram();
+  // One triangle that covers the viewport. Texture row 0 is the bottom row, as in the pixels.
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+    out vec2 uv;
+    void main() {
+      uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
+      gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+    }`));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float;
+    uniform sampler2D frame;
+    in vec2 uv;
+    out vec4 color;
+    void main() { color = vec4(texture(frame, uv).rgb, 1.0); }`));
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return { width: 0, height: 0 };
+}
+ui.screen.addEventListener('webglcontextlost', (event) => {
+  event.preventDefault();
+  screenState = null;
+});
+
+function showPendingFrame() {
+  frameRequested = false;
+  const frame = pendingFrame;
+  pendingFrame = null;
+  if (!frame) return;
+  const gl = screenContext;
+  if (!ui.screen.hidden && gl && !gl.isContextLost()) {
+    screenState ??= initScreen();
+    const pixels =
+        new Uint8Array(frame.memory.buffer, frame.pixels, frame.width * frame.height * 4);
+    if (screenState.width !== frame.width || screenState.height !== frame.height) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, frame.width, frame.height, 0, gl.RGBA,
+                    gl.UNSIGNED_BYTE, pixels);
+      screenState.width = frame.width;
+      screenState.height = frame.height;
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, frame.width, frame.height, gl.RGBA,
+                       gl.UNSIGNED_BYTE, pixels);
+    }
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  // Lets the rendering thread send another frame.
+  Module._dolphin_web_frame_presented();
+}
+
 var Module = {
   // Debug switches for the C++ side, e.g. ?env=DOLPHIN_WEB_NO_DUAL_SOURCE=1 (read with getenv).
   preRun: [(module) => {
@@ -279,11 +350,15 @@ var Module = {
     jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
     jitWarmUpWorker.postMessage({ module, numFuncs, calls, memory });
   },
-  dolphinPresentFrame: (bitmap) => {
+  dolphinPresentFrame: (memory, pixels, width, height) => {
     presentedFrames++;
-    if (ui.screen.hidden) bitmap.close();
-    else screenContext.transferFromImageBitmap(bitmap);
-    Module._dolphin_web_frame_presented();
+    // Only the newest frame is kept, and it is drawn once per animation frame.
+    if (pendingFrame) Module._dolphin_web_frame_presented();
+    pendingFrame = { memory, pixels, width, height };
+    if (!frameRequested) {
+      frameRequested = true;
+      requestAnimationFrame(showPendingFrame);
+    }
   },
   dolphinCapture: (buffer, width, height) => {
     pendingCapture?.({ buffer, width, height });

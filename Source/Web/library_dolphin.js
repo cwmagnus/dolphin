@@ -97,8 +97,16 @@ addToLibrary({
       const desc = Object.getOwnPropertyDescriptor(proto, name);
       if (typeof desc.value !== 'function' || name === 'constructor') continue;
       const original = desc.value;
-      const entry = { calls: 0, ms: 0 };
+      const entry = { calls: 0, ms: 0, bytes: 0 };
       stats.set(name, entry);
+      // Storage a call allocates in the GPU process (approximate for textures: 4 bytes a texel).
+      const allocated =
+          name === 'bufferData' ? (args) => (typeof args[1] === 'number' ? args[1] : args[1]?.byteLength ?? 0) :
+          name === 'texStorage2D' || name === 'renderbufferStorage' ? (args) => 4 * args[args.length - 2] * args[args.length - 1] :
+          name === 'texStorage3D' ? (args) => 4 * args[3] * args[4] * args[5] :
+          name === 'texImage2D' ? (args) => (args.length >= 9 ? 4 * args[3] * args[4] : 0) :
+          name === 'renderbufferStorageMultisample' ? (args) => 4 * args[1] * args[3] * args[4] :
+          null;
       ctx[name] = function (...args) {
         const start = performance.now();
         try {
@@ -106,6 +114,7 @@ addToLibrary({
         } finally {
           entry.calls++;
           entry.ms += performance.now() - start;
+          if (allocated) entry.bytes += allocated(args);
         }
       };
     }
@@ -119,7 +128,12 @@ addToLibrary({
       const total = sorted.reduce((sum, [, e]) => sum + e.ms, 0);
       err(`[gl] ${(100 * total / elapsed).toFixed(0)}% of ${(elapsed / 1000).toFixed(1)}s in WebGL calls; top: ` +
           sorted.slice(0, 12).map(([n, e]) => `${n} ${e.calls}x ${e.ms.toFixed(0)}ms`).join(', '));
-      for (const [, e] of stats) { e.calls = 0; e.ms = 0; }
+      // What is created, deleted and allocated: a leak in the GPU process shows here.
+      err('[gl] objects: ' + [...stats]
+          .filter(([n, e]) => e.calls && (/^(create|delete)/.test(n) || e.bytes))
+          .map(([n, e]) => `${n} ${e.calls}x` + (e.bytes ? ` ${(e.bytes / 1048576).toFixed(1)} MiB` : ''))
+          .join(', '));
+      for (const [, e] of stats) { e.calls = 0; e.ms = 0; e.bytes = 0; }
     };
     // Report from a cheap, frequent call (the thread never returns to its event loop).
     const drawElements = ctx.drawElements;
@@ -141,23 +155,25 @@ addToLibrary({
     }
   },
 
-  dolphin_webgl_present__deps: ['$GL', '$CMD_CALL_HANDLER', 'dolphin_web_frame_presented'],
-  dolphin_webgl_present: (id) => {
-    const info = GL.offscreenCanvases?.[UTF8ToString(id)];
-    if (!info) {
-      _dolphin_web_frame_presented();
-      return;
-    }
-    // Takes the drawing buffer (like a swap); the next frame starts from a cleared buffer.
-    const bitmap = info.offscreenCanvas.transferToImageBitmap();
+  // Sends a finished frame to the page's Module.dolphinPresentFrame(memory, pixels, width, height):
+  // RGBA pixels in linear memory, bottom row first, which stay valid until the page has called
+  // dolphin_web_frame_presented for this frame.
+  //
+  // The pixels are read back (by the caller) because the alternatives need the rendering thread
+  // to return to its event loop, which it never does: a canvas transferred from the page only
+  // shows a frame at the end of a task, and the images made by transferToImageBitmap() (or
+  // new VideoFrame(canvas)) are only freed in the browser's GPU process by a task on the thread
+  // that made them. Those leaked a frame's worth of GPU memory per frame (about 300 MB a second
+  // at full speed) until Chrome lost the context and the tab crashed.
+  dolphin_webgl_present__deps: ['$CMD_CALL_HANDLER', 'dolphin_web_frame_presented'],
+  dolphin_webgl_present: (pixels, width, height) => {
     if (ENVIRONMENT_IS_PTHREAD) {
-      // Runs Module.dolphinPresentFrame(bitmap) on the page's main thread.
-      postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinPresentFrame', args: [bitmap] },
-                  [bitmap]);
+      // Runs the handler on the page's main thread. Memory is shared, not copied.
+      postMessage({ cmd: CMD_CALL_HANDLER, handler: 'dolphinPresentFrame',
+                    args: [wasmMemory, pixels, width, height] });
     } else if (Module['dolphinPresentFrame']) {
-      Module['dolphinPresentFrame'](bitmap);
+      Module['dolphinPresentFrame'](wasmMemory, pixels, width, height);
     } else {
-      bitmap.close();
       _dolphin_web_frame_presented();
     }
   },

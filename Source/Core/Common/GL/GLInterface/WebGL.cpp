@@ -4,6 +4,7 @@
 #include "Common/GL/GLInterface/WebGL.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -23,7 +24,7 @@ extern "C" {
 void dolphin_webgl_create_canvas(const char* id, int width, int height);
 void dolphin_webgl_destroy_canvas(const char* id);
 void dolphin_webgl_resize_canvas(const char* id, int width, int height);
-void dolphin_webgl_present(const char* id);
+void dolphin_webgl_present(const u8* pixels, int width, int height);
 void dolphin_webgl_capture(const u8* pixels, int width, int height);
 void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context);
 }
@@ -35,7 +36,8 @@ std::atomic<u32> s_display_width{640};
 std::atomic<u32> s_display_height{480};
 
 // Frames sent to the page that it hasn't drawn yet. Frames are dropped rather than queued when the
-// page falls behind, so the rendering thread never builds up a backlog of ImageBitmaps.
+// page falls behind. The page draws once per animation frame, so this also limits the readbacks
+// (see dolphin_webgl_present) to the display's refresh rate, and to none in a background tab.
 std::atomic<int> s_frames_in_flight{0};
 constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
@@ -213,7 +215,24 @@ void GLContextWebGL::Swap()
     return;
 
   s_frames_in_flight.fetch_add(1);
-  dolphin_webgl_present(m_canvas_id.c_str());
+  GLint read_framebuffer = 0, pack_buffer = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
+  glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  // Two buffers in turn: with fewer than MAX_FRAMES_IN_FLIGHT frames out, the page can only
+  // still be reading the one written last.
+  static std::array<std::vector<u8>, MAX_FRAMES_IN_FLIGHT> s_frames;
+  static size_t s_next_frame = 0;
+  std::vector<u8>& frame = s_frames[s_next_frame];
+  s_next_frame = (s_next_frame + 1) % s_frames.size();
+  frame.resize(size_t{m_backbuffer_width} * m_backbuffer_height * 4);
+  glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
+               frame.data());
+  dolphin_webgl_present(frame.data(), static_cast<int>(m_backbuffer_width),
+                        static_cast<int>(m_backbuffer_height));
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
 }
 
 void GLContextWebGL::SwapInterval(int interval)

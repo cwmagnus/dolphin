@@ -558,3 +558,38 @@ share to 10%, and the speed doesn't change (278.8% vs 280.3%, three pairs). Not 
 The selftest now fails when a module doesn't compile ("failed to install block" in a log).
 Such a block runs in the Interpreter and gets the right checksum: a code generation bug that
 made 40 of 56 runs fall back passed before.
+
+## Session 11 (2026-12-11) -- the browser: frame presentation leaked GPU memory
+
+First runs of the full game in a real browser (Chrome 158, WebGL, dual core, the race save
+state, unthrottled: 155-168 FPS, 260-280%, the same as Node). The tab crashed after 200-250
+seconds, every time.
+
+### Cause
+The rendering thread took each frame with `OffscreenCanvas.transferToImageBitmap()` and posted
+the bitmap to the page. Chrome only frees such an image in its GPU process from a task on the
+thread that made it, and the rendering thread never returns to its event loop. So every frame
+stayed allocated: the GPU process grew by 290 MB a second (1.8 MB a frame), reached 53 GB of
+commit after three minutes, failed to create a shared image, the context was lost, and the
+renderer crashed in the worker (a null dereference inside Chrome).
+
+Ruled out on the way:
+- What the page does with the bitmap (close() at once, or one per animation frame): same growth.
+- `new VideoFrame(canvas)` instead of the bitmap: same growth.
+- The stream buffers (800k `bufferData` calls and 3 GB of orphaned storage per 5 seconds):
+  no growth with the transfer removed. `bufferSubData` into small buffers is the same speed,
+  into the full-size buffers 2 FPS, appending into 1 MiB buffers 70 FPS. `bufferData` stays.
+
+### Fix
+`glReadPixels` of the finished frame into one of two buffers in linear memory, which the page
+draws with a WebGL texture on the visible canvas (it reads the shared memory directly). The
+page acknowledges a frame when it has drawn it in an animation frame, and the thread reads
+back only while fewer than two are unacknowledged: at most one readback per display refresh
+(0.8 ms each at 740x555), none in a background tab.
+
+Nine minutes of the race at full speed (73k frames shown, 255-280%): GPU process flat at
+235 MB, renderer flat at 1.76 GB. A new ArrayBuffer per frame, transferred to the page, also
+worked, but the renderer's memory then swung between 1.8 and 3.4 GB with the garbage.
+
+`$DOLPHIN_WEB_GL_PROFILE` now also lists the objects created and deleted and the bytes
+allocated per interval.
