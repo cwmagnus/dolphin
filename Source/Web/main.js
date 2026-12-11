@@ -118,14 +118,17 @@ async function refreshLibrary() {
 }
 
 // `file` is a File, or anything with name, size and stream() (see importFromServer).
+// Resolves to whether the game was imported.
 async function importGame(file) {
+  let imported = false;
+  let dir = null;
   ui.importButton.disabled = true;
   ui.progress.hidden = false;
   ui.progress.value = 0;
   ui.progress.max = file.size;
   setStatus(`Importing ${file.name}…`);
   try {
-    const dir = await gamesDirectory();
+    dir = await gamesDirectory();
     const handle = await dir.getFileHandle(file.name, { create: true });
     const writable = await handle.createWritable();
     let copied = 0;
@@ -140,13 +143,18 @@ async function importGame(file) {
     selectedGame = file.name;
     setStatus(`Imported ${file.name}.`);
     log(`Imported ${file.name} (${formatSize(file.size)})`);
+    imported = true;
   } catch (e) {
     setStatus('Import failed.');
     log(`Import failed: ${e}`, true);
+    // A failed write leaves what was there before, which is an empty file for a new game.
+    const left = await dir?.getFileHandle(file.name).then((h) => h.getFile(), () => null);
+    if (left?.size === 0) await dir.removeEntry(file.name).catch(() => {});
   } finally {
     ui.progress.hidden = true;
     await refreshLibrary();
   }
+  return imported;
 }
 
 // Copies a game the development server offers at library/<name> (serve.py --library DIR).
@@ -154,7 +162,8 @@ async function importFromServer(name) {
   const response = await fetch(`library/${encodeURIComponent(name)}`);
   if (!response.ok) throw new Error(`library/${name}: ${response.status}`);
   const size = Number(response.headers.get('Content-Length'));
-  await importGame({ name, size, stream: () => response.body });
+  if (!await importGame({ name, size, stream: () => response.body }))
+    throw new Error(`${name} could not be imported (see the log).`);
 }
 
 // ---- Display ---------------------------------------------------------------------------------
