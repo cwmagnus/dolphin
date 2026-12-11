@@ -119,7 +119,7 @@ if(EMSCRIPTEN)
       -sENVIRONMENT=web,worker
       # The page calls callMain() once a game has been chosen, and these (Source/Web/main.js).
       -sINVOKE_RUN=0
-      -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_request_capture,_dolphin_web_save_state
+      -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_request_capture,_dolphin_web_save_state,_dolphin_web_set_speed_limit
       # WasmFS, for its OPFS backend (persistent games and user data, usable from pthreads).
       -sWASMFS
       # Lets emscripten_webgl_create_context find the OffscreenCanvas created on the render

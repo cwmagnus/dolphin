@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), threading: $('threading'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), speedLimit: $('speedLimit'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -200,6 +200,15 @@ function threadingKey() {
 }
 $('threading').addEventListener('change', (e) => localStorage.setItem(threadingKey(), e.target.value));
 
+// "Cap frame rate": the game's own speed, or as fast as it goes. Remembered, and applied at once
+// to a running game.
+const SPEED_LIMIT_KEY = 'dolphin.speedLimit';
+ui.speedLimit.checked = localStorage.getItem(SPEED_LIMIT_KEY) !== 'off';
+ui.speedLimit.addEventListener('change', () => {
+  localStorage.setItem(SPEED_LIMIT_KEY, ui.speedLimit.checked ? 'on' : 'off');
+  if (running) Module._dolphin_web_set_speed_limit(ui.speedLimit.checked ? 1 : 0);
+});
+
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
 function boot(state = null) {
   if (!selectedGame || running) return;
@@ -224,6 +233,7 @@ function boot(state = null) {
       dual: ['--config', 'Dolphin.Core.CPUThread=True'],
       single: ['--config', 'Dolphin.Core.CPUThread=False'],
     }[ui.threading.value] ?? [],
+    ...(ui.speedLimit.checked ? [] : ['--config', 'Dolphin.Core.EmulationSpeed=0']),
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
@@ -632,6 +642,12 @@ const remoteCommands = {
       else location.search = query;
     }, 500);
     return 'reloading';
+  },
+  // Sets "Cap frame rate", like clicking it.
+  async speedLimit({ on }) {
+    ui.speedLimit.checked = !!on;
+    ui.speedLimit.dispatchEvent(new Event('change'));
+    return ui.speedLimit.checked;
   },
   async press({ key, ms = 150 }) {
     await window.dolphinPress(key, ms);

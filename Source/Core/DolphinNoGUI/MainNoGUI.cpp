@@ -27,6 +27,7 @@
 #include "Common/ScopeGuard.h"
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/Host.h"
@@ -395,6 +396,14 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
     File::CreateFullPath(path);
     State::SaveAs(system, path);
   });
+}
+
+// Whether emulation is held to the game's own speed (50 or 60 frames per second) or runs as fast
+// as it can. Called by the page (the "Cap frame rate" setting in Source/Web/main.js), also while
+// a game runs.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_set_speed_limit(int limited)
+{
+  Config::SetCurrent(Config::MAIN_EMULATION_SPEED, limited ? 1.0f : 0.0f);
 }
 }
 #endif
