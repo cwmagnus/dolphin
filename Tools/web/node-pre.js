@@ -9,7 +9,8 @@
 // GameCube controller mapping uses: X = A, Z = B, Return = Start, Up/Down/Left/Right = stick...).
 // It's a comma-separated list of `time_ms:key[:hold_ms]`, times counted from startup, e.g.
 // `8000:Return,12000:X,13000:Up:2000`. Hold time defaults to 150 ms. `time_ms:@save:/path.sav`
-// saves a state instead, e.g. `90000:@save:/host2/after-intro.sav`.
+// saves a state instead, e.g. `90000:@save:/host2/after-intro.sav`, and `time_ms:@exit` ends the
+// run (so that --cpu-prof writes its profiles).
 
 // The JIT marks its slow paths with branch hints (the "metadata.code.branch_hint" section, see
 // WasmModuleBuilder.h), which V8 only reads with this flag where the feature hasn't shipped: it's
@@ -88,6 +89,10 @@ Module['preRun'].push(function () {
   for (const entry of script.split(',')) {
     const [time, key, hold] = entry.trim().split(':');
     if (!key) continue;
+    if (key === '@exit') {
+      setTimeout(() => process.exit(0), Number(time));
+      continue;
+    }
     if (key === '@save') {
       setTimeout(() => {
         Module['ccall']('dolphin_web_save_state', null, ['string'], [hold]);
