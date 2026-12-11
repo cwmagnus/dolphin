@@ -1,13 +1,16 @@
 #!/bin/bash
 # Test harness for the WebAssembly port: CPU core correctness and benchmarks.
 #
-# Usage: Tools/web/run_tests.sh [--selftest | --bench | --all]
+# Usage: Tools/web/run_tests.sh [--selftest | --bench | --game [SECONDS] | --all]
 #
 # --selftest  Builds eight random-instruction DOLs (Tools/web/make-test-dol.py) and runs each on
 #             the interpreter (CPUCore 0), CachedInterpreter (5), JitWasm (6) and JitWasm without
 #             regions, comparing the register/buffer checksum against selftest_expected.txt.
 # --bench     Runs the two CPU benchmarks (tight loop, and the same split into short blocks) on
 #             each CPU core with the speed cap disabled, and prints median emulation speed.
+# --game      Boots a real game image headlessly on JitWasm and the Cached Interpreter and reports
+#             emulation speed and errors - a stability/perf smoke test. The image comes from
+#             DOLPHIN_GAME or $DOLPHIN_TEST_DIR/mkwii-usa.rvz; SECONDS defaults to 120.
 #
 # Environment overrides:
 #   DOLPHIN_WASM_BUILD     build directory containing dolphin-emu-nogui.js
@@ -19,6 +22,8 @@
 #                          front, so too many at once can exhaust the machine's commit charge and
 #                          fail startup with "WebAssembly.Memory(): could not allocate memory".
 #   DOLPHIN_TEST_TIMEOUT   per-run timeout in seconds (default: 15 selftest, 30 bench)
+#   DOLPHIN_GAME           game image for --game (default: $DOLPHIN_TEST_DIR/mkwii-usa.rvz)
+#   DOLPHIN_GAME_TIME      default --game duration in seconds (default: 120)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -175,9 +180,42 @@ process.stdout.write(out);
 EOF
 }
 
+# Boots a game image on JitWasm and the CI, and reports speed, JIT stats and any errors. This is
+# the closest headless gets to a real-game smoke test: it catches crashes, illegal-opcode loops
+# and big speed regressions, but not rendering or input problems.
+do_game() {
+  local secs=${1:-${DOLPHIN_GAME_TIME:-120}}
+  local game=${DOLPHIN_GAME:-$WORK/mkwii-usa.rvz}
+  [ -f "$game" ] || die "game image not found: $game (set DOLPHIN_GAME)"
+  local tmo=$((secs + 45))
+  run game_jitwasm "/host/$(basename "$game")" 6 "$tmo" & throttle
+  run game_ci      "/host/$(basename "$game")" 5 "$tmo" & throttle
+  wait
+  "$DOLPHIN_NODE_WIN" - "$(wpath "$WORK")" <<'EOF'
+const fs = require('fs'), path = require('path');
+const dir = process.argv[2];
+let out = '';
+for (const label of ['game_jitwasm', 'game_ci']) {
+  const log = fs.readFileSync(path.join(dir, label + '.log'), 'latin1');
+  const sp = [...log.matchAll(/speed (\d+)%/g)].map(m => +m[1]);
+  const jit = [...log.matchAll(/compiled (\d+)\s+cache clears (\d+)\s+yields (\d+)\s+skips (\d+)/g)].pop();
+  const bad = log.split('\n').filter(l => /error|fail|panic|assert|invalid|unexpected/i.test(l));
+  const tail = sp.slice(-60).sort((a, b) => a - b);
+  out += `${label.padEnd(14)} median ${String(tail[tail.length >> 1] ?? 0).padStart(5)}%`
+       + `  peak ${String(sp.length ? Math.max(...sp) : 0).padStart(5)}%`
+       + (jit ? `  (blocks ${jit[1]}, clears ${jit[2]}, yields ${jit[3]}, skips ${jit[4]})` : '')
+       + `  errors ${bad.length}\n`;
+  for (const l of bad.slice(0, 5)) out += `    ${l}\n`;
+}
+fs.writeFileSync(path.join(dir, 'game_results.txt'), out);
+process.stdout.write(out);
+EOF
+}
+
 case $MODE in
   --selftest) do_selftest ;;
   --bench)    do_bench ;;
+  --game)     do_game "${2:-}" ;;
   --all)      do_selftest && do_bench ;;
-  *) die "unknown mode '$MODE' (use --selftest, --bench or --all)" ;;
+  *) die "unknown mode '$MODE' (use --selftest, --bench, --game or --all)" ;;
 esac
