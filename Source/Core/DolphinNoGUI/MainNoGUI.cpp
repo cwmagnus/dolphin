@@ -293,6 +293,11 @@ int main(const int argc, char* argv[])
   const WindowSystemInfo wsi = s_platform->GetWindowSystemInfo();
 
   UICommon::SetUserDirectory(user_directory);
+#ifdef __EMSCRIPTEN__
+  // The browser's user directory starts empty, and some of Dolphin's files are only written into
+  // folders that exist (the shader cache's pipeline list in Cache, for one).
+  UICommon::CreateDirectories();
+#endif
   UICommon::Init();
   UICommon::InitControllers(wsi);
 

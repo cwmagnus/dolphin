@@ -4,25 +4,20 @@ Open work on the WebAssembly port, most useful first. Measurements are Mario Kar
 freshly started Chrome unless it says otherwise. The JIT's background is in
 `Source/Core/Core/PowerPC/JitWasm/WASM_BATCHING_DESIGN.md`.
 
-## 1. The shader pipeline cache is never saved
+## 1. Shaders compile all at once at boot
 
-A boot reads 0 pipeline UIDs from `User/Cache/<game id>.uidcache`
-(`ShaderCache::LoadPipelineUIDCache`), on every run. So every pipeline is compiled when the game
-first draws with it: about 120 shaders in the first seconds of a race loaded from a save state,
-110 - 335 ms per pause, the largest pauses left there.
+Fixed: the pipeline list (`User/Cache/<game id>.uidcache`) was never written, because the browser's
+user directory had no `Cache` folder (DolphinNoGUI didn't create the user folders). Now every
+boot after the first compiles the known pipelines before the game starts, and a race loaded from
+a save state has 7 shaders compiled in its pauses instead of about 120. But the first frame then
+takes 800 ms for 190 pipelines, one after another. WebGL's KHR_parallel_shader_compile would let
+the browser compile them at the same time: start every compile and link, then ask for the
+results.
 
-Likely cause, not confirmed: `AppendGXPipelineUID` writes through a buffered `IOFile` that is
-only flushed when the file is closed, and the page is closed or reloaded without Dolphin
-shutting down. To check: whether the file exists in OPFS and how big it is after a session;
-flush after each append on web.
+Tried and dropped: not asking for each shader's compile result while the game runs. The pauses
+got longer (233 - 285 ms of shader time in pauses against 157 - 177 ms).
 
-When it is saved, a boot compiles every known pipeline before the game starts
-(`CompileMissingPipelines`, synchronously: the backend has no background compiling). That moves
-the pauses to the start; see whether the start then needs a progress display.
-
-Tried and dropped: not asking for each shader's compile result (so that a pipeline's shaders
-compile at the same time in the browser's GPU process). The pauses got longer, 233 - 285 ms of
-shader time in pauses against 157 - 177 ms.
+Ubershaders (Graphics.Settings.ShaderCompilationMode=1) draw nothing at all on WebGL.
 
 ## 2. The pause when a save state is loaded
 
@@ -45,6 +40,12 @@ region of one function of 80 - 200 KiB. To try: a cap on a region's size. The ot
 modules, 60 - 120 ms) are not explained.
 
 ## 5. Smaller things
+
+- The minimap's track outline is missing in a race loaded from `mkw_race.sav`: the state was made
+  by the Node build, which draws nothing, and the outline is a copy of the screen made once when
+  the race starts. In a race started in the browser it is there. A state saved in the browser
+  has the same problem while EFB copies go to textures only (the default): the copy isn't in
+  the emulated memory that a state saves.
 
 - The cold boot's remaining real pause (about 155 ms, 1650 blocks in one frame when the game
   loads its main code).

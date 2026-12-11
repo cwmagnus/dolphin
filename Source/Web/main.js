@@ -603,12 +603,13 @@ const remoteCommands = {
     await copyServerStateToStorage(name);
     return 'copied';
   },
-  async boot({ game, state, threading }) {
+  async boot({ game, state, threading, backend }) {
     while (!runtimeReady) await new Promise((r) => setTimeout(r, 200));
     selectedGame = game;
     await refreshLibrary();
     if (selectedGame !== game) throw new Error(`${game} is not in the library.`);
     if (threading !== undefined) ui.threading.value = threading;
+    if (backend !== undefined) ui.backend.value = backend;
     boot(state ?? null);
     return 'started';
   },

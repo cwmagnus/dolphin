@@ -897,6 +897,10 @@ void ShaderCache::AppendGXPipelineUID(const GXPipelineUid& config)
     WARN_LOG_FMT(VIDEO, "Writing pipeline UID to cache failed, closing file.");
     m_gx_pipeline_uid_cache_file.Close();
   }
+#ifdef __EMSCRIPTEN__
+  // A browser tab is usually closed or reloaded without Dolphin shutting down.
+  m_gx_pipeline_uid_cache_file.Flush();
+#endif
 }
 
 void ShaderCache::QueueVertexShaderCompile(const VertexShaderUid& uid, u32 priority)
