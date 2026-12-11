@@ -75,6 +75,7 @@ make_dols() {
     done
     [ -f bench.dol ]        || "$PY" "$HERE/make-test-dol.py" --bench bench.dol || exit 1
     [ -f bench_blocks.dol ] || "$PY" "$HERE/make-test-dol.py" --bench-blocks bench_blocks.dol || exit 1
+    [ -f bench_fp.dol ]     || "$PY" "$HERE/make-test-dol.py" --bench-fp bench_fp.dol || exit 1
   ) || die "make-test-dol.py failed (see above)"
 }
 
@@ -140,6 +141,9 @@ do_bench() {
   run blocks_ci            /host/bench_blocks.dol 5 "$tmo" & throttle
   run blocks_jitwasm       /host/bench_blocks.dol 6 "$tmo" & throttle
   run blocks_jitwasm_noreg /host/bench_blocks.dol 6 "$tmo" DOLPHIN_JITWASM_NO_REGIONS=1 & throttle
+  run fp_ci                /host/bench_fp.dol      5 "$tmo" & throttle
+  run fp_jitwasm           /host/bench_fp.dol      6 "$tmo" & throttle
+  run fp_jitwasm_noreg     /host/bench_fp.dol      6 "$tmo" DOLPHIN_JITWASM_NO_REGIONS=1 & throttle
   wait
   # speed = % of real GameCube speed (EmulationSpeed=0 disables the 100% cap);
   # median of the last 10 status lines, plus peak and blocks compiled.
@@ -147,7 +151,8 @@ do_bench() {
 const fs = require('fs'), path = require('path');
 const dir = process.argv[2];
 const labels = ['bench_ci', 'bench_jitwasm', 'bench_jitwasm_noreg',
-                'blocks_ci', 'blocks_jitwasm', 'blocks_jitwasm_noreg'];
+                'blocks_ci', 'blocks_jitwasm', 'blocks_jitwasm_noreg',
+                'fp_ci', 'fp_jitwasm', 'fp_jitwasm_noreg'];
 const rows = [];
 for (const label of labels) {
   const log = fs.readFileSync(path.join(dir, label + '.log'), 'latin1');

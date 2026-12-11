@@ -13,12 +13,15 @@ copy), to test video backends. See gx_command_list().
 
 --bench program: CPU benchmark loop (see bench_program()); compare emulation speed.
 --bench-blocks: the same loop split into short blocks (see bench_blocks_program()).
+--bench-fp: FP benchmark loop (see bench_fp_program()); buffer loads/stores plus add/sub/mul/fma
+chains, the shape of real game FP code (e.g. vertex transforms).
 
 --selftest[=SEED] program: random integer instruction sequence that dumps the registers and sets
 a done flag (see selftest_program()). The headless build prints a checksum when it finishes;
 compare it across CPU cores (-C Dolphin.Core.CPUCore=0/5/6).
 
-Usage: make-test-dol.py [--video | --gx | --bench | --bench-blocks | --selftest[=SEED]] out.dol
+Usage: make-test-dol.py [--video | --gx | --bench | --bench-blocks | --bench-fp | --selftest[=SEED]]
+  out.dol
 """
 
 import struct
@@ -825,6 +828,44 @@ def bench_program():
     return a.assemble()
 
 
+def bench_fp_program():
+    """FP benchmark: mixes a 64 KiB buffer forever with FP loads/stores and a chain of
+    single-precision adds, subtracts, multiplies and fused multiply-adds - the shape of real game
+    FP code (vertex transforms, physics). Use the emulation speed to compare CPU cores."""
+    a = Asm()
+    # Encodings verified against Interpreter_Tables.cpp s_table59 (59/21 fadds, 59/20 fsubs,
+    # 59/25 fmuls, 59/29 fmadds) and the D-form lfs=48/stfs=52 the selftest uses.
+    def fload(fr, ra, d):
+        a.words.append((48 << 26) | (fr << 21) | (ra << 16) | d)
+
+    def fstore(fr, ra, d):
+        a.words.append((52 << 26) | (fr << 21) | (ra << 16) | d)
+
+    def fa(op, xo, frt, fra, frb, frc=0):
+        a.words.append(
+            (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1))
+
+    a.load32(3, 0x80100000)  # buffer
+    a.label("outer")
+    a.li(9, 5000)  # iterations of 12 bytes = 58.6 KiB of the 64 KiB buffer
+    a.mtctr(9)
+    a.addi(5, 3, 0)
+    a.label("inner")
+    fload(1, 5, 0)
+    fload(2, 5, 4)
+    fload(3, 5, 8)
+    fa(59, 21, 9, 9, 1)        # fadds f9, f9, f1
+    fa(59, 20, 10, 10, 2)      # fsubs f10, f10, f2
+    fa(59, 29, 11, 1, 3, 11)   # fmadds f11, f1, f3, f11
+    fa(59, 25, 12, 2, 3)       # fmuls f12, f2, f3
+    fa(59, 21, 13, 13, 12)     # fadds f13, f13, f12
+    fstore(9, 5, 0)
+    a.addi(5, 5, 12)
+    a.bdnz("inner")
+    a.b("outer")
+    return a.assemble()
+
+
 def bench_blocks_program():
     """Like bench_program, but the loop body is split into short blocks by unconditional branches
     (11 instructions plus 4 branches in 5 blocks), to measure the cost of going from block to
@@ -918,7 +959,7 @@ def main() -> None:
     mode = "cpu"
     seed = 1
     for arg in list(args):
-        if arg in ("--video", "--gx", "--bench", "--bench-blocks"):
+        if arg in ("--video", "--gx", "--bench", "--bench-blocks", "--bench-fp"):
             mode = arg[2:]
             args.remove(arg)
         elif arg.startswith("--selftest"):
@@ -937,6 +978,8 @@ def main() -> None:
         code = bench_program()
     elif mode == "bench-blocks":
         code = bench_blocks_program()
+    elif mode == "bench-fp":
+        code = bench_fp_program()
     elif mode == "selftest":
         code = selftest_program(seed, 600)
     else:
