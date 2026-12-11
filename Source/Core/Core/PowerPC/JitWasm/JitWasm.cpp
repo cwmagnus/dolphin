@@ -355,6 +355,14 @@ bool InlineQuantization()
   return enabled;
 }
 
+// $DOLPHIN_JITWASM_NO_SIMD: do paired single arithmetic a lane at a time instead of on v128
+// values (see BlockCompiler::EmitPairedArithmeticSimd), to measure the difference.
+bool UseSimd()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_SIMD") == nullptr;
+  return enabled;
+}
+
 bool BatchRegionsAllowed()
 {
   static const bool allowed = std::getenv("DOLPHIN_JITWASM_BATCH_REGIONS") != nullptr;
@@ -650,6 +658,10 @@ public:
     cr = f.AddLocal(ValType::I64);
     bits0 = f.AddLocal(ValType::I64);
     bits1 = f.AddLocal(ValType::I64);
+    va = f.AddLocal(ValType::V128);
+    vb = f.AddLocal(ValType::V128);
+    vc = f.AddLocal(ValType::V128);
+    vr = f.AddLocal(ValType::V128);
     fa = f.AddLocal(ValType::F64);
     fb = f.AddLocal(ValType::F64);
     fr0 = f.AddLocal(ValType::F64);
@@ -2605,7 +2617,27 @@ public:
   // psq_l and psq_st with an integer type: the conversion is in HelperQuantizeStore and
   // HelperDequantizeLoad, which get a host pointer to RAM (or the gather pipe). Invalid types,
   // other addresses and paired singles being off go to the Interpreter.
-  void EmitQuantizedLoadStore(const PPCAnalyst::CodeOp& op, bool store, bool update)
+  enum class QuantizedMode
+  {
+    // Inline for the GQR's current type and scale, the helpers for others, else the Interpreter.
+    All,
+    // Only the inline conversion: leaves the enclosing block if it applies, and goes on after
+    // the emitted code if not.
+    InlineOnly,
+    // Like All without the inline conversion.
+    Helpers,
+  };
+  // The type and scale the GQR has now for a psq_l / psq_st, if they're worth inlining.
+  std::optional<u32> SpeculatedQuantization(UGeckoInstruction inst, bool store) const
+  {
+    const u32 gqr_now = (ppc.spr[SPR_GQR0 + inst.I] >> (store ? 0 : 16)) & 0x3F07;
+    if ((gqr_now & 4) == 0 || !InlineQuantization())
+      return std::nullopt;
+    return gqr_now;
+  }
+
+  void EmitQuantizedLoadStore(const PPCAnalyst::CodeOp& op, bool store, bool update,
+                              QuantizedMode mode = QuantizedMode::All)
   {
     const UGeckoInstruction inst = op.inst;
     const u32 type_shift = store ? 0 : 16;
@@ -2621,7 +2653,9 @@ public:
     // The GQR rarely changes once a game has set it up, so the conversion is inlined for the type
     // and scale it has now, behind a check that it still has them. The helper covers the rest.
     const u32 gqr_now = (ppc.spr[SPR_GQR0 + inst.I] >> type_shift) & 0x3F07;
-    const bool speculate = (gqr_now & 4) != 0 && InlineQuantization();
+    const bool speculate =
+        mode != QuantizedMode::Helpers && SpeculatedQuantization(inst, store).has_value();
+    const bool inline_only = mode == QuantizedMode::InlineOnly;
     const u32 quantize_type = gqr_now & 7;
     const u32 scale = gqr_now >> 8;
     const bool wide = quantize_type == QUANTIZE_U16 || quantize_type == QUANTIZE_S16;
@@ -2713,6 +2747,17 @@ public:
     // The access at local a, inline if the GQR is as expected. A store leaves the number of bytes
     // written in local b.
     const auto emit_access = [&] {
+      if (inline_only)
+      {
+        // The GQR was checked up front.
+        emit_inline();
+        if (store)
+        {
+          f.I32Const(lanes * (wide ? 2 : 1));
+          f.LocalSet(b);
+        }
+        return;
+      }
       if (speculate)
       {
         f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
@@ -2745,14 +2790,28 @@ public:
         f.End();
     };
 
-    f.Block();
-    // HID2[LSQE], a type of 4 or more, and no page crossing.
+    if (!inline_only)
+      f.Block();
+    // HID2[LSQE], a type of 4 or more (the expected type and scale for InlineOnly), and no page
+    // crossing.
     f.LoadAbs32(&ppc.spr[SPR_HID2]);
     f.I32Const(31);
     f.Emit(Op::I32ShrU);
     f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
-    f.I32Const(type_shift + 2);
-    f.Emit(Op::I32ShrU);
+    if (inline_only)
+    {
+      f.I32Const(type_shift);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(0x3F07);
+      f.Emit(Op::I32And);
+      f.I32Const(gqr_now);
+      f.Emit(Op::I32Eq);
+    }
+    else
+    {
+      f.I32Const(type_shift + 2);
+      f.Emit(Op::I32ShrU);
+    }
     f.Emit(Op::I32And);
     f.If();
     {
@@ -2800,6 +2859,8 @@ public:
       f.End();
     }
     f.End();
+    if (inline_only)
+      return;
     if (batching)
       MarkBlockSlow();
     else
@@ -2897,6 +2958,14 @@ public:
     const UGeckoInstruction inst = op.inst;
     const bool single = inst.W != 0;
     const u32 fr = inst.RS;
+    // With a GQR that has an integer type now, try that first: the float case below starts with
+    // a check that would fail every time.
+    const bool quantized_first = SpeculatedQuantization(inst, store).has_value();
+    if (quantized_first)
+    {
+      f.Block();
+      EmitQuantizedLoadStore(op, store, update, QuantizedMode::InlineOnly);
+    }
     FPMemoryAccess(
         op, single ? 4 : 8, [&] { PushFloatQuantization(inst.I, store ? 0 : 16); },
         [&] {
@@ -2934,7 +3003,12 @@ public:
           if (update)
             StoreGprFromLocal(inst.RA, ea);
         },
-        store, [&] { EmitQuantizedLoadStore(op, store, update); });
+        store, [&] {
+          EmitQuantizedLoadStore(op, store, update,
+                                 quantized_first ? QuantizedMode::Helpers : QuantizedMode::All);
+        });
+    if (quantized_first)
+      f.End();
   }
 
   // Scalar arithmetic: fadd(s), fsub(s), fmul(s), fdiv(s).
@@ -2968,6 +3042,11 @@ public:
   void EmitPairedArithmetic(const PPCAnalyst::CodeOp& op, FPArith arith, int c_lane)
   {
     const UGeckoInstruction inst = op.inst;
+    if (UseSimd())
+    {
+      EmitPairedArithmeticSimd(op, arith, c_lane);
+      return;
+    }
     const u32 b_reg = arith == FPArith::Mul ? inst.FC : inst.FB;
     for (u32 lane = 0; lane < 2; lane++)
     {
@@ -2986,6 +3065,210 @@ public:
     FastOrInterpreter(op, [&] {
       StorePS(inst.FD, 0, fr0);
       StorePS(inst.FD, 1, fr1);
+    });
+  }
+
+  // The same on both halves at once, as v128 values (a register's halves are adjacent in
+  // PowerPCState). The conditions for the Interpreter are per lane like the scalar ones, written
+  // as masks of the lanes that are fine: all_true of them is the fast path.
+  enum Simd : u32
+  {
+    V128Load = 0x00,
+    V128Store = 0x0B,
+    V128Const = 0x0C,
+    F64x2Splat = 0x14,
+    F64x2Eq = 0x47,
+    F64x2Ne = 0x48,
+    F64x2Ge = 0x4C,
+    V128And = 0x4E,
+    V128AndNot = 0x4F,
+    V128Or = 0x50,
+    F32x4DemoteF64x2Zero = 0x5E,
+    F64x2PromoteLowF32x4 = 0x5F,
+    I64x2AllTrue = 0xC3,
+    I64x2Add = 0xCE,
+    I64x2Eq = 0xD6,
+    F64x2Abs = 0xEC,
+    F64x2Neg = 0xED,
+    F64x2Add = 0xF0,
+    F64x2Sub = 0xF1,
+    F64x2Mul = 0xF2,
+    F64x2Div = 0xF3,
+  };
+  void EmitSimd(Simd op)
+  {
+    f.Emit(0xFD);
+    f.EmitU32(op);
+  }
+  // Pushes a v128 with both lanes set to `bits`.
+  void SimdConst(u64 bits)
+  {
+    EmitSimd(V128Const);
+    for (u32 i = 0; i < 16; i++)
+      f.Emit(static_cast<u8>(bits >> (8 * (i % 8))));
+  }
+  // Pushes a register as a v128, or one of its halves in both lanes.
+  void LoadPSVector(u32 r, int lane)
+  {
+    if (lane >= 0)
+    {
+      LoadPS(r, static_cast<u32>(lane));
+      EmitSimd(F64x2Splat);
+      return;
+    }
+    f.I32Const(0);
+    EmitSimd(V128Load);
+    f.EmitU32(3);
+    f.EmitU32(PSAddress(r, 0));
+  }
+  // Stores the v128 on the stack (above an i32 0) to a register.
+  void StorePSVector(u32 r)
+  {
+    EmitSimd(V128Store);
+    f.EmitU32(3);
+    f.EmitU32(PSAddress(r, 0));
+  }
+  // Pushes the lanes of the v128 local that are zero or at least `bound` (the bits of a positive
+  // double) in magnitude: not a NaN and not tiny (see PushIsNaN, PushIsTiny).
+  void PushLanesNotTiny(u32 local, u64 bound)
+  {
+    f.LocalGet(local);
+    SimdConst(0);
+    EmitSimd(F64x2Eq);
+    f.LocalGet(local);
+    EmitSimd(F64x2Abs);
+    SimdConst(bound);
+    EmitSimd(F64x2Ge);
+    EmitSimd(V128Or);
+  }
+  // Force25Bit on both lanes of the v128 local, in place. Pushes the lanes that weren't double
+  // subnormals (or NaNs, which end in the Interpreter anyway).
+  void Force25BitVector(u32 local)
+  {
+    PushLanesNotTiny(local, DOUBLE_MIN_NORMAL);
+    f.LocalGet(local);
+    SimdConst(0xFFFF'FFFF'F800'0000);
+    EmitSimd(V128And);
+    f.LocalGet(local);
+    SimdConst(0x800'0000);
+    EmitSimd(V128And);
+    EmitSimd(I64x2Add);
+    f.LocalSet(local);
+  }
+  // Rounds both lanes of the v128 on the stack to single precision.
+  void RoundVectorToSingle()
+  {
+    EmitSimd(F32x4DemoteF64x2Zero);
+    EmitSimd(F64x2PromoteLowF32x4);
+  }
+
+  void EmitPairedArithmeticSimd(const PPCAnalyst::CodeOp& op, FPArith arith, int c_lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    LoadPSVector(inst.FA, -1);
+    f.LocalSet(va);
+    LoadPSVector(arith == FPArith::Mul ? inst.FC : inst.FB, c_lane);
+    f.LocalSet(vb);
+    if (arith == FPArith::Mul)
+      Force25BitVector(vb);
+    f.LocalGet(va);
+    f.LocalGet(vb);
+    switch (arith)
+    {
+    case FPArith::Add:
+      EmitSimd(F64x2Add);
+      break;
+    case FPArith::Sub:
+      EmitSimd(F64x2Sub);
+      break;
+    case FPArith::Mul:
+      EmitSimd(F64x2Mul);
+      break;
+    case FPArith::Div:
+      EmitSimd(F64x2Div);
+      break;
+    }
+    f.LocalSet(vr);
+    PushLanesNotTiny(vr, SINGLE_MIN_NORMAL);
+    if (arith == FPArith::Mul)
+      EmitSimd(V128And);
+    if (arith == FPArith::Div)
+    {
+      f.LocalGet(vb);
+      SimdConst(0);
+      EmitSimd(F64x2Ne);
+      EmitSimd(V128And);
+    }
+    EmitSimd(I64x2AllTrue);
+    f.Emit(Op::I32Eqz);
+    FastOrInterpreter(op, [&] {
+      f.I32Const(0);
+      f.LocalGet(vr);
+      RoundVectorToSingle();
+      StorePSVector(inst.FD);
+    });
+  }
+
+  // See FPMultiplyAdd (single).
+  void EmitPairedMultiplyAddSimd(const PPCAnalyst::CodeOp& op, bool sub, bool negate, int c_lane)
+  {
+    const UGeckoInstruction inst = op.inst;
+    LoadPSVector(inst.FA, -1);
+    f.LocalSet(va);
+    LoadPSVector(inst.FC, c_lane);
+    f.LocalSet(vc);
+    LoadPSVector(inst.FB, -1);
+    f.LocalSet(vb);
+    Force25BitVector(vc);
+    f.LocalGet(va);
+    SimdConst(0x3FF'FFFF);
+    EmitSimd(V128And);
+    SimdConst(0);
+    EmitSimd(I64x2Eq);
+    EmitSimd(V128And);
+
+    // The product didn't underflow: it's a normal number, or one of the factors is zero.
+    f.LocalGet(va);
+    f.LocalGet(vc);
+    EmitSimd(F64x2Mul);
+    f.LocalSet(vr);
+    f.LocalGet(vr);
+    EmitSimd(F64x2Abs);
+    SimdConst(DOUBLE_MIN_NORMAL);
+    EmitSimd(F64x2Ge);
+    f.LocalGet(va);
+    SimdConst(0);
+    EmitSimd(F64x2Eq);
+    EmitSimd(V128Or);
+    f.LocalGet(vc);
+    SimdConst(0);
+    EmitSimd(F64x2Eq);
+    EmitSimd(V128Or);
+    EmitSimd(V128And);
+
+    f.LocalGet(vr);
+    f.LocalGet(vb);
+    EmitSimd(sub ? F64x2Sub : F64x2Add);
+    f.LocalSet(vr);
+    PushLanesNotTiny(vr, SINGLE_MIN_NORMAL);
+    EmitSimd(V128And);
+    // Not a tie when rounding to single precision.
+    f.LocalGet(vr);
+    SimdConst(0x1FFF'FFFF);
+    EmitSimd(V128And);
+    SimdConst(0x1000'0000);
+    EmitSimd(I64x2Eq);
+    EmitSimd(V128AndNot);
+
+    EmitSimd(I64x2AllTrue);
+    f.Emit(Op::I32Eqz);
+    FastOrInterpreter(op, [&] {
+      f.I32Const(0);
+      f.LocalGet(vr);
+      RoundVectorToSingle();
+      if (negate)
+        EmitSimd(F64x2Neg);
+      StorePSVector(inst.FD);
     });
   }
 
@@ -3133,6 +3416,11 @@ public:
   void EmitPairedMultiplyAdd(const PPCAnalyst::CodeOp& op, bool sub, bool negate, int c_lane)
   {
     const UGeckoInstruction inst = op.inst;
+    if (UseSimd())
+    {
+      EmitPairedMultiplyAddSimd(op, sub, negate, c_lane);
+      return;
+    }
     f.I32Const(0);
     f.LocalSet(slow);
     for (u32 lane = 0; lane < 2; lane++)
@@ -4554,6 +4842,7 @@ private:
   u32 ea, value, entry, a, b, cr;
   // Floating point scratch locals: i64 bit patterns and f64 operands / results.
   u32 bits0, bits1, fa, fb, fc, fr0, fr1;
+  u32 va, vb, vc, vr;
   // Slow-path condition accumulated over several results.
   u32 slow;
   // Batching (see BatchSafeOp): set once a fast path in this block had to fall back, and then the
@@ -4822,8 +5111,13 @@ void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
 {
   // Limits: blocks per region, instructions in all of them, instructions per added block, and how
   // far from the first block a target may be.
-  constexpr size_t MAX_BLOCKS = 96;
-  constexpr u32 MAX_INSTRUCTIONS = 2048;
+  // $DOLPHIN_JITWASM_REGION_BLOCKS / _REGION_INSTRUCTIONS change the first two, for comparisons.
+  static const auto limit = [](const char* name, u32 value) {
+    const char* const text = std::getenv(name);
+    return text ? static_cast<u32>(std::strtoul(text, nullptr, 0)) : value;
+  };
+  static const size_t MAX_BLOCKS = limit("DOLPHIN_JITWASM_REGION_BLOCKS", 96);
+  static const u32 MAX_INSTRUCTIONS = limit("DOLPHIN_JITWASM_REGION_INSTRUCTIONS", 2048);
   constexpr u32 MAX_BLOCK_INSTRUCTIONS = 256;
   constexpr u32 WINDOW = 0x2000;
 
