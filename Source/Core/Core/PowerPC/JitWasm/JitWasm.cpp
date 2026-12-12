@@ -2356,6 +2356,49 @@ public:
     f.Emit(Op::F64PromoteF32);
     f.LocalSet(local);
   }
+  // Registers whose two lanes are both known to hold single-precision values, at the instruction
+  // being compiled; within one block, like the analyzer's fprIsSingle. That one only says so for
+  // lane 0 when a scalar bit-exact instruction (fmr, fneg, fsel...) wrote the register: those
+  // leave lane 1 as it was. Like Jit64, multiplies skip rounding frC to 25 bits (Force25Bit, an
+  // identity for singles) and the madd family the checks a single can't fail.
+  BitSet32 ps_single_lanes;
+
+  // Updates ps_single_lanes for the effect of `op`.
+  void UpdateSingleLanes(const PPCAnalyst::CodeOp& op)
+  {
+    if (op.fregOut < 0)
+      return;
+    const UGeckoInstruction inst = op.inst;
+    const bool frsp = inst.OPCD == 63 && inst.SUBOP10 == 12;
+    const bool lfs = inst.OPCD == 48 || inst.OPCD == 49 ||
+                     (inst.OPCD == 31 && (inst.SUBOP10 == 535 || inst.SUBOP10 == 567));
+    const u64 flags = op.opinfo->flags;
+    const bool paired = op.opinfo->type == OpType::PS || op.opinfo->type == OpType::LoadPS;
+    bool single = false;
+    if (op.skip)
+    {
+      single = false;
+    }
+    else if (op.opinfo->type == OpType::SingleFP || frsp || lfs)
+    {
+      // These write both lanes.
+      single = true;
+    }
+    else if (paired &&
+             (flags & (FL_IN_FLOAT_A_BITEXACT | FL_IN_FLOAT_B_BITEXACT | FL_IN_FLOAT_C_BITEXACT)))
+    {
+      // ps_mr, ps_neg, ps_merge, ps_sel...: lanes copied from the inputs.
+      single = (!(flags & FL_IN_FLOAT_A_BITEXACT) || ps_single_lanes[inst.FA]) &&
+               (!(flags & FL_IN_FLOAT_B_BITEXACT) || ps_single_lanes[inst.FB]) &&
+               (!(flags & FL_IN_FLOAT_C_BITEXACT) || ps_single_lanes[inst.FC]);
+    }
+    else if (paired)
+    {
+      single = true;
+    }
+    ps_single_lanes[op.fregOut] = single;
+  }
+
   // Force25Bit (frC of single multiplies) on the f64 local, in place. Pushes 1 if the value was a
   // double subnormal, which Force25Bit rounds differently (left to the Interpreter).
   void Force25Bit(u32 local)
@@ -3260,13 +3303,15 @@ public:
     f.LocalSet(fa);
     LoadPS(arith == FPArith::Mul ? inst.FC : inst.FB, 0);
     f.LocalSet(fb);
-    if (arith == FPArith::Mul && single)
+    // A single frC doesn't need Force25Bit (see ps_single_lanes; lane 0 here).
+    const bool round_c = arith == FPArith::Mul && single && !op.fprIsSingle[inst.FC];
+    if (round_c)
     {
       Force25Bit(fb);
       f.LocalSet(value);
     }
     FPArithmetic(arith, fa, fb, fr0, single);
-    if (arith == FPArith::Mul && single)
+    if (round_c)
     {
       f.LocalGet(value);
       f.Emit(Op::I32Or);
@@ -3422,6 +3467,12 @@ public:
     EmitSimd(F64x2PromoteLowF32x4);
   }
 
+  // Whether the frC lanes a paired multiply uses (both, or lane `c_lane`) hold singles.
+  bool CIsSingle(const PPCAnalyst::CodeOp& op, int c_lane) const
+  {
+    return c_lane == 0 ? op.fprIsSingle[op.inst.FC] : ps_single_lanes[op.inst.FC];
+  }
+
   void EmitPairedArithmeticSimd(const PPCAnalyst::CodeOp& op, FPArith arith, int c_lane)
   {
     const UGeckoInstruction inst = op.inst;
@@ -3429,7 +3480,8 @@ public:
     f.LocalSet(va);
     LoadPSVector(arith == FPArith::Mul ? inst.FC : inst.FB, c_lane);
     f.LocalSet(vb);
-    if (arith == FPArith::Mul)
+    const bool round_c = arith == FPArith::Mul && !CIsSingle(op, c_lane);
+    if (round_c)
       Force25BitVector(vb);
     f.LocalGet(va);
     f.LocalGet(vb);
@@ -3450,7 +3502,7 @@ public:
     }
     f.LocalSet(vr);
     PushLanesTiny(vr, SINGLE_MIN_NORMAL);
-    if (arith == FPArith::Mul)
+    if (round_c)
       EmitSimd(V128Or);
     if (arith == FPArith::Div)
     {
@@ -3478,39 +3530,60 @@ public:
     f.LocalSet(vc);
     LoadPSVector(inst.FB, -1);
     f.LocalSet(vb);
-    Force25BitVector(vc);
-    f.LocalGet(va);
-    SimdConst(0x3FF'FFFF);
-    EmitSimd(V128And);
-    SimdConst(0);
-    EmitSimd(I64x2Ne);
-    EmitSimd(V128Or);
+    // Singles skip what they can't fail (see ps_single_lanes): frC's rounding to 25 bits, frA's
+    // check for more than 27 significant bits, and, with both, the underflow check (a product of
+    // two singles is exact and at least 2^-298 in double precision).
+    const bool c_single = CIsSingle(op, c_lane);
+    const bool a_single = ps_single_lanes[inst.FA];
+    bool have_mask = false;
+    const auto or_mask = [&] {
+      if (have_mask)
+        EmitSimd(V128Or);
+      have_mask = true;
+    };
+    if (!c_single)
+    {
+      Force25BitVector(vc);
+      or_mask();
+    }
+    if (!a_single)
+    {
+      f.LocalGet(va);
+      SimdConst(0x3FF'FFFF);
+      EmitSimd(V128And);
+      SimdConst(0);
+      EmitSimd(I64x2Ne);
+      or_mask();
+    }
 
     // The product underflowed: neither factor is zero, and it isn't a normal number.
     f.LocalGet(va);
     f.LocalGet(vc);
     EmitSimd(F64x2Mul);
     f.LocalSet(vr);
-    f.LocalGet(va);
-    SimdConst(0);
-    EmitSimd(F64x2Ne);
-    f.LocalGet(vc);
-    SimdConst(0);
-    EmitSimd(F64x2Ne);
-    EmitSimd(V128And);
-    f.LocalGet(vr);
-    EmitSimd(F64x2Abs);
-    SimdConst(DOUBLE_MIN_NORMAL);
-    EmitSimd(F64x2Ge);
-    EmitSimd(V128AndNot);
-    EmitSimd(V128Or);
+    if (!(a_single && c_single))
+    {
+      f.LocalGet(va);
+      SimdConst(0);
+      EmitSimd(F64x2Ne);
+      f.LocalGet(vc);
+      SimdConst(0);
+      EmitSimd(F64x2Ne);
+      EmitSimd(V128And);
+      f.LocalGet(vr);
+      EmitSimd(F64x2Abs);
+      SimdConst(DOUBLE_MIN_NORMAL);
+      EmitSimd(F64x2Ge);
+      EmitSimd(V128AndNot);
+      or_mask();
+    }
 
     f.LocalGet(vr);
     f.LocalGet(vb);
     EmitSimd(sub ? F64x2Sub : F64x2Add);
     f.LocalSet(vr);
     PushLanesTiny(vr, SINGLE_MIN_NORMAL);
-    EmitSimd(V128Or);
+    or_mask();
     // A tie when rounding to single precision.
     f.LocalGet(vr);
     SimdConst(0x1FFF'FFFF);
@@ -3559,10 +3632,16 @@ public:
   // addition rounds like the FMA. Products that underflow, NaN or subnormal results and, for
   // single precision, exact rounding ties (where NI_madd_msub corrects the rounding direction)
   // are left to the Interpreter.
+  // `a_single` / `c_single`: frA / frC is known to hold a single (see ps_single_lanes), which
+  // passes its bit-count check (and needs no Force25Bit); with both, the product can't underflow.
   void FPMultiplyAdd(u32 a_local, u32 c_local, u32 b_local, bool sub, bool negate, bool single,
-                     u32 result)
+                     u32 result, bool a_single = false, bool c_single = false)
   {
-    if (single)
+    if (c_single)
+    {
+      f.I32Const(0);
+    }
+    else if (single)
     {
       Force25Bit(c_local);
     }
@@ -3575,13 +3654,16 @@ public:
       f.I64Const(0);
       f.Emit(Op::I64Ne);
     }
-    f.LocalGet(a_local);
-    f.Emit(Op::I64ReinterpretF64);
-    f.I64Const(0x3FF'FFFF);
-    f.Emit(Op::I64And);
-    f.I64Const(0);
-    f.Emit(Op::I64Ne);
-    f.Emit(Op::I32Or);
+    if (!a_single)
+    {
+      f.LocalGet(a_local);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(0x3FF'FFFF);
+      f.Emit(Op::I64And);
+      f.I64Const(0);
+      f.Emit(Op::I64Ne);
+      f.Emit(Op::I32Or);
+    }
 
     // The product, and whether it underflowed (tiny, or zero although neither factor is).
     // "tiny (0 < |p| < bound) or (p is zero with both factors nonzero)" collapses to one
@@ -3591,27 +3673,30 @@ public:
     f.LocalGet(c_local);
     f.Emit(Op::F64Mul);
     f.LocalSet(result);
-    f.LocalGet(result);
-    f.Emit(Op::I64ReinterpretF64);
-    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
-    f.Emit(Op::I64And);
-    f.I64Const(static_cast<s64>(DOUBLE_MIN_NORMAL));
-    f.Emit(Op::I64LtU);
-    f.LocalGet(a_local);
-    f.Emit(Op::I64ReinterpretF64);
-    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
-    f.Emit(Op::I64And);
-    f.Emit(Op::I64Eqz);
-    f.Emit(Op::I32Eqz);
-    f.Emit(Op::I32And);
-    f.LocalGet(c_local);
-    f.Emit(Op::I64ReinterpretF64);
-    f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
-    f.Emit(Op::I64And);
-    f.Emit(Op::I64Eqz);
-    f.Emit(Op::I32Eqz);
-    f.Emit(Op::I32And);
-    f.Emit(Op::I32Or);
+    if (!(a_single && c_single))
+    {
+      f.LocalGet(result);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+      f.Emit(Op::I64And);
+      f.I64Const(static_cast<s64>(DOUBLE_MIN_NORMAL));
+      f.Emit(Op::I64LtU);
+      f.LocalGet(a_local);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+      f.Emit(Op::I64And);
+      f.Emit(Op::I64Eqz);
+      f.Emit(Op::I32Eqz);
+      f.Emit(Op::I32And);
+      f.LocalGet(c_local);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+      f.Emit(Op::I64And);
+      f.Emit(Op::I64Eqz);
+      f.Emit(Op::I32Eqz);
+      f.Emit(Op::I32And);
+      f.Emit(Op::I32Or);
+    }
 
     f.LocalGet(result);
     f.LocalGet(b_local);
@@ -3660,7 +3745,8 @@ public:
     f.LocalSet(fc);
     LoadPS(inst.FB, 0);
     f.LocalSet(fb);
-    FPMultiplyAdd(fa, fc, fb, sub, negate, single, fr0);
+    FPMultiplyAdd(fa, fc, fb, sub, negate, single, fr0, op.fprIsSingle[inst.FA],
+                  op.fprIsSingle[inst.FC]);
     f.LocalGet(slow);
     FastOrInterpreter(op, [&] {
       StorePS(inst.FD, 0, fr0);
@@ -4850,9 +4936,12 @@ public:
     bool first_fp_instruction_found = false;
     bool ended = false;
     const PPCAnalyst::CodeOp* last_branch = nullptr;
+    ps_single_lanes = {};
     for (u32 i = 0; i < num_instructions && !ended; i++)
     {
       const PPCAnalyst::CodeOp& op = code_buffer[i];
+      if (i > 0)
+        UpdateSingleLanes(code_buffer[i - 1]);
 
       downcount += op.opinfo->num_cycles;
       if (op.opinfo->flags & FL_LOADSTORE)

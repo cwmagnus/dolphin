@@ -806,3 +806,9 @@ Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
   take the old code; not for psq_st, which flushes subnormals); the exit code's downcount check
   uses the value it just stored instead of loading it again. 145.9, 146.2, 144.8% -> 150.1,
   149.8, 148.9% (+4%). Selftest 64/64.
+- Singles skip identity work, like Jit64 with fprIsSingle: fmuls/ps_mul skip Force25Bit of a
+  single frC, and the madd family skips frA's bit-count check for a single frA and the
+  underflow check when both factors are singles (the product is exact, at least 2^-298). The
+  analyzer's fprIsSingle is only good for lane 0 (scalar fmr/fneg/fsel leave lane 1 as it was),
+  so the paired paths use their own both-lanes mask (BlockCompiler::ps_single_lanes). 150.8,
+  149.8, 151.7% -> 153.6, 152.3, 152.4% (+2%). Selftest 64/64.
