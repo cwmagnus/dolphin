@@ -1384,7 +1384,6 @@ RcTcacheEntry TextureCacheBase::Load(u32 stage)
 
 RcTcacheEntry TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
 {
-  Common::WebStats::ScopedTimer timer(Common::WebStats::texture_us);
   // if this stage was not invalidated by changes to texture registers, keep the current texture
   if (!force_reload && TMEM::IsValid(stage) && m_bound_textures[stage])
   {
@@ -1411,6 +1410,9 @@ RcTcacheEntry TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
     }
   }
 
+  // Timed only from here: the reuse above runs for every texture stage of every draw, and a clock
+  // read is a call out to JavaScript on the web.
+  Common::WebStats::ScopedTimer timer(Common::WebStats::texture_us);
   const TextureInfo texture_info = TextureInfo::FromStage(stage);
   auto entry = GetTexture(g_ActiveConfig.iSafeTextureCache_ColorSamples, texture_info);
 

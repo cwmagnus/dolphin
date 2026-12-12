@@ -766,6 +766,9 @@ void MovieManager::CheckPadStatus(const GCPadStatus* PadStatus, int controllerID
   m_pad_state.reset = m_reset;
   m_reset = false;
 
+  // The strings are only shown with the input display on; building them formats several numbers
+  // at every poll on the CPU thread.
+  if (Config::Get(Config::MAIN_MOVIE_SHOW_INPUT_DISPLAY))
   {
     std::string display_str = GenerateInputDisplayString(m_pad_state, controllerID);
 
@@ -792,6 +795,7 @@ void MovieManager::CheckWiimoteStatus(int wiimote, const DesiredWiimoteState& de
 {
   SetPolledDevice();
 
+  if (Config::Get(Config::MAIN_MOVIE_SHOW_INPUT_DISPLAY))
   {
     std::string display_str = GenerateWiiInputDisplayString(wiimote, desired_state);
 

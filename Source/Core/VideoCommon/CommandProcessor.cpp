@@ -476,12 +476,7 @@ void CommandProcessorManager::SetCPStatusFromGPU()
   }
 
   // overflow & underflow check
-  m_fifo.bFF_HiWatermark.store(
-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark),
-      std::memory_order_relaxed);
-  m_fifo.bFF_LoWatermark.store(
-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
-      std::memory_order_relaxed);
+  UpdateWatermarkFlags();
 
   bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
                m_fifo.bFF_BPInt.load(std::memory_order_relaxed);
@@ -511,15 +506,25 @@ void CommandProcessorManager::SetCPStatusFromGPU()
   }
 }
 
+// Stores the watermark flags only when they change. This runs for every 32 bytes the CPU thread
+// sends and on every pass of the video thread's loop, also when it is idle, and the flags share a
+// cache line with the FIFO pointers both threads use. On WebAssembly every atomic store is
+// sequentially consistent (an xchg on x86), so unconditional stores made that line bounce.
+void CommandProcessorManager::UpdateWatermarkFlags()
+{
+  const u32 distance = m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed);
+  const bool hi = distance > m_fifo.CPHiWatermark;
+  const bool lo = distance < m_fifo.CPLoWatermark;
+  if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != hi)
+    m_fifo.bFF_HiWatermark.store(hi, std::memory_order_relaxed);
+  if (m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) != lo)
+    m_fifo.bFF_LoWatermark.store(lo, std::memory_order_relaxed);
+}
+
 void CommandProcessorManager::SetCPStatusFromCPU()
 {
   // overflow & underflow check
-  m_fifo.bFF_HiWatermark.store(
-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark),
-      std::memory_order_relaxed);
-  m_fifo.bFF_LoWatermark.store(
-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
-      std::memory_order_relaxed);
+  UpdateWatermarkFlags();
 
   bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
                m_fifo.bFF_BPInt.load(std::memory_order_relaxed);

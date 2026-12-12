@@ -189,6 +189,7 @@ public:
   SCPFifoStruct& GetFifo() { return m_fifo; }
 
 private:
+  void UpdateWatermarkFlags();
   SCPFifoStruct m_fifo;
 
   CoreTiming::EventType* m_event_type_update_interrupts = nullptr;

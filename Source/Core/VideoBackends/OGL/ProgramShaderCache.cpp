@@ -257,6 +257,22 @@ u32 ProgramShaderCache::GetUniformBufferAlignment()
   return s_ubo_align;
 }
 
+// The (buffer, offset, size) last bound to each uniform block index. With the BufferData stream
+// (WebGL) every upload starts at offset 0, so most binds would repeat the last one exactly, and
+// each is a call through JavaScript and the browser's command buffer.
+static std::array<std::array<GLintptr, 3>, 5> s_bound_uniform_ranges;
+
+static void BindUniformRange(GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size)
+{
+  std::array<GLintptr, 3>& bound = s_bound_uniform_ranges[index];
+  const std::array<GLintptr, 3> wanted = {static_cast<GLintptr>(buffer), offset,
+                                          static_cast<GLintptr>(size)};
+  if (bound == wanted)
+    return;
+  bound = wanted;
+  glBindBufferRange(GL_UNIFORM_BUFFER, index, buffer, offset, size);
+}
+
 void ProgramShaderCache::UploadConstants()
 {
   auto& system = Core::System::GetInstance();
@@ -289,20 +305,20 @@ void ProgramShaderCache::UploadConstants()
 
     s_buffer->Unmap(s_ubo_buffer_size + custom_constants_size);
 
-    glBindBufferRange(GL_UNIFORM_BUFFER, 1, s_buffer->m_buffer, buffer.second,
+    BindUniformRange(1, s_buffer->m_buffer, buffer.second,
                       sizeof(PixelShaderConstants));
     size = Common::AlignUp(sizeof(PixelShaderConstants), s_ubo_align);
-    glBindBufferRange(GL_UNIFORM_BUFFER, 2, s_buffer->m_buffer, buffer.second + size,
+    BindUniformRange(2, s_buffer->m_buffer, buffer.second + size,
                       sizeof(VertexShaderConstants));
     size += Common::AlignUp(sizeof(VertexShaderConstants), s_ubo_align);
 
     if (!pixel_shader_manager.custom_constants.empty())
     {
-      glBindBufferRange(GL_UNIFORM_BUFFER, 3, s_buffer->m_buffer, buffer.second + size,
+      BindUniformRange(3, s_buffer->m_buffer, buffer.second + size,
                         pixel_shader_manager.custom_constants.size());
       size += Common::AlignUp(pixel_shader_manager.custom_constants.size(), s_ubo_align);
     }
-    glBindBufferRange(GL_UNIFORM_BUFFER, 4, s_buffer->m_buffer, buffer.second + size,
+    BindUniformRange(4, s_buffer->m_buffer, buffer.second + size,
                       sizeof(GeometryShaderConstants));
 
     pixel_shader_manager.dirty = false;
@@ -324,7 +340,7 @@ void ProgramShaderCache::UploadConstants(const void* data, u32 data_size)
 
   // bind the same sub-buffer to all stages
   for (u32 index = 1; index <= 4; index++)
-    glBindBufferRange(GL_UNIFORM_BUFFER, index, s_buffer->m_buffer, buffer.second, data_size);
+    BindUniformRange(index, s_buffer->m_buffer, buffer.second, data_size);
 
   ADDSTAT(g_stats.this_frame.bytes_uniform_streamed, data_size);
 }
@@ -514,6 +530,7 @@ void ProgramShaderCache::Init()
   // So multiply by four to get how many floats we have from vec4s
   // Then once more to get bytes
   s_buffer = StreamBuffer::Create(GL_UNIFORM_BUFFER, VertexManagerBase::UNIFORM_STREAM_BUFFER_SIZE);
+  s_bound_uniform_ranges = {};
 
   CreateHeader();
   CreateAttributelessVAO();
