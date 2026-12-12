@@ -263,6 +263,12 @@ void HelperYieldReturn(CoreTiming::CoreTimingManager* core_timing, PowerPC::Powe
   core_timing->Idle();
 }
 
+// Out of cycles at an exit to `target`: starts the next timeslice, see JitWasm::ContinueTimeslice.
+u32 HelperTimeslice(JitWasm* jit, u32 target)
+{
+  return jit->ContinueTimeslice(target) ? 1 : 0;
+}
+
 void HelperRespeculate(JitWasm* jit, u32 address)
 {
   jit->Respeculate(address);
@@ -308,8 +314,9 @@ u64 s_dispatcher_entries = 0;
 u64 s_compiled_blocks = 0;
 u64 s_code_bytes = 0;
 u64 s_functions = 0;
-// Bumped whenever a block is destroyed: inline caches of exits (see LinkToNextBlock) filled in an
-// older generation may name a released function, and are not used.
+// Bumped whenever a block with a function is destroyed (and on cache clears): inline caches of
+// exits (see LinkToNextBlock) and return address stack entries filled in an older generation may
+// name a released function, and are not used.
 u32 s_link_generation = 1;
 // Warm-up: V8 runs new functions with its baseline compiler (Liftoff), and compiles them with its
 // optimizing compiler (TurboFan, about 3x faster code here) once they have used up a tiering
@@ -351,6 +358,15 @@ struct RasEntry
 };
 alignas(16) std::array<RasEntry, RAS_SIZE> s_ras{};
 u32 s_ras_top = 0;
+// Nonzero v128 constants splatted from a u64, for BlockCompiler::SimdConst. Entries are never
+// removed or moved (generated code has their addresses).
+alignas(16) std::array<std::array<u64, 2>, 64> s_simd_pool{};
+u32 s_simd_pool_size = 0;
+bool UseTimesliceHelper()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_TIMESLICE_HELPER") == nullptr;
+  return enabled;
+}
 bool UseReturnStack()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_RAS") == nullptr;
@@ -850,6 +866,27 @@ public:
       f.Br(f.Depth() - label_depths[target_index]);
       return;
     }
+    if (region && it != region_starts.end() && target_index == current_block && self_loop)
+    {
+      // Back to the start of this block, which is a loop of its own (see Compile): while
+      // downcount is positive, branch straight there instead of through the br_table.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
+      f.StoreAbs32End(&ppc.downcount);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.Likely();
+      f.BrIf(f.Depth() - self_loop_depth);
+      ContinueTimesliceAt(target, self_loop_depth, std::nullopt);
+      f.I32Const(target);
+      f.LocalSet(exit_target);
+      ExitBlock(ExitKind::Next, 0, 0);
+      return;
+    }
     if (region && it != region_starts.end())
     {
       // A block of this region (see Compile): take the cycles off downcount now, and while it's
@@ -868,7 +905,8 @@ public:
       f.LocalSet(region_index);
       f.Br(f.Depth() - dispatch_depth);
       f.End();
-      // Out of cycles: back to the dispatcher.
+      // Out of cycles: the next timeslice, then on here, or back to the dispatcher.
+      ContinueTimesliceAt(target, dispatch_depth, target_index);
       f.I32Const(target);
       f.LocalSet(exit_target);
       ExitBlock(ExitKind::Next, 0, 0);
@@ -877,6 +915,33 @@ public:
     f.I32Const(target);
     f.LocalSet(exit_target);
     ExitBlock(ExitKind::Next, AddLinkSlot(target));
+  }
+  // Out of cycles at a branch to `target` in this function: starts the next timeslice
+  // (JitWasm::ContinueTimeslice) like the dispatcher would, and if this function can go on,
+  // branches to the loop at `depth` (with the region index set to `region_block`, if given).
+  // Otherwise returns to the dispatcher right away: pc is the target or where an exception went,
+  // which the exit code must not overwrite. Without the helper, emits nothing (the code after
+  // it leaves the function).
+  void ContinueTimesliceAt(u32 target, u32 depth, std::optional<u32> region_block)
+  {
+    if (!UseTimesliceHelper())
+      return;
+    FlushGprs(written_gprs);
+    FlushCRs(written_crs);
+    f.I32Const(Ptr(c.jit));
+    f.I32Const(target);
+    f.Call(Import(FunctionPtr(&HelperTimeslice), type_ii_i));
+    f.Emit(Op::I32Eqz);
+    f.IfUnlikely();
+    CountExit(4);
+    f.Return();
+    f.End();
+    if (region_block)
+    {
+      f.I32Const(*region_block);
+      f.LocalSet(region_index);
+    }
+    f.Br(f.Depth() - depth);
   }
   void EndBlockToLocal(u32 local)
   {
@@ -1063,6 +1128,28 @@ public:
     if (!c.fast_block_map)
       return;
 
+    // Out of cycles: start the next timeslice here instead of in the dispatcher, and go on to the
+    // next block if nothing (an interrupt, a pause, invalidated code) needs the dispatcher.
+    if (UseTimesliceHelper())
+    {
+      f.LocalGet(exit_downcount);
+      f.I32Const(0);
+      f.Emit(Op::I32LeS);
+      f.IfUnlikely();
+      f.I32Const(Ptr(c.jit));
+      f.LocalGet(exit_target);
+      f.Call(Import(FunctionPtr(&HelperTimeslice), type_ii_i));
+      f.Emit(Op::I32Eqz);
+      f.IfUnlikely();
+      // pc is the target, or where an exception went.
+      CountExit(4);
+      f.Return();
+      f.End();
+      f.I32Const(1);
+      f.LocalSet(exit_downcount);
+      f.End();
+    }
+
     // downcount > 0 (as EmitExitCode stored it)
     f.LocalGet(exit_downcount);
     f.I32Const(0);
@@ -1211,18 +1298,16 @@ public:
     f.Emit(Op::I32Or);
   }
 
-  // Byte-swaps the low 16 bits of `local` (upper bits zero) and leaves it on the stack.
-  void ByteSwap16(u32 local)
+  // Byte-swaps the low 16 bits of `local` (upper bits zero) and leaves it on the stack:
+  // v * 0x01000100 = b0 << 8 | b1 << 16 | b0 << 24 for v = b0 | b1 << 8 (no carries), and its top
+  // half is the swapped value. With `sign_extend`, sign extended from 16 bits.
+  void ByteSwap16(u32 local, bool sign_extend = false)
   {
     f.LocalGet(local);
-    f.I32Const(8);
-    f.Emit(Op::I32Shl);
-    f.I32Const(0xFF00);
-    f.Emit(Op::I32And);
-    f.LocalGet(local);
-    f.I32Const(8);
-    f.Emit(Op::I32ShrU);
-    f.Emit(Op::I32Or);
+    f.I32Const(0x0100'0100);
+    f.Emit(Op::I32Mul);
+    f.I32Const(16);
+    f.Emit(sign_extend ? Op::I32ShrS : Op::I32ShrU);
   }
 
   // Sets CR0 from the i32 in `local`, like Interpreter::Helper_UpdateCR0.
@@ -1242,7 +1327,7 @@ public:
     f.I64Const(~(s64{1} << PowerPC::CR_EMU_SO_BIT));
     f.Emit(Op::I64And);
     f.LocalSet(cr);
-    LoadXerSO();
+    PushXerSOTest();
     f.IfUnlikely();
     f.LocalGet(cr);
     f.I64Const(s64{1} << PowerPC::CR_EMU_SO_BIT);
@@ -1407,12 +1492,13 @@ public:
   }
 
   // Pushes XER[SO] (0 or 1).
-  void LoadXerSO()
+  // Pushes nonzero if XER[SO] is set: (SO << 1 | OV) & 2, which V8 tests in memory directly.
+  void PushXerSOTest()
   {
     f.I32Const(0);
     f.Load(Op::I32Load8U, Ptr(&ppc.xer_so_ov), 0);
-    f.I32Const(1);
-    f.Emit(Op::I32ShrU);
+    f.I32Const(2);
+    f.Emit(Op::I32And);
   }
 
   // Pushes CR bit `bit` (0 or 1); see ConditionRegister::GetBit.
@@ -1464,7 +1550,7 @@ public:
     f.Emit(Op::I64And);
     f.LocalSet(cr);
     // XER[SO] is hardly ever set (see UpdateCR0): its bits are added on the unlikely path.
-    LoadXerSO();
+    PushXerSOTest();
     f.IfUnlikely();
     f.LocalGet(cr);
     f.I64Const(s64{1} << PowerPC::CR_EMU_SO_BIT);
@@ -1840,8 +1926,8 @@ public:
   void EmitLoad(u32 rd, u32 size, bool sign_extend, bool update, u32 ra)
   {
     const u8 load_op = size == 1 ? Op::I32Load8U : size == 2 ? Op::I32Load16U : Op::I32Load;
-    auto finish = [&] {
-      if (sign_extend)
+    auto finish = [&](bool extend = true) {
+      if (sign_extend && extend)
       {
         f.LocalGet(value);
         f.I32Const(16);
@@ -1877,11 +1963,11 @@ public:
       if (size == 4)
         ByteSwap32(value);
       else if (size == 2)
-        ByteSwap16(value);
+        ByteSwap16(value, sign_extend);
       else
         f.LocalGet(value);
       f.LocalSet(value);
-      finish();
+      finish(size != 2);
       f.Br(1);
       f.End();
     }
@@ -2311,7 +2397,8 @@ public:
         if (link)
         {
           StoreConst(&ppc.spr[SPR_LR], op.address + 4);
-          PushReturn(op.address + 4);
+          if (!op.skipLRStack)  // not when the analyzer followed the blr too
+            PushReturn(op.address + 4);
         }
         return true;
       }
@@ -2327,7 +2414,8 @@ public:
       if (link)
       {
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
-        PushReturn(op.address + 4);
+        if (!op.skipLRStack)  // not when the analyzer followed the blr too
+          PushReturn(op.address + 4);
       }
       EmitIdle(op, block_start, target);
       EndBlockTo(target);
@@ -2356,7 +2444,8 @@ public:
       if (inst.LK_3)
       {
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
-        PushReturn(op.address + 4);
+        if (!op.skipLRStack)  // not when the analyzer followed the blr too
+          PushReturn(op.address + 4);
       }
       EmitIdle(op, block_start, std::nullopt);
       if (is_lr && !inst.LK_3)
@@ -2379,9 +2468,10 @@ public:
       f.LoadAbs32(&ppc.spr[SPR_CTR]);
       f.I32Const(1);
       f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
       f.StoreAbs32End(&ppc.spr[SPR_CTR]);
       // Branch if CTR != 0, or if CTR == 0 when BO[1] (value 2) is set.
-      f.LoadAbs32(&ppc.spr[SPR_CTR]);
+      f.LocalGet(entry);
       f.Emit(Op::I32Eqz);
       if ((bo & 2) == 0)
         f.Emit(Op::I32Eqz);
@@ -2438,6 +2528,66 @@ public:
     f.I32Const(0);
     f.LocalGet(value);
     f.Store(Op::F64Store, PSAddress(r, lane), 3);
+  }
+
+  // Writes both halves of a register with one v128 store: a v128 load of the register (paired
+  // instructions, psq_st) right after two 8-byte stores can't be forwarded from them, and waits
+  // for both to reach the cache. `value` is an f64 local for both halves, or an i64 local (bits).
+  void StorePSBoth(u32 r, u32 value, bool bits = false)
+  {
+    if (!UseSimd())
+    {
+      if (bits)
+      {
+        StorePSBits(r, 0, value);
+        StorePSBits(r, 1, value);
+      }
+      else
+      {
+        StorePS(r, 0, value);
+        StorePS(r, 1, value);
+      }
+      return;
+    }
+    f.I32Const(0);
+    f.LocalGet(value);
+    EmitSimd(bits ? I64x2Splat : F64x2Splat);
+    StorePSVector(r);
+  }
+  // Like StorePSBoth with different i64 locals (bits) for the two halves.
+  void StorePSPair(u32 r, u32 bits_ps0, u32 bits_ps1)
+  {
+    if (!UseSimd())
+    {
+      StorePSBits(r, 0, bits_ps0);
+      StorePSBits(r, 1, bits_ps1);
+      return;
+    }
+    f.I32Const(0);
+    f.LocalGet(bits_ps0);
+    EmitSimd(I64x2Splat);
+    f.LocalGet(bits_ps1);
+    EmitSimd(I64x2ReplaceLane);
+    f.Emit(1);
+    StorePSVector(r);
+  }
+
+  // Like StorePSPair with f64 locals.
+  void StorePSPairF64(u32 r, u32 ps0, u32 ps1)
+  {
+    if (!UseSimd())
+    {
+      StorePS(r, 0, ps0);
+      StorePS(r, 1, ps1);
+      return;
+    }
+    f.I32Const(0);
+    f.LocalGet(ps0);
+    EmitSimd(F64x2Splat);
+    f.LocalGet(ps1);
+    EmitSimd(F64x2ReplaceLane);
+    f.Emit(1);
+    StorePSVector(r);
   }
 
   // Pushes 1 if the f64 local is a NaN.
@@ -2525,12 +2675,11 @@ public:
     f.LocalGet(local);
     f.Emit(Op::I64ReinterpretF64);
     f.LocalTee(bits0);
-    f.I64Const(static_cast<s64>(0xFFFF'FFFF'F800'0000));
-    f.Emit(Op::I64And);
-    f.LocalGet(bits0);
+    // (x & ~0x7FFFFFF) + (x & 0x8000000), which is the same as:
     f.I64Const(0x800'0000);
-    f.Emit(Op::I64And);
     f.Emit(Op::I64Add);
+    f.I64Const(static_cast<s64>(0xFFFF'FFFF'F000'0000));
+    f.Emit(Op::I64And);
     f.Emit(Op::F64ReinterpretI64);
     f.LocalSet(local);
     // Subnormal: exponent 0, fraction != 0.
@@ -3028,14 +3177,7 @@ public:
             {
               f.Load(Op::I32Load16U, 2 * i, 0);
               f.LocalSet(value);
-              ByteSwap16(value);
-              if (is_signed)
-              {
-                f.I32Const(16);
-                f.Emit(Op::I32Shl);
-                f.I32Const(16);
-                f.Emit(Op::I32ShrS);
-              }
+              ByteSwap16(value, is_signed);
             }
             else
             {
@@ -3227,8 +3369,7 @@ public:
       {
         LoadHost32(0);
         ConvertToDouble(bits0);
-        StorePSBits(fd, 0, bits0);
-        StorePSBits(fd, 1, bits0);
+        StorePSBoth(fd, bits0, true);
       }
       if (update)
         StoreGprFromLocal(op.inst.RA, ea);
@@ -3331,8 +3472,7 @@ public:
           LoadHost32(4);
           ConvertToDouble(bits1);
         }
-        StorePSBits(fr, 0, bits0);
-        StorePSBits(fr, 1, bits1);
+        StorePSPair(fr, bits0, bits1);
       }
     };
     // Pushes the v128 local with the bytes of its 32-bit lanes swapped.
@@ -3436,9 +3576,10 @@ public:
       f.Emit(Op::I32Or);
     }
     FastOrInterpreter(op, [&] {
-      StorePS(inst.FD, 0, fr0);
       if (single)
-        StorePS(inst.FD, 1, fr0);
+        StorePSBoth(inst.FD, fr0);
+      else
+        StorePS(inst.FD, 0, fr0);
     });
   }
 
@@ -3468,8 +3609,7 @@ public:
         f.Emit(Op::I32Or);
     }
     FastOrInterpreter(op, [&] {
-      StorePS(inst.FD, 0, fr0);
-      StorePS(inst.FD, 1, fr1);
+      StorePSPairF64(inst.FD, fr0, fr1);
     });
   }
 
@@ -3482,7 +3622,9 @@ public:
     V128Store = 0x0B,
     V128Const = 0x0C,
     I8x16Shuffle = 0x0D,
+    I64x2Splat = 0x12,
     F64x2Splat = 0x14,
+    I64x2ReplaceLane = 0x1E,
     I32x4ExtractLane = 0x1B,
     F64x2ReplaceLane = 0x22,
     F64x2Eq = 0x47,
@@ -3527,6 +3669,27 @@ public:
   // Pushes a v128 with both lanes set to `bits`.
   void SimdConst(u64 bits)
   {
+    // V8 builds a nonzero v128.const at every use (a 64-bit immediate move, movq, punpcklqdq);
+    // a load from a table of the constants is one instruction. Zero stays a v128.const (xorps).
+    if (bits != 0)
+    {
+      u32 index = 0;
+      while (index < s_simd_pool_size && s_simd_pool[index][0] != bits)
+        index++;
+      if (index == s_simd_pool_size && index < s_simd_pool.size())
+      {
+        s_simd_pool[index] = {bits, bits};
+        s_simd_pool_size++;
+      }
+      if (index < s_simd_pool_size)
+      {
+        f.I32Const(0);
+        EmitSimd(V128Load);
+        f.EmitU32(4);
+        f.EmitU32(Ptr(&s_simd_pool[index]));
+        return;
+      }
+    }
     EmitSimd(V128Const);
     for (u32 i = 0; i < 16; i++)
       f.Emit(static_cast<u8>(bits >> (8 * (i % 8))));
@@ -3570,13 +3733,12 @@ public:
   void Force25BitVector(u32 local)
   {
     PushLanesTiny(local, DOUBLE_MIN_NORMAL);
-    f.LocalGet(local);
-    SimdConst(0xFFFF'FFFF'F800'0000);
-    EmitSimd(V128And);
+    // (x & ~0x7FFFFFF) + (x & 0x8000000) == (x + 0x8000000) & ~0xFFFFFFF
     f.LocalGet(local);
     SimdConst(0x800'0000);
-    EmitSimd(V128And);
     EmitSimd(I64x2Add);
+    SimdConst(0xFFFF'FFFF'F000'0000);
+    EmitSimd(V128And);
     f.LocalSet(local);
   }
   // Rounds both lanes of the v128 on the stack to single precision.
@@ -3739,8 +3901,7 @@ public:
     f.Emit(Op::I32Or);
     RoundToSingle(other);
     FastOrInterpreter(op, [&] {
-      StorePS(inst.FD, 0, fr0);
-      StorePS(inst.FD, 1, fr1);
+      StorePSPairF64(inst.FD, fr0, fr1);
     });
   }
 
@@ -3868,9 +4029,10 @@ public:
                   op.fprIsSingle[inst.FC]);
     f.LocalGet(slow);
     FastOrInterpreter(op, [&] {
-      StorePS(inst.FD, 0, fr0);
       if (single)
-        StorePS(inst.FD, 1, fr0);
+        StorePSBoth(inst.FD, fr0);
+      else
+        StorePS(inst.FD, 0, fr0);
     });
   }
 
@@ -3898,8 +4060,7 @@ public:
     }
     f.LocalGet(slow);
     FastOrInterpreter(op, [&] {
-      StorePS(inst.FD, 0, fr0);
-      StorePS(inst.FD, 1, fr1);
+      StorePSPairF64(inst.FD, fr0, fr1);
     });
   }
 
@@ -4099,10 +4260,7 @@ public:
         PushIsTiny(fr0, SINGLE_MIN_NORMAL);
         f.Emit(Op::I32Or);
         RoundToSingle(fr0);
-        FastOrInterpreter(op, [&] {
-          StorePS(inst.FD, 0, fr0);
-          StorePS(inst.FD, 1, fr0);
-        });
+        FastOrInterpreter(op, [&] { StorePSBoth(inst.FD, fr0); });
         return true;
       case 15:  // fctiwz: in range (not NaN), the result is the truncated integer.
         LoadPS(inst.FB, 0);
@@ -4191,8 +4349,7 @@ public:
         f.LocalSet(bits0);
         LoadPSBits(inst.FB, which & 1);
         f.LocalSet(bits1);
-        StorePSBits(inst.FD, 0, bits0);
-        StorePSBits(inst.FD, 1, bits1);
+        StorePSPair(inst.FD, bits0, bits1);
         return true;
       }
       default:
@@ -5350,8 +5507,32 @@ public:
       const SubBlock& block = blocks[k];
       current_block = k;
       listing.clear();
+      // A block that branches back to its own start (copy loops, cache flushes) is a loop of its
+      // own: see EndBlockTo.
+      self_loop = false;
+      if (region)
+      {
+        for (u32 i = 0; i < block.num_instructions; i++)
+        {
+          const PPCAnalyst::CodeOp& op = (*block.code_buffer)[i];
+          if (!op.skip && (op.inst.OPCD == 16 || op.inst.OPCD == 18) &&
+              FixedBranchTarget(op) == block.start)
+          {
+            self_loop = true;
+            break;
+          }
+        }
+      }
+      if (self_loop)
+      {
+        f.Loop();
+        self_loop_depth = f.Depth();
+      }
       CompileBlock(*block.code_buffer, block.num_instructions, block.broken, block.start,
                    block.next_pc, index_base, should_check_fp_exceptions);
+      if (self_loop)
+        f.End();
+      self_loop = false;
       index_base += block.num_instructions;
       if (std::FILE* dump = GetDumpFile())
       {
@@ -5440,6 +5621,9 @@ private:
   u32 region_entry = 0;
   u32 region_index = 0;
   u32 dispatch_depth = 0;
+  // Whether the block being compiled is a loop of its own, and the depth of that loop.
+  bool self_loop = false;
+  u32 self_loop_depth = 0;
   // The depth of each block's label (code after it runs that block), and the block being compiled.
   std::vector<u32> label_depths;
   u32 current_block = 0;
@@ -5597,7 +5781,7 @@ s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
   // which get linked, and for generated code that looks blocks up.
   const AnyCallback callback = AnyCallbackCast(RunWasmBlock);
   std::memcpy(operands.block->normalEntry, &callback, sizeof(callback));
-  s_link_generation++;
+  // No new link generation: nothing cached can name this function yet.
   if (operands.jit->jo.enableBlocklink)
     operands.jit->GetBlockCache()->RelinkBlock(*operands.block);
   operands.function();
@@ -5907,13 +6091,33 @@ void (*JitWasm::GetWasmFunction(const JitBlock& block, bool callable))()
   return operands.function;
 }
 
+bool JitWasm::ContinueTimeslice(u32 target)
+{
+  // What CachedInterpreter::Run does between two blocks when downcount runs out, without
+  // leaving the generated code: go on only if the next block is the one at `target` (no
+  // exception was taken), the CPU still runs, and no code was compiled or invalidated meanwhile.
+  m_ppc_state.pc = target;
+  m_ppc_state.npc = target;
+  const CPU::State* const state = m_system.GetCPU().GetStatePtr();
+  if (*state != CPU::State::Running)
+    return false;
+  const u32 generation = s_link_generation;
+  const u64 cache_clears = s_cache_clears;
+  m_system.GetCoreTiming().Advance();
+  return *state == CPU::State::Running && m_ppc_state.pc == target &&
+         m_ppc_state.downcount > 0 && s_link_generation == generation &&
+         s_cache_clears == cache_clears;
+}
+
 void JitWasm::OnBlockDestroyed(const JitBlock& block)
 {
-  s_link_generation++;
   void (*const function)() = GetWasmFunction(block, false);
   const auto it = function ? m_functions.find(function) : m_functions.end();
   if (it == m_functions.end())
     return;
+  // Only blocks with a function can be named by inline caches and return address stack entries
+  // (Cached Interpreter blocks are destroyed on their way to being compiled, all the time).
+  s_link_generation++;
 
   // The block cache unlinks the block's exits after this, which writes to its link slots. And the
   // block's function may be the one running: an Interpreter store that fills the gather pipe
@@ -6043,6 +6247,10 @@ void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
     if (block.broken)
       add(block.next_pc);
     else if (last && last->opinfo->type == OpType::Branch && !always_taken(last->inst))
+      add(last->address + 4);
+    // mtmsr ends its block (OSDisableInterrupts, OSRestoreInterrupts); its fast path goes on at
+    // the next instruction (EmitMtmsr), which can then be a branch in this function.
+    else if (last && last->inst.OPCD == 31 && last->inst.SUBOP10 == 146)
       add(last->address + 4);
   }
 }

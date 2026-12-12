@@ -37,6 +37,10 @@ public:
   void OnBlockDestroyed(const JitBlock& block) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
   void ClearCache() override;
+  // Called by generated code when downcount ran out at an exit to `target`: starts the next
+  // timeslice (CoreTiming::Advance) with pc = npc = target, and returns whether the code can go
+  // on to the block at `target` instead of returning to the dispatcher.
+  bool ContinueTimeslice(u32 target);
 
   const char* GetName() const override { return "WebAssembly JIT"; }
 
