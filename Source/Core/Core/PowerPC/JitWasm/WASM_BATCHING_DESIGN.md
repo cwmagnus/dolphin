@@ -816,3 +816,15 @@ Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
   every exit a nonzero pointer (a static zero slot, one inline cache entry shared by the exits
   without their own). 153.1, 152.4, 151.8% -> 147.4, 147.3, 149.5% (-3.5%): the shared entry
   misses nearly every time and is rewritten on every block map lookup.
+
+## Session 15 (2026-12-12) -- a return address stack
+
+- Calls (any branch with LK) push their return address, a link slot for it, the link generation
+  and the feature flags on a 32-entry stack in memory; a blr whose target is the top entry (same
+  generation and flags) leaves through that slot, otherwise through its inline cache as before.
+  Counted with DOLPHIN_JITWASM_COUNT in Node on node a, per instruction: fast block map lookups
+  -73%, inline cache exits -65%, nearly all of them linked now. Chrome on node a, race uncapped:
+  150.0, 152.8, 152.4% -> 155.2, 155.7, 155.5% (+2.5%). Selftest 64/64. Off with
+  $DOLPHIN_JITWASM_NO_RAS.
+- Rejected: mimalloc (-sMALLOC=mimalloc). Race 152.3/151.8% vs 150.9/151.5%, and cold boot JIT
+  time in pauses 110-112 ms vs 137-152 ms, with more pause time in all.

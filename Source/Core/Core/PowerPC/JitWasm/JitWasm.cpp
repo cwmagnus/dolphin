@@ -335,6 +335,28 @@ bool UseRegions()
   return enabled;
 }
 
+// Return address stack: calls (branches with LK) push their return address and a link slot for
+// it, and returns (blr) whose target is the top entry tail call the function in that slot. A
+// function called from several places misses its blr's inline cache most of the time; the stack
+// predicts every return of a call made by compiled code. Entries are only used in the link
+// generation and with the feature flags they were pushed in (a slot belongs to its block's data,
+// which is released when the block is). The index only ever grows; it is masked on use.
+constexpr u32 RAS_SIZE = 32;
+struct RasEntry
+{
+  u32 return_address;
+  u32 link_slot;
+  u32 generation;
+  u32 feature_flags;
+};
+alignas(16) std::array<RasEntry, RAS_SIZE> s_ras{};
+u32 s_ras_top = 0;
+bool UseReturnStack()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_RAS") == nullptr;
+  return enabled;
+}
+
 bool CountInstructions()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_COUNT") != nullptr;
@@ -790,12 +812,17 @@ public:
   void ExitBlock(ExitKind kind, u32 link_slot = 0) { ExitBlock(kind, link_slot, downcount); }
   void ExitBlock(ExitKind kind, u32 link_slot, u32 cycles, u32 cache = 0)
   {
+    f.I32Const(link_slot);
+    f.LocalSet(exit_link_slot);
+    ExitBlockWithSlot(kind, cycles, cache);
+  }
+  // Like ExitBlock, with the link slot already in local exit_link_slot.
+  void ExitBlockWithSlot(ExitKind kind, u32 cycles, u32 cache)
+  {
     f.I32Const(cache);
     f.LocalSet(exit_cache);
     f.I32Const(static_cast<u32>(kind));
     f.LocalSet(exit_kind);
-    f.I32Const(link_slot);
-    f.LocalSet(exit_link_slot);
     f.I32Const(cycles);
     f.LocalSet(exit_cycles);
     f.Br(f.Depth() - exit_depth);
@@ -857,6 +884,86 @@ public:
     f.LocalSet(exit_target);
     ExitBlock(ExitKind::Next, 0, downcount, AddExitCache());
   }
+  // A return (bclr without LK) to the address in `local`: through the return address stack's top
+  // entry if it is for this address, else like EndBlockToLocal.
+  void EndBlockReturn(u32 local)
+  {
+    if (!UseReturnStack() || !c.fast_block_map)
+    {
+      EndBlockToLocal(local);
+      return;
+    }
+    // entry = 16 * (--s_ras_top % RAS_SIZE)
+    f.StoreAbs32Begin();
+    f.LoadAbs32(&s_ras_top);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    f.LocalTee(entry);
+    f.StoreAbs32End(&s_ras_top);
+    f.LocalGet(entry);
+    f.I32Const(RAS_SIZE - 1);
+    f.Emit(Op::I32And);
+    f.I32Const(4);
+    f.Emit(Op::I32Shl);
+    f.LocalSet(entry);
+    // exit_link_slot = the entry matches ? its slot : 0
+    const u32 base = Ptr(s_ras.data());
+    f.LocalGet(entry);
+    f.Load(Op::I32Load, base + offsetof(RasEntry, link_slot), 2);
+    f.I32Const(0);
+    f.LocalGet(entry);
+    f.Load(Op::I32Load, base + offsetof(RasEntry, return_address), 2);
+    f.LocalGet(local);
+    f.Emit(Op::I32Eq);
+    f.LocalGet(entry);
+    f.Load(Op::I32Load, base + offsetof(RasEntry, generation), 2);
+    f.LoadAbs32(&s_link_generation);
+    f.Emit(Op::I32Eq);
+    f.Emit(Op::I32And);
+    f.LocalGet(entry);
+    f.Load(Op::I32Load, base + offsetof(RasEntry, feature_flags), 2);
+    f.LoadAbs32(&ppc.feature_flags);
+    f.Emit(Op::I32Eq);
+    f.Emit(Op::I32And);
+    f.Emit(Op::Select);
+    f.LocalSet(exit_link_slot);
+    f.LocalGet(local);
+    f.LocalSet(exit_target);
+    ExitBlockWithSlot(ExitKind::Next, downcount, AddExitCache());
+  }
+  // A call returning to `return_address`: pushes it with a link slot for it.
+  void PushReturn(u32 return_address)
+  {
+    if (!UseReturnStack() || !c.fast_block_map)
+      return;
+    const u32 slot = AddLinkSlot(return_address);
+    const u32 base = Ptr(s_ras.data());
+    f.LoadAbs32(&s_ras_top);
+    f.LocalTee(entry);
+    f.I32Const(RAS_SIZE - 1);
+    f.Emit(Op::I32And);
+    f.I32Const(4);
+    f.Emit(Op::I32Shl);
+    f.LocalSet(a);
+    f.StoreAbs32Begin();
+    f.LocalGet(entry);
+    f.I32Const(1);
+    f.Emit(Op::I32Add);
+    f.StoreAbs32End(&s_ras_top);
+    f.LocalGet(a);
+    f.I32Const(return_address);
+    f.Store(Op::I32Store, base + offsetof(RasEntry, return_address), 2);
+    f.LocalGet(a);
+    f.I32Const(slot);
+    f.Store(Op::I32Store, base + offsetof(RasEntry, link_slot), 2);
+    f.LocalGet(a);
+    f.LoadAbs32(&s_link_generation);
+    f.Store(Op::I32Store, base + offsetof(RasEntry, generation), 2);
+    f.LocalGet(a);
+    f.LoadAbs32(&ppc.feature_flags);
+    f.Store(Op::I32Store, base + offsetof(RasEntry, feature_flags), 2);
+  }
+
   // After an Interpreter instruction that set npc.
   void EndBlockFromNpc()
   {
@@ -2202,7 +2309,10 @@ public:
       if (always && next_address == target && op.branchAction != PPCAnalyst::BranchAction::IdleLoop)
       {
         if (link)
+        {
           StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+          PushReturn(op.address + 4);
+        }
         return true;
       }
       if (inst.OPCD == 18)
@@ -2215,7 +2325,10 @@ public:
         f.If();
       }
       if (link)
+      {
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+        PushReturn(op.address + 4);
+      }
       EmitIdle(op, block_start, target);
       EndBlockTo(target);
       if (inst.OPCD == 16)
@@ -2241,9 +2354,15 @@ public:
       BranchCondition(inst.BO_2, inst.BI_2, is_lr);
       f.If();
       if (inst.LK_3)
+      {
         StoreConst(&ppc.spr[SPR_LR], op.address + 4);
+        PushReturn(op.address + 4);
+      }
       EmitIdle(op, block_start, std::nullopt);
-      EndBlockToLocal(value);
+      if (is_lr && !inst.LK_3)
+        EndBlockReturn(value);
+      else
+        EndBlockToLocal(value);
       f.End();
       return true;
     }
@@ -6031,8 +6150,9 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
       max_exit_caches += (*block.code_buffer)[i].canEndBlock ? 1 : 0;
   }
   data.instructions = std::make_unique<UGeckoInstruction[]>(std::max<u32>(total_instructions, 1));
-  // At most one exit with a fixed target per instruction, plus the end of each block.
-  data.link_slots = std::make_unique<u32[]>(total_instructions + blocks.size());
+  // At most one exit with a fixed target per instruction, plus the end of each block, plus a
+  // return address stack slot per call (BlockCompiler::PushReturn).
+  data.link_slots = std::make_unique<u32[]>(2 * total_instructions + blocks.size());
   data.exit_caches = std::make_unique<u32[]>(4 * max_exit_caches);
 
   if (!m_batch)
