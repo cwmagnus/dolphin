@@ -51,7 +51,19 @@ GPU process into linear memory and uploaded again by the page (about 1.2 ms of g
 a frame at 704x528 on the slower machine). Nothing known avoids the copy while the video thread
 never returns to its event loop (see dolphin_webgl_present in library_dolphin.js).
 
-## 6. Smaller things
+## 6. GPU stalls of 400 - 500 ms on Intel graphics during a cold boot
+
+On the slower machine (Core Ultra 5 235T, Intel graphics, Chrome 159 on ANGLE/D3D11) a cold boot
+of Mario Kart Wii has three pauses of 380 - 560 ms in which Dolphin does almost nothing (no JIT,
+no shader compiles, 17 ms of emulated time). A trace with `disabled-by-default-gpu.decoder` shows
+each as one kGetBufferSubDataCHROMIUM (the frame readback) taking 400 - 500 ms in the GPU
+process: mapping the buffer waits for the GPU, which is busy. Chrome's own page rasterizing
+stalls the same way (a 371 ms DoEndRasterCHROMIUM::Flush). Ruled out: the readback's size
+(704x528 now), how many swaps later the frame is taken, background shader compiling (the same
+with ShaderCompilationMode=0, when every pipeline was compiled at boot), and a driver shader cache
+being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on that machine.
+
+## 7. Smaller things
 
 - The minimap's track outline is missing in a race loaded from `mkw_race.sav`: the state was made
   by the Node build, which draws nothing, and the outline is a copy of the screen made once when
