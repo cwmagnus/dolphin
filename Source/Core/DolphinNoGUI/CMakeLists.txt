@@ -117,6 +117,10 @@ if(EMSCRIPTEN)
     target_compile_definitions(dolphin-nogui PRIVATE DOLPHIN_WEB)
     target_link_options(dolphin-nogui PRIVATE
       -sENVIRONMENT=web,worker
+      # WebGL 2 calls that take an offset into the heap instead of a new typed array per call
+      # (bufferData, texImage2D... several per draw). Emscripten only uses them with memory over
+      # 2 GB when Firefox 151 (which fixed a bug with large offsets) is the oldest one supported.
+      -sMIN_FIREFOX_VERSION=151
       # The page calls callMain() once a game has been chosen, and these (Source/Web/main.js).
       -sINVOKE_RUN=0
       -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_request_capture,_dolphin_web_save_state,_dolphin_web_set_speed_limit

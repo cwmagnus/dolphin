@@ -8,14 +8,18 @@
 // and talks to it through the exported dolphin_web_* functions below. Rendering is done by
 // GLContextWebGL on the emulation thread.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <string>
 #include <thread>
 
 #include <emscripten/emscripten.h>
+#include <emscripten/html5.h>
 #include <emscripten/wasmfs.h>
 
 #include "Common/Logging/Log.h"
@@ -25,6 +29,23 @@
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
 #include "VideoCommon/PerformanceMetrics.h"
+
+// Emscripten's clock_gettime goes through the WASI clock_time_get import, which takes and
+// returns its 64-bit values as BigInts: two allocations per call, and every steady_clock::now() is
+// one (timers, waits with a timeout, the throttle). The monotonic and real time clocks come from
+// the same sources here, emscripten_get_now() (performance.now()) and emscripten_date_now()
+// (Date.now()), as plain doubles. This overrides libc's weak clock_gettime.
+extern "C" int __clock_gettime(clockid_t clk, struct timespec* ts);
+extern "C" int clock_gettime(clockid_t clk, struct timespec* ts)
+{
+  if (clk != CLOCK_MONOTONIC && clk != CLOCK_REALTIME)
+    return __clock_gettime(clk, ts);
+  const double ms = clk == CLOCK_MONOTONIC ? emscripten_get_now() : emscripten_date_now();
+  const double seconds = std::floor(ms / 1000.0);
+  ts->tv_sec = static_cast<time_t>(seconds);
+  ts->tv_nsec = std::min(static_cast<long>((ms - seconds * 1000.0) * 1e6), 999'999'999L);
+  return 0;
+}
 
 namespace
 {

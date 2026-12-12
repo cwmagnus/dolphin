@@ -314,6 +314,9 @@ void GLContextWebGL::Swap()
       }
       glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
                    nullptr);
+      // Send the frame to the GPU now: otherwise the commands may wait in the command buffer
+      // until the getBufferSubData one swap later, which then waits for the whole frame.
+      glFlush();
       next.width = m_backbuffer_width;
       next.height = m_backbuffer_height;
       m_readbacks_pending++;
