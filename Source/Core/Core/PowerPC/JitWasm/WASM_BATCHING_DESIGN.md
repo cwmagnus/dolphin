@@ -731,3 +731,24 @@ understood yet: the worker's instances, or the Cached Interpreter code that the 
 
 Left: a module of one function of 198 KiB took 29 ms to install (a region that big compiles
 slowly however it is called).
+
+## Session 13 (2026-12-12) -- a slower machine: the frame readback held up the CPU thread
+
+Chrome on node a (Core Ultra 5 235T, Intel graphics, display at 300%) ran the race from the save
+state at 94-98% even without a speed limit. A trace with V8's sampling profiler
+(`disabled-by-default-v8.cpu_profiler`, Chrome started with `--remote-debugging-port`, a build
+with `-Profiling` for names) gave each thread's time:
+- The CPU thread: 85% JIT code, waiting 4.4%, all of it in `CoreTiming::Idle` (the idle skip
+  syncs the GPU: the CPU thread waits for the video thread).
+- The video thread: 47% in `readPixels`, all of it the presented frame in
+  `GLContextWebGL::Swap`. A readback into memory waits for the GPU to finish the frame.
+
+Shrinking the backbuffer to a ninth (744x558) changed nothing: the wait is for the GPU, not the
+bytes. So the frame is now read into a pixel pack buffer, which doesn't wait, and taken from it
+with getBufferSubData at the next swap; the page shows each frame one swap later. Fences would
+say when it is ready, but WebGL updates their status only between tasks.
+`$DOLPHIN_WEB_SYNC_READBACK` brings back the old readback.
+
+| node a, race uncapped, a fresh Chrome each run | sync readback | pixel pack buffer |
+|---|---|---|
+| speed over 15-45 s, three pairs | 93.5, 94.6, 94.0% | 108.3, 106.0, 107.3% |

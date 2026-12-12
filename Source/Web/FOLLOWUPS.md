@@ -44,7 +44,15 @@ Some installs take 20 - 120 ms ("[jit] slow install" in the log). One kind is un
 region of one function of 80 - 200 KiB. To try: a cap on a region's size. The others (ordinary
 modules, 60 - 120 ms) are not explained.
 
-## 5. Smaller things
+## 5. Frames are read back at the canvas's full device-pixel size
+
+Each frame is read back at the size of the visible canvas in device pixels: 2232x1674 (15 MB a
+frame) on a display at 300% scaling, for a game that outputs 640x528. Since the readback stopped
+waiting for the GPU it costs no emulation speed (744x558 measured the same), but it is copying
+and uploading for nothing (the page's main thread spends 5% of its time in texSubImage2D). To
+try: a backbuffer no bigger than the output at the internal resolution, scaled up by the page.
+
+## 6. Smaller things
 
 - The minimap's track outline is missing in a race loaded from `mkw_race.sav`: the state was made
   by the Node build, which draws nothing, and the outline is a copy of the screen made once when

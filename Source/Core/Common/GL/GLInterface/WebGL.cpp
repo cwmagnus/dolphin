@@ -27,6 +27,9 @@ void dolphin_webgl_resize_canvas(const char* id, int width, int height);
 void dolphin_webgl_present(const u8* pixels, int width, int height);
 void dolphin_webgl_capture(const u8* pixels, int width, int height);
 void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context, int mode);
+// WebGL 2's getBufferSubData, from Emscripten's <webgl/webgl2.h> (whose GL declarations would
+// clash with Dolphin's).
+void emscripten_glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void* data);
 }
 
 namespace
@@ -211,40 +214,85 @@ void GLContextWebGL::Update()
 void GLContextWebGL::Swap()
 {
   ReportHitch();
-  if (s_capture_requested.exchange(false))
-  {
-    // The finished frame is in the default framebuffer until the present below takes it.
-    GLint read_framebuffer = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    std::vector<u8> pixels(size_t{m_backbuffer_width} * m_backbuffer_height * 4);
-    glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
-                 pixels.data());
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
-    dolphin_webgl_capture(pixels.data(), static_cast<int>(m_backbuffer_width),
-                          static_cast<int>(m_backbuffer_height));
-  }
-
-  if (s_frames_in_flight.load() >= MAX_FRAMES_IN_FLIGHT)
-    return;
-
-  s_frames_in_flight.fetch_add(1);
+  // The finished frame is in the default framebuffer.
   GLint read_framebuffer = 0, pack_buffer = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
   glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+  if (s_capture_requested.exchange(false))
+  {
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    std::vector<u8> pixels(size_t{m_backbuffer_width} * m_backbuffer_height * 4);
+    glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
+                 pixels.data());
+    dolphin_webgl_capture(pixels.data(), static_cast<int>(m_backbuffer_width),
+                          static_cast<int>(m_backbuffer_height));
+  }
+
   // Two buffers in turn: with fewer than MAX_FRAMES_IN_FLIGHT frames out, the page can only
   // still be reading the one written last.
   static std::array<std::vector<u8>, MAX_FRAMES_IN_FLIGHT> s_frames;
   static size_t s_next_frame = 0;
-  std::vector<u8>& frame = s_frames[s_next_frame];
-  s_next_frame = (s_next_frame + 1) % s_frames.size();
-  frame.resize(size_t{m_backbuffer_width} * m_backbuffer_height * 4);
-  glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
-               frame.data());
-  dolphin_webgl_present(frame.data(), static_cast<int>(m_backbuffer_width),
-                        static_cast<int>(m_backbuffer_height));
+  const auto present = [&](u32 width, u32 height, const auto& fill) {
+    s_frames_in_flight.fetch_add(1);
+    std::vector<u8>& frame = s_frames[s_next_frame];
+    s_next_frame = (s_next_frame + 1) % s_frames.size();
+    frame.resize(size_t{width} * height * 4);
+    fill(frame.data(), frame.size());
+    dolphin_webgl_present(frame.data(), static_cast<int>(width), static_cast<int>(height));
+  };
+
+  // A glReadPixels into memory waits until the GPU has finished the frame, and this thread is
+  // the video thread: the CPU thread then waits for it whenever the game idles (CoreTiming::Idle
+  // syncs the GPU). So the frame is read into a pixel pack buffer, which doesn't wait, and taken
+  // from there at the next swap, when the GPU has long finished it. The page shows each frame one
+  // swap later. (Fence sync objects would say when it is ready, but WebGL only updates their
+  // status between tasks, and this thread never returns to its event loop.)
+  // $DOLPHIN_WEB_SYNC_READBACK reads each frame back at once, as before.
+  static const bool sync_readback = std::getenv("DOLPHIN_WEB_SYNC_READBACK") != nullptr;
+  if (sync_readback)
+  {
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (s_frames_in_flight.load() < MAX_FRAMES_IN_FLIGHT)
+    {
+      present(m_backbuffer_width, m_backbuffer_height, [&](u8* data, size_t) {
+        glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
+                     data);
+      });
+    }
+  }
+  else
+  {
+    if (m_readback_buffer == 0)
+      glGenBuffers(1, &m_readback_buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_readback_buffer);
+    // The frame read at the last swap. The page could take it then (frames in flight only go
+    // down meanwhile), so it is sent now.
+    if (m_readback_pending)
+    {
+      m_readback_pending = false;
+      present(m_readback_width, m_readback_height, [](u8* data, size_t size) {
+        emscripten_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size),
+                                      data);
+      });
+    }
+    if (s_frames_in_flight.load() < MAX_FRAMES_IN_FLIGHT)
+    {
+      const size_t size = size_t{m_backbuffer_width} * m_backbuffer_height * 4;
+      if (size != m_readback_size)
+      {
+        glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(size), nullptr,
+                     GL_STREAM_READ);
+        m_readback_size = size;
+      }
+      glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
+                   nullptr);
+      m_readback_width = m_backbuffer_width;
+      m_readback_height = m_backbuffer_height;
+      m_readback_pending = true;
+    }
+  }
   glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
   glBindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
 }
