@@ -828,3 +828,45 @@ Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
   $DOLPHIN_JITWASM_NO_RAS.
 - Rejected: mimalloc (-sMALLOC=mimalloc). Race 152.3/151.8% vs 150.9/151.5%, and cold boot JIT
   time in pauses 110-112 ms vs 137-152 ms, with more pause time in all.
+- Fix: calls whose blr the analyzer also followed (PPCAnalyst sets skipLRStack) pushed a return
+  address stack entry that nothing popped, so every return up the call chain missed. 158.6 ->
+  164.6% (three runs each), the biggest gain of the session.
+
+## Session 16 (2026-12-12) -- two more rounds of code review, timeslices
+
+Twelve more reviews, then twelve more (exits, loads/stores, scalar FP, paired singles, ALU and
+branches, the CPU thread's loop, DSP, vertex loading, OGL draws, frame path, build flags, compile
+pauses; then HLE, regions, V8 code shape, tier-up, Interpreter fallbacks, MMIO, CPU/GPU sync,
+single core, GPU command decoding, texture decoding, allocation, graphics defaults). Measured on
+node a, Chrome, race uncapped, three alternating runs each:
+
+- Timeslices of 24,000 cycles instead of 20,000 (web only): a Wii VI half-line is 23,166 cycles,
+  so every half-line took two timeslices. 155.2 -> 156.6% (+1.2%).
+- When downcount runs out at an exit, generated code starts the next timeslice itself
+  (JitWasm::ContinueTimeslice: CoreTiming::Advance) and goes on to the next block, instead of
+  returning to the dispatcher; it returns only if an exception was taken, the CPU stops, or code
+  was compiled or invalidated meanwhile. In regions the out-of-cycles back edges do the same.
+  155.5 -> 159.5% (+2.6%). A first version went through the exit code after a "no" from the
+  helper and lost interrupts (wrong code at the exception vector): the selftest has no
+  interrupts, the Node race showed it. $DOLPHIN_JITWASM_NO_TIMESLICE_HELPER turns it off.
+- Link generation bumped only when a block with a function is destroyed (it was bumped for every
+  Cached Interpreter block destroyed on its way to compilation, and when a new function went
+  live, throwing away all inline caches and return stack entries each time): 163.7 -> 164.0%.
+- A region goes on after mtmsr (OSDisable/RestoreInterrupts), glFlush after the frame readback,
+  WebGL calls without a typed array per call (-sMIN_FIREFOX_VERSION=151 lets Emscripten use the
+  garbage-free WebGL 2 entry points with memory over 2 GB): 164.0 -> 166.2%, but measured with
+  -sGROWABLE_ARRAYBUFFERS=2 too, and that combination shows a black picture (the garbage-free
+  calls pass views of the resizable buffer, which WebGL doesn't take); the readback failing may
+  account for the gain. Growable buffers were dropped (155.1 -> 155.9%, noise); the rest stays,
+  NOT measured in the working configuration.
+- Neutral, kept (correct, selftest 64/64): a shorter Force25Bit ((x + 2^27) & ~(2^28 - 1)),
+  16-bit byte swaps with a multiply, nonzero v128 constants loaded from a table, XER[SO] tested
+  with an AND, the decremented CTR reused, blocks that branch to their own start as wasm loops,
+  register halves written with one v128 store, clock_gettime without BigInts.
+- Rejected: following up to 8 branches per block (PPCAnalyst's limit is 2): 164.6 -> 134.5%.
+  A runtime FPSCR[NI] check in front of the tiny-result checks (a load and a typed if per FP
+  op): 155 -> 144%. No GPRs cached in locals: 166 -> 158%; caching only written ones: noise.
+  mimalloc (session 15).
+- Benchmarks on node a are only comparable with the page hidden: with the test Chrome visible on
+  that machine's desktop the race stays near 100% even uncapped (minimizing the window took a
+  running game from 100% to 118%). All numbers above are from the hidden state.

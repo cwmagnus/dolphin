@@ -76,26 +76,69 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
 - Dual core is the web default; Pokemon XD needs single core (its game settings ask for it).
 - `Tools/web/node-pre.js` and `Source/Web/jit-warmup-worker.js` have the first-calls code twice.
 
-## 8. Untested ideas from the code review (2026-12-12)
+## 8. A visible page runs no faster than the display on the slower machine
 
-Twelve read-only reviews; what was measured is in WASM_BATCHING_DESIGN.md, session 14. Left,
+On node a (Intel graphics) the race stays near 100% with the page visible, even with "Cap frame
+rate" off; minimized, the same running game went to 118% within seconds, and the benchmarks
+(hidden page) reach 160%+. Probably the frame readback (getBufferSubData) waiting for a GPU that
+also serves the visible desktop at the display's rate. Not looked into; it matters when a game
+runs below full speed with the page visible. Rendering into a canvas the page shows directly
+(see 10, JSPI) would remove the readback.
+
+## 9. Correctness issues found by the reviews
+
+- Integer loads and stores in JitWasm have no page-crossing check (FPMemoryAccess has one): an
+  unaligned lwz/stw in the last bytes of a 128 KiB BAT page uses the next host bytes, which is
+  only right where pages are contiguous on the host (inside MEM1, not at its end or MEM2's).
+- Games that use the MMU page table (Rogue Squadron II/III...) take the slow path on every
+  access: on wasm32 WantsPageTableMappings() is false and the JIT's table only holds BAT
+  mappings. A 4 KiB-granular table filled from MMU::PageTableUpdated would fix it.
+- -sGROWABLE_ARRAYBUFFERS=2 together with the garbage-free WebGL calls (-sMIN_FIREFOX_VERSION=151)
+  gives a black picture: WebGL doesn't take views of a resizable buffer. Only the second is used.
+
+## 10. Untested ideas from three rounds of code review (2026-12-12)
+
+36 read-only reviews; what was measured is in WASM_BATCHING_DESIGN.md, sessions 14-16. Left,
 roughly by expected value (estimates from reading code, not measured):
 
-- **JIT code (the CPU thread's 88%):**
-  - Compile for FPSCR[NI] = 0 and drop the tiny-result checks (needs invalidation when NI changes).
-  - Keep downcount in a local per function (store/reload around every helper call).
-  - Page table entries holding host - guest offsets (saves the mask and add of every access).
-  - lfd/stfd with v128 (byte-swap shuffle); cror/crxor on the 64-bit CR form; the HID2/GQR check
-    of psq_l/psq_st once per function; inline frsqrte/fres (count them first).
-  - Region br_table listing only the blocks that loops branch back to (fewer phis; code size).
-- **Compile pauses:** move wasm generation to a helper thread while blocks run in the Cached
-  Interpreter (most of the JIT part of a load pause); inline byte emission in WasmModuleBuilder;
-  mimalloc (`-sMALLOC=mimalloc`, guard the mallinfo call); fewer HLE lookups during analysis.
-- **Video thread:** a vertex loader that runs one attribute over all vertices (2-3x on vertex
-  loading, matters for single core); XXH3 for small texture hashes; primitive restart on WebGL
-  (WebGL 2 always has it); skipping index/uniform uploads equal to the last one; the BlockingLoop
-  idle spin re-running the whole loop body (power, not speed).
-- **Boot (~1.3 s to the first frame on a slower machine):** SYSCONF is written about 7 times per
-  boot (skip unchanged saves); start the apploader while the video backend initializes; one stat
-  per file check instead of two to four on OPFS; skip the Wii settings backup/restore on web.
-- **Build:** LTO (off now) for the C++ parts; a cheaper clock_gettime than Emscripten's JS one.
+- **JIT code:**
+  - Compile-time FPSCR[NI] as a feature flag (FEATURE_FLAG_FPSCR_NI set only for JitWasm,
+    updated in RoundingModeUpdated/RecalculateAllFeatureFlags; mtfs* leave the block when the
+    flags change): with NI clear, plain arithmetic, frsp and ps_sum drop their tiny checks (a
+    runtime check of NI was 7% slower; check first that MKW runs with NI clear).
+  - The link test at each exit, sharing only the outcome (three exit tails: link slot, dynamic,
+    exception) instead of five exit locals as phis and run-time tests of them.
+  - Bulk dcbf/dcbi/dcbst and byte/word copy self-loops (one range check, then the whole loop).
+  - CTR and downcount in locals inside self-loops.
+  - Returns that stay in the function when the return address is a block of the region.
+  - Regions with several entries (thunks), for memory and compiles; don't follow calls into
+    big or looping callees (the IDCT is compiled 16 times).
+  - A lwz whose register is only stored again (struct copies) keeps the loaded bytes: no swaps.
+  - lfd/stfd with a v128 byte reverse; cror/crxor on the 64-bit CR form; the HID2[LSQE] check
+    at compile time and the GQR compare without shifts; inline frsqrte/fres; static branch hints
+    from the PowerPC prediction bit.
+  - The warm-up worker is only sent functions entered 8 times from the dispatcher, which hardly
+    happens now that nearly all exits are linked.
+  - Respeculation counts misses over a function's whole life (never reset), so rare misses
+    eventually recompile.
+- **CPU thread:** DSP HLE's accelerator reads inlined (std::function and virtual calls per
+  sample, ~1%); idle skip waiting for the FIFO to drain rather than a whole video loop pass;
+  fewer locked operations per 32-byte gather pipe burst.
+- **Compile pauses:** wasm generation on a helper thread while blocks run in the Cached
+  Interpreter; new WebAssembly.Module in the worker (if V8 shares the compiled module); compiled
+  functions kept across cache clears and state loads; cheaper analysis (HLE map lookups, RangeSet
+  inserts per instruction).
+- **Video thread (matters for single core):** the vertex loader running one attribute over all
+  vertices (2-3x on vertex loading); XF/CP writes of unchanged values not flushing; shader UIDs
+  only rebuilt when their inputs change; XXH3 when the sampled texture hash reads every byte
+  anyway; the bound-texture re-hash once per frame; primitive restart on WebGL; the video loop's
+  empty passes; FIFO data consumed in bigger chunks.
+- **Frame path:** read back only the picture, not the letterbox bars (the race is 16:9 in a 4:3
+  canvas: about a quarter of every frame is black); acknowledge only frames the page drew; render
+  into the visible canvas through JSPI (no readback at all).
+- **Loading pauses:** compile Source/Core/VideoCommon/TextureDecoder_ARM64.cpp (NEON) on
+  Emscripten, whose arm_neon.h emulation maps vqtbl1q_u8 to i8x16.swizzle (generic C decoding
+  now).
+- **Boot (~1.3 s to the first frame on a slower machine):** SYSCONF written about 7 times per
+  boot; the apploader while the video backend initializes; fewer stats per file check on OPFS.
+- **Build:** ThinLTO; -mtail-call.
