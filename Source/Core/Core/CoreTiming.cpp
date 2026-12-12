@@ -35,7 +35,13 @@
 
 namespace CoreTiming
 {
+#ifdef __EMSCRIPTEN__
+// A bit over a Wii VI half-line (23,166 cycles, 23,328 in PAL), the most frequent event: with
+// 20,000 every half-line took two timeslices, and each costs a trip through the dispatcher.
+static constexpr int MAX_SLICE_LENGTH = 24000;
+#else
 static constexpr int MAX_SLICE_LENGTH = 20000;
+#endif
 
 static void EmptyTimedCallback(Core::System& system, u64 userdata, s64 cyclesLate)
 {
