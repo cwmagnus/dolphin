@@ -32,6 +32,7 @@ namespace Op
 {
 enum : u8
 {
+  Unreachable = 0x00,
   Nop = 0x01,
   Block = 0x02,
   Loop = 0x03,

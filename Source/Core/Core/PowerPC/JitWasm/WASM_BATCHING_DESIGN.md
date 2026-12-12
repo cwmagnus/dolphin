@@ -870,3 +870,16 @@ node a, Chrome, race uncapped, three alternating runs each:
 - Benchmarks on node a are only comparable with the page hidden: with the test Chrome visible on
   that machine's desktop the race stays near 100% even uncapped (minimizing the window took a
   running game from 100% to 118%). All numbers above are from the hidden state.
+- Exit tails: exits to a fixed target and predicted returns take the cycles off downcount and test
+  their link slot where they are, then branch to one tail per function that writes the registers
+  back and tail calls the function in exit_fn; only the rest (not linked, out of cycles, dynamic
+  exits, exceptions) set the five exit locals and go through the shared exit code. Same build,
+  $DOLPHIN_JITWASM_NO_EXIT_TAILS off/on, alternating: Chrome on node a 107.2/109.7/105.2% ->
+  118.6/116.0/111.6% (+7.5%; node a was in its slower state, see below); Node on node a, six
+  pairs, +1.8% (Node ignores the branch hints). Selftest 64/64.
+- MKW runs with FPSCR[NI] set (FPSCR a6304004 in the race; NI changed once, at the state load):
+  a compile-time NI = 0 would not help this game.
+- From the afternoon on, node a ran every build (old baselines too) at ~100% with the test page
+  visible and 100-118% minimized, against 164% before: someone on its desktop (the console
+  session active, AnyDesk running). Comparisons since are same-build switches or alternating
+  pairs in that state, or Node runs there (Node's race on node a is stable to ~0.5%).

@@ -362,6 +362,11 @@ u32 s_ras_top = 0;
 // removed or moved (generated code has their addresses).
 alignas(16) std::array<std::array<u64, 2>, 64> s_simd_pool{};
 u32 s_simd_pool_size = 0;
+bool UseExitTails()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_EXIT_TAILS") == nullptr;
+  return enabled;
+}
 bool UseTimesliceHelper()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_TIMESLICE_HELPER") == nullptr;
@@ -732,6 +737,7 @@ public:
     exit_link_slot = f.AddLocal(ValType::I32);
     exit_cache = f.AddLocal(ValType::I32);
     exit_target = f.AddLocal(ValType::I32);
+    exit_fn = f.AddLocal(ValType::I32);
     entry = f.AddLocal(ValType::I32);
     a = f.AddLocal(ValType::I32);
     b = f.AddLocal(ValType::I32);
@@ -912,9 +918,35 @@ public:
       ExitBlock(ExitKind::Next, 0, 0);
       return;
     }
+    const u32 slot = AddLinkSlot(target);
+    if (exit_tails)
+    {
+      // downcount -= cycles; while it's positive, a linked target is called right away.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
+      f.StoreAbs32End(&ppc.downcount);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.IfLikely();
+      f.I32Const(0);
+      f.Load(Op::I32Load, slot, 2);
+      f.LocalTee(exit_fn);
+      f.Likely();
+      f.BrIf(f.Depth() - call_depth);
+      f.End();
+      // Not linked, or out of cycles: the exit code, with the cycles already taken.
+      f.I32Const(target);
+      f.LocalSet(exit_target);
+      ExitBlock(ExitKind::Next, slot, 0);
+      return;
+    }
     f.I32Const(target);
     f.LocalSet(exit_target);
-    ExitBlock(ExitKind::Next, AddLinkSlot(target));
+    ExitBlock(ExitKind::Next, slot);
   }
   // Out of cycles at a branch to `target` in this function: starts the next timeslice
   // (JitWasm::ContinueTimeslice) like the dispatcher would, and if this function can go on,
@@ -992,9 +1024,35 @@ public:
     f.Emit(Op::I32And);
     f.Emit(Op::Select);
     f.LocalSet(exit_link_slot);
+    u32 cycles = downcount;
+    if (exit_tails)
+    {
+      // As in EndBlockTo: a predicted return to a linked block is called right away.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
+      f.StoreAbs32End(&ppc.downcount);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.LocalGet(exit_link_slot);
+      f.I32Const(0);
+      f.Emit(Op::I32Ne);
+      f.Emit(Op::I32And);
+      f.IfLikely();
+      f.LocalGet(exit_link_slot);
+      f.Load(Op::I32Load, 0, 2);
+      f.LocalTee(exit_fn);
+      f.Likely();
+      f.BrIf(f.Depth() - call_depth);
+      f.End();
+      cycles = 0;
+    }
     f.LocalGet(local);
     f.LocalSet(exit_target);
-    ExitBlockWithSlot(ExitKind::Next, downcount, AddExitCache());
+    ExitBlockWithSlot(ExitKind::Next, cycles, AddExitCache());
   }
   // A call returning to `return_address`: pushes it with a link slot for it.
   void PushReturn(u32 return_address)
@@ -5461,6 +5519,15 @@ public:
     // Every exit branches out of this block to the exit code (ExitBlock).
     f.Block();
     exit_depth = f.Depth();
+    // Exits to a linked block test the link where they are and branch out of this one to a tail
+    // that writes the registers back and calls the function in exit_fn: one value passed along
+    // instead of the five locals the exit code tests (kind, cycles, slot, cache, target).
+    exit_tails = UseExitTails() && c.fast_block_map && !c.perfmon;
+    if (exit_tails)
+    {
+      f.Block();
+      call_depth = f.Depth();
+    }
 
     const u32 num_blocks = static_cast<u32>(blocks.size());
     if (region)
@@ -5543,6 +5610,17 @@ public:
     }
     if (region)
       f.End();
+    if (exit_tails)
+    {
+      // Every block ends with an exit.
+      f.Emit(Op::Unreachable);
+      f.End();
+      FlushGprs(written_gprs);
+      FlushCRs(written_crs);
+      CountExit(0);
+      f.LocalGet(exit_fn);
+      f.ReturnCallIndirect(type_v);
+    }
     f.End();
     EmitExitCode();
     // Warm-up calls land here, after all the function's code.
@@ -5598,6 +5676,11 @@ private:
   u32 num_exit_caches = 0;
   u32 max_exit_caches = 0;
   u32 exit_target = 0;
+  // Exit tails (see Compile): the block exits branch out of to call the function in exit_fn,
+  // after writing the registers back. 0 without them.
+  u32 call_depth = 0;
+  u32 exit_fn = 0;
+  bool exit_tails = false;
 
   // Link slots (one per exit with a fixed target at most, so num_instructions + 1) and the
   // block's exits for the block cache.
