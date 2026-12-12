@@ -812,3 +812,7 @@ Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
   analyzer's fprIsSingle is only good for lane 0 (scalar fmr/fneg/fsel leave lane 1 as it was),
   so the paired paths use their own both-lanes mask (BlockCompiler::ps_single_lanes). 150.8,
   149.8, 151.7% -> 153.6, 152.3, 152.4% (+2%). Selftest 64/64.
+- Rejected: dropping the exit code's "has a link slot" / "has an inline cache" tests by giving
+  every exit a nonzero pointer (a static zero slot, one inline cache entry shared by the exits
+  without their own). 153.1, 152.4, 151.8% -> 147.4, 147.3, 149.5% (-3.5%): the shared entry
+  misses nearly every time and is rewritten on every block map lookup.
