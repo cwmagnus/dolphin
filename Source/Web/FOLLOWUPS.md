@@ -75,3 +75,27 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
 - No audio backend on web.
 - Dual core is the web default; Pokemon XD needs single core (its game settings ask for it).
 - `Tools/web/node-pre.js` and `Source/Web/jit-warmup-worker.js` have the first-calls code twice.
+
+## 8. Untested ideas from the code review (2026-12-12)
+
+Twelve read-only reviews; what was measured is in WASM_BATCHING_DESIGN.md, session 14. Left,
+roughly by expected value (estimates from reading code, not measured):
+
+- **JIT code (the CPU thread's 88%):**
+  - Compile for FPSCR[NI] = 0 and drop the tiny-result checks (needs invalidation when NI changes).
+  - Keep downcount in a local per function (store/reload around every helper call).
+  - Page table entries holding host - guest offsets (saves the mask and add of every access).
+  - lfd/stfd with v128 (byte-swap shuffle); cror/crxor on the 64-bit CR form; the HID2/GQR check
+    of psq_l/psq_st once per function; inline frsqrte/fres (count them first).
+  - Region br_table listing only the blocks that loops branch back to (fewer phis; code size).
+- **Compile pauses:** move wasm generation to a helper thread while blocks run in the Cached
+  Interpreter (most of the JIT part of a load pause); inline byte emission in WasmModuleBuilder;
+  mimalloc (`-sMALLOC=mimalloc`, guard the mallinfo call); fewer HLE lookups during analysis.
+- **Video thread:** a vertex loader that runs one attribute over all vertices (2-3x on vertex
+  loading, matters for single core); XXH3 for small texture hashes; primitive restart on WebGL
+  (WebGL 2 always has it); skipping index/uniform uploads equal to the last one; the BlockingLoop
+  idle spin re-running the whole loop body (power, not speed).
+- **Boot (~1.3 s to the first frame on a slower machine):** SYSCONF is written about 7 times per
+  boot (skip unchanged saves); start the apploader while the video backend initializes; one stat
+  per file check instead of two to four on OPFS; skip the Wii settings backup/restore on web.
+- **Build:** LTO (off now) for the C++ parts; a cheaper clock_gettime than Emscripten's JS one.
