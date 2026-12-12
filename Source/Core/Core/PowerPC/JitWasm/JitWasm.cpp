@@ -1128,15 +1128,18 @@ public:
     f.I64Const(63);
     f.Emit(Op::I64Shl);
     f.Emit(Op::I64Or);
-    // Replace the SO bit with XER[SO].
+    // Replace the SO bit with XER[SO]. SO is sticky and only set by overflow-enabled
+    // instructions and mtxer, which games hardly use, so setting it is the unlikely path.
     f.I64Const(~(s64{1} << PowerPC::CR_EMU_SO_BIT));
     f.Emit(Op::I64And);
+    f.LocalSet(cr);
     LoadXerSO();
-    f.Emit(Op::I64ExtendI32U);
-    f.I64Const(PowerPC::CR_EMU_SO_BIT);
-    f.Emit(Op::I64Shl);
+    f.IfUnlikely();
+    f.LocalGet(cr);
+    f.I64Const(s64{1} << PowerPC::CR_EMU_SO_BIT);
     f.Emit(Op::I64Or);
     f.LocalSet(cr);
+    f.End();
     StoreCRField(0, cr);
   }
 
@@ -1350,21 +1353,21 @@ public:
     f.LocalTee(bits0);
     f.I64Const(~(s64{1} << PowerPC::CR_EMU_SO_BIT));
     f.Emit(Op::I64And);
+    f.LocalSet(cr);
+    // XER[SO] is hardly ever set (see UpdateCR0): its bits are added on the unlikely path.
     LoadXerSO();
-    f.LocalTee(entry);
-    f.Emit(Op::I64ExtendI32U);
-    f.I64Const(PowerPC::CR_EMU_SO_BIT);
-    f.Emit(Op::I64Shl);
+    f.IfUnlikely();
+    f.LocalGet(cr);
+    f.I64Const(s64{1} << PowerPC::CR_EMU_SO_BIT);
     f.Emit(Op::I64Or);
-    f.LocalGet(entry);
     f.LocalGet(bits0);
     f.Emit(Op::I64Eqz);
-    f.Emit(Op::I32And);
     f.Emit(Op::I64ExtendI32U);
     f.I64Const(63);
     f.Emit(Op::I64Shl);
     f.Emit(Op::I64Or);
     f.LocalSet(cr);
+    f.End();
     StoreCRField(field, cr);
   }
 

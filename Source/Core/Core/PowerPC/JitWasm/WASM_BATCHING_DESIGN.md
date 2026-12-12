@@ -774,3 +774,29 @@ page scales it up. `$DOLPHIN_WEB_FULL_BACKBUFFER` keeps the full size.
 
 The CPU thread's own profile never showed this: the copies cost it through memory bandwidth and
 the GPU process (integrated graphics share the memory), not in any function of its own.
+
+### Single core gains more
+The two readback changes in single core (the CPU thread also does the video work there), node a,
+race uncapped, fresh Chrome each run: 64.5, 63.6% with the old readback at full size, 96.7, 96.7%
+now. Games that force single core in their settings (98 of them) see this.
+
+## Session 14 (2026-12-12) -- code review by twelve agents, then measurements
+
+Twelve read-only reviews of separate areas gave about sixty proposals. What was measured (node a,
+Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
+
+- XER[SO] off the fast path of cmp and the Rc forms (UpdateCR0): the SO bit and the "equal with
+  SO set" bit 63 are only added in an unlikely arm, as SO is practically never set. The values
+  are the same as before. 143.9, 143.7, 144.4% -> 145.6, 145.8, 146.3% (+1.9%). Selftest 64/64.
+- Fewer clock reads, atomic stores and GL calls per draw (texture stats timer only on real loads,
+  FIFO watermark flags stored only on change, input display strings only with the display on,
+  repeated uniform block bindings skipped): video thread clock reads 277 -> 128 ms per 15 s,
+  bindBufferRange 104 -> 13 ms, UpdateGatherPipe 192 -> 141 ms; speed the same (the CPU thread
+  is bound by JIT code).
+- Rejected: r2/r13 accesses translated at compile time behind a check of the register's value
+  (integer and FP loads and stores): 146.0/145.7/146.5% vs 146.0/147.0/146.3%, no difference.
+  The page table lookup is cheap in practice.
+- Rejected: a larger fast block map. With DOLPHIN_JITWASM_COUNT, of about 400M exits in 70 s only
+  4.7M returned to the dispatcher, 3.6M of them at the end of a timeslice: misses are ~0.3%.
+- Node on node a (Node 20) runs the race at ~85% where Chrome runs 144%: its V8 doesn't take the
+  branch hints. A/B JIT changes in Chrome there, not in Node.
