@@ -752,3 +752,25 @@ say when it is ready, but WebGL updates their status only between tasks.
 | node a, race uncapped, a fresh Chrome each run | sync readback | pixel pack buffer |
 |---|---|---|
 | speed over 15-45 s, three pairs | 93.5, 94.6, 94.0% | 108.3, 106.0, 107.3% |
+
+### The readback still blocked: it was the bytes
+The pixel pack buffer didn't stop the video thread from blocking: getBufferSubData took 4.6 s of
+12 s in a capped race, the same when the frame was taken two or three swaps later
+(`$DOLPHIN_WEB_READBACK_DEPTH`, 1 by default). So it isn't the GPU running behind but the copy:
+the backbuffer was the canvas's size in device pixels, 2232x1674 at 300% (15 MB a frame, about
+6.4 ms each through Chrome's GPU process).
+
+The earlier "a ninth of the size changed nothing" was wrong: nothing on the web called
+`Presenter::ResizeSurface`, so `dolphin_web_set_display_size` after the boot never reached the
+backbuffer (a resized window was only stretched by the page). `OGLGfx::CheckForSurfaceResize`
+now looks at the canvas size every frame on the web, and the backbuffer is no taller than the
+EFB (528 lines at 1x, more at higher internal resolutions), at the canvas's aspect ratio; the
+page scales it up. `$DOLPHIN_WEB_FULL_BACKBUFFER` keeps the full size.
+
+| node a, race uncapped, a fresh Chrome each run | full size (2232x1674) | EFB height (704x528) |
+|---|---|---|
+| video thread presenting, capped race, per 12 s | 4.7, 4.8 s | 0.97, 0.98 s |
+| speed over 15-45 s | 106.9, 98.4% | 144.3, 144.0% (release build: 143.2, 144.8%) |
+
+The CPU thread's own profile never showed this: the copies cost it through memory bandwidth and
+the GPU process (integrated graphics share the memory), not in any function of its own.

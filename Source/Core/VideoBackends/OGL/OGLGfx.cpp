@@ -7,6 +7,10 @@
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
 #include "Common/Logging/LogManager.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLInterface/WebGL.h"
+#include "VideoCommon/FramebufferManager.h"
+#endif
 
 #include "VideoBackends/OGL/OGLConfig.h"
 #include "VideoBackends/OGL/OGLPipeline.h"
@@ -516,6 +520,25 @@ void OGLGfx::CheckForSurfaceChange()
 
 void OGLGfx::CheckForSurfaceResize()
 {
+#ifdef __EMSCRIPTEN__
+  // The page sets the canvas size (dolphin_web_set_display_size) rather than calling
+  // ResizeSurface, and the backbuffer is no taller than the EFB (see GLContextWebGL::Update), which
+  // changes with the internal resolution. So both are looked at every frame.
+  g_presenter->SurfaceResizedTestAndClear();
+  if (g_framebuffer_manager)
+    GLContextWebGL::SetMaxBackbufferHeight(g_framebuffer_manager->GetEFBHeight());
+  m_main_gl_context->Update();
+  {
+    const u32 width = m_main_gl_context->GetBackBufferWidth();
+    const u32 height = m_main_gl_context->GetBackBufferHeight();
+    if (width != m_system_framebuffer->GetWidth() || height != m_system_framebuffer->GetHeight())
+    {
+      g_presenter->SetBackbuffer(width, height);
+      m_system_framebuffer->UpdateDimensions(width, height);
+    }
+  }
+  return;
+#endif
   if (!g_presenter->SurfaceResizedTestAndClear())
     return;
 

@@ -37,6 +37,7 @@ namespace
 // Size of the visible canvas in device pixels, set by the page.
 std::atomic<u32> s_display_width{640};
 std::atomic<u32> s_display_height{480};
+std::atomic<u32> s_max_backbuffer_height{0};
 
 // Frames sent to the page that it hasn't drawn yet. Frames are dropped rather than queued when the
 // page falls behind. The page draws once per animation frame, so this also limits the readbacks
@@ -198,10 +199,23 @@ bool GLContextWebGL::ClearCurrent()
   return emscripten_webgl_make_context_current(0) == EMSCRIPTEN_RESULT_SUCCESS;
 }
 
+void GLContextWebGL::SetMaxBackbufferHeight(u32 height)
+{
+  s_max_backbuffer_height.store(height);
+}
+
 void GLContextWebGL::Update()
 {
-  const u32 width = s_display_width.load();
-  const u32 height = s_display_height.load();
+  u32 width = s_display_width.load();
+  u32 height = s_display_height.load();
+  const u32 max_height = s_max_backbuffer_height.load();
+  // $DOLPHIN_WEB_FULL_BACKBUFFER keeps the canvas's full size, for comparison.
+  static const bool full = std::getenv("DOLPHIN_WEB_FULL_BACKBUFFER") != nullptr;
+  if (!full && max_height != 0 && height > max_height)
+  {
+    width = std::max<u32>(1, static_cast<u32>(u64{width} * max_height / height));
+    height = max_height;
+  }
   if (width == m_backbuffer_width && height == m_backbuffer_height)
     return;
 
@@ -264,33 +278,45 @@ void GLContextWebGL::Swap()
   }
   else
   {
-    if (m_readback_buffer == 0)
-      glGenBuffers(1, &m_readback_buffer);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_readback_buffer);
-    // The frame read at the last swap. The page could take it then (frames in flight only go
-    // down meanwhile), so it is sent now.
-    if (m_readback_pending)
+    // How many swaps later a frame is taken. $DOLPHIN_WEB_READBACK_DEPTH for testing.
+    static const size_t depth = [] {
+      const char* const text = std::getenv("DOLPHIN_WEB_READBACK_DEPTH");
+      return std::clamp<size_t>(text ? std::strtoul(text, nullptr, 10) : 1, 1, MAX_READBACKS);
+    }();
+    // The oldest frame, once it is `depth` swaps old. If the page has room it is sent; frames
+    // in flight can have gone up since it was read, and then it is dropped.
+    if (m_readbacks_pending == depth)
     {
-      m_readback_pending = false;
-      present(m_readback_width, m_readback_height, [](u8* data, size_t size) {
-        emscripten_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size),
-                                      data);
-      });
+      Readback& oldest = m_readbacks[m_readback_first];
+      m_readback_first = (m_readback_first + 1) % MAX_READBACKS;
+      m_readbacks_pending--;
+      if (s_frames_in_flight.load() < MAX_FRAMES_IN_FLIGHT)
+      {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, oldest.buffer);
+        present(oldest.width, oldest.height, [](u8* data, size_t size) {
+          emscripten_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size),
+                                        data);
+        });
+      }
     }
     if (s_frames_in_flight.load() < MAX_FRAMES_IN_FLIGHT)
     {
+      Readback& next = m_readbacks[(m_readback_first + m_readbacks_pending) % MAX_READBACKS];
+      if (next.buffer == 0)
+        glGenBuffers(1, &next.buffer);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, next.buffer);
       const size_t size = size_t{m_backbuffer_width} * m_backbuffer_height * 4;
-      if (size != m_readback_size)
+      if (size != next.size)
       {
         glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(size), nullptr,
                      GL_STREAM_READ);
-        m_readback_size = size;
+        next.size = size;
       }
       glReadPixels(0, 0, m_backbuffer_width, m_backbuffer_height, GL_RGBA, GL_UNSIGNED_BYTE,
                    nullptr);
-      m_readback_width = m_backbuffer_width;
-      m_readback_height = m_backbuffer_height;
-      m_readback_pending = true;
+      next.width = m_backbuffer_width;
+      next.height = m_backbuffer_height;
+      m_readbacks_pending++;
     }
   }
   glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);

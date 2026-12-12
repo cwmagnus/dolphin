@@ -44,13 +44,12 @@ Some installs take 20 - 120 ms ("[jit] slow install" in the log). One kind is un
 region of one function of 80 - 200 KiB. To try: a cap on a region's size. The others (ordinary
 modules, 60 - 120 ms) are not explained.
 
-## 5. Frames are read back at the canvas's full device-pixel size
+## 5. The frame readback still copies every frame
 
-Each frame is read back at the size of the visible canvas in device pixels: 2232x1674 (15 MB a
-frame) on a display at 300% scaling, for a game that outputs 640x528. Since the readback stopped
-waiting for the GPU it costs no emulation speed (744x558 measured the same), but it is copying
-and uploading for nothing (the page's main thread spends 5% of its time in texSubImage2D). To
-try: a backbuffer no bigger than the output at the internal resolution, scaled up by the page.
+The backbuffer is now no taller than the EFB, but every presented frame is still copied from the
+GPU process into linear memory and uploaded again by the page (about 1.2 ms of getBufferSubData
+a frame at 704x528 on the slower machine). Nothing known avoids the copy while the video thread
+never returns to its event loop (see dolphin_webgl_present in library_dolphin.js).
 
 ## 6. Smaller things
 
