@@ -690,6 +690,7 @@ public:
     value = f.AddLocal(ValType::I32);
     exit_kind = f.AddLocal(ValType::I32);
     exit_cycles = f.AddLocal(ValType::I32);
+    exit_downcount = f.AddLocal(ValType::I32);
     exit_link_slot = f.AddLocal(ValType::I32);
     exit_cache = f.AddLocal(ValType::I32);
     exit_target = f.AddLocal(ValType::I32);
@@ -897,6 +898,7 @@ public:
     f.LoadAbs32(&ppc.downcount);
     f.LocalGet(exit_cycles);
     f.Emit(Op::I32Sub);
+    f.LocalTee(exit_downcount);
     f.StoreAbs32End(&ppc.downcount);
 
     f.LocalGet(exit_kind);
@@ -954,8 +956,8 @@ public:
     if (!c.fast_block_map)
       return;
 
-    // downcount > 0
-    f.LoadAbs32(&ppc.downcount);
+    // downcount > 0 (as EmitExitCode stored it)
+    f.LocalGet(exit_downcount);
     f.I32Const(0);
     f.Emit(Op::I32GtS);
     f.IfLikely();
@@ -2534,6 +2536,25 @@ public:
   // u32 local `value`.
   void ConvertToSingle(u32 bits, bool flush_to_zero)
   {
+    // A double that is exactly a single (zeros, infinities and exact subnormals included): the
+    // single's bits, which is also what the truncation below gives. NaNs and inexact values fail
+    // the compare and take the code below. Not with flush to zero, where an exact subnormal must
+    // become a zero.
+    if (!flush_to_zero)
+    {
+      f.LocalGet(bits);
+      f.Emit(Op::F64ReinterpretI64);
+      f.Emit(Op::F32DemoteF64);
+      f.Emit(Op::I32ReinterpretF32);
+      f.LocalTee(value);
+      f.Emit(Op::F32ReinterpretI32);
+      f.Emit(Op::F64PromoteF32);
+      f.LocalGet(bits);
+      f.Emit(Op::F64ReinterpretI64);
+      f.Emit(Op::F64Eq);
+      f.Emit(Op::I32Eqz);
+      f.IfUnlikely();
+    }
     // exponent > 896 || (x & ~sign) == 0: plain truncation.
     f.LocalGet(bits);
     f.I64Const(52);
@@ -2582,6 +2603,8 @@ public:
       f.LocalSet(value);
     }
     f.End();
+    if (!flush_to_zero)
+      f.End();
   }
 
   // Loads the big-endian u32 at local `a` + offset into local `value`.
@@ -5094,6 +5117,19 @@ public:
         label_depths[num_blocks - 1 - j] = f.Depth();
         depths[j] = j;
       }
+      // Entering the function goes to the entry block: a compare and a branch instead of the
+      // br_table's bounds check and indirect jump. Loops back to other blocks take the table.
+      f.LocalGet(region_index);
+      if (entry_index != 0)
+      {
+        f.I32Const(entry_index);
+        f.Emit(Op::I32Eq);
+      }
+      else
+      {
+        f.Emit(Op::I32Eqz);
+      }
+      f.BrIf(f.Depth() - label_depths[entry_index]);
       f.LocalGet(region_index);
       f.BrTable(depths, 0);
     }
@@ -5162,6 +5198,7 @@ private:
   u32 exit_depth = 0;
   u32 exit_kind = 0;
   u32 exit_cycles = 0;
+  u32 exit_downcount = 0;
   // Locals: the link slot of the exit taken (or 0), and the address to continue at.
   u32 exit_link_slot = 0;
   // Local: the inline cache of a dynamic exit (4 words: target, function, generation, feature

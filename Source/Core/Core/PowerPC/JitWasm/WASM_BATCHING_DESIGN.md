@@ -800,3 +800,9 @@ Chrome, race uncapped, a fresh Chrome each run, three alternating pairs):
   4.7M returned to the dispatcher, 3.6M of them at the end of a timeslice: misses are ~0.3%.
 - Node on node a (Node 20) runs the race at ~85% where Chrome runs 144%: its V8 doesn't take the
   branch hints. A/B JIT changes in Chrome there, not in Node.
+- Three small code generation changes together: a region function's entry branches straight to
+  its entry block (a compare and br_if) instead of going through the br_table; stfs of a double
+  that is exactly a single uses f32.demote, checked by promoting it back (NaNs and inexact values
+  take the old code; not for psq_st, which flushes subnormals); the exit code's downcount check
+  uses the value it just stored instead of loading it again. 145.9, 146.2, 144.8% -> 150.1,
+  149.8, 148.9% (+4%). Selftest 64/64.
