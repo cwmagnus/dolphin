@@ -20,7 +20,9 @@ const ui = {
 };
 
 const GAMES_DIR = 'Games';
-const LOG_TYPES = ['BOOT', 'COMMON', 'CORE', 'DIO', 'MI', 'OSREPORT', 'OSREPORT_HLE', 'Video', 'VI'];
+// Dolphin's log types shown in the page's log panel. The game's own debug prints (OSREPORT,
+// OSREPORT_HLE) are left out; add ?config=Logger.Logs.OSREPORT=True to see them.
+const LOG_TYPES = ['BOOT', 'COMMON', 'CORE', 'DIO', 'MI', 'Video', 'VI'];
 let runtimeReady = false;
 let running = false;
 let finished = false;
