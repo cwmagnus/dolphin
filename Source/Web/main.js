@@ -240,6 +240,8 @@ ui.speedLimit.checked = localStorage.getItem(SPEED_LIMIT_KEY) !== 'off';
 ui.speedLimit.addEventListener('change', () => {
   localStorage.setItem(SPEED_LIMIT_KEY, ui.speedLimit.checked ? 'on' : 'off');
   if (running) Module._dolphin_web_set_speed_limit(ui.speedLimit.checked ? 1 : 0);
+  // Give the keyboard back to the game: a focused checkbox takes key events (see onKey).
+  ui.speedLimit.blur();
 });
 
 // "Compile shaders in the background": Dolphin's "asynchronous (skip drawing)" shader mode, which
@@ -361,6 +363,16 @@ function showPendingFrame() {
   const frame = pendingFrame;
   pendingFrame = null;
   if (!frame) return;
+  try {
+    drawFrame(frame);
+  } finally {
+    // Lets the rendering thread send another frame. Always: two frames never acknowledged would
+    // stop it from sending any.
+    Module._dolphin_web_frame_presented();
+  }
+}
+
+function drawFrame(frame) {
   const gl = getScreenContext();
   if (!ui.screen.hidden && gl && !gl.isContextLost()) {
     screenState ??= initScreen();
@@ -386,8 +398,6 @@ function showPendingFrame() {
       pendingCanvasCapture = null;
     }
   }
-  // Lets the rendering thread send another frame.
-  Module._dolphin_web_frame_presented();
 }
 
 var Module = {
@@ -501,9 +511,13 @@ function setKey(name, pressed) {
 const pressedKeys = new Set();
 
 function onKey(event, pressed) {
-  if (!running || event.target.closest?.('input, select, textarea')) return;
+  if (!running) return;
   const name = dolphinKeyName(event.code);
   if (!name) return;
+  // Keys typed into a field or a menu aren't for the game, but a key held before focus moved
+  // there is still released.
+  const typing = event.target.closest?.('input:not([type=checkbox]), select, textarea');
+  if (typing && (pressed || !pressedKeys.has(name))) return;
   event.preventDefault();
   if (event.repeat) return;
   if (pressed) pressedKeys.add(name);

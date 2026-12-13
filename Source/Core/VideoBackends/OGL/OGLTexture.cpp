@@ -3,6 +3,8 @@
 
 #include "VideoBackends/OGL/OGLTexture.h"
 
+#include <utility>
+
 #include "Common/Assert.h"
 #include "Common/CommonTypes.h"
 #include "Common/GL/GLUtil.h"
@@ -531,10 +533,23 @@ void OGLStagingTexture::CopyFromTexture(const AbstractTexture* src,
                               src_level, src_layer);
     glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, 0, 0, 0);
     glPixelStorei(GL_PACK_ROW_LENGTH, m_config.width);
+    // WebGL 2 reads RGBA but not BGRA, the format of EFB copies encoded for RAM
+    // (TextureCacheBase's m_efb_encoding_texture): read RGBA and swap red and blue.
+    const bool bgra = src->GetFormat() == AbstractTextureFormat::BGRA8;
     glReadPixels(src_rect.left, src_rect.top, src_rect.GetWidth(), src_rect.GetHeight(),
-                 GetGLFormatForTextureFormat(src->GetFormat()),
+                 bgra ? GL_RGBA : GetGLFormatForTextureFormat(src->GetFormat()),
                  GetGLTypeForTextureFormat(src->GetFormat()), m_client_memory.get() + dst_offset);
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    if (bgra)
+    {
+      for (int y = 0; y < src_rect.GetHeight(); y++)
+      {
+        u8* row = reinterpret_cast<u8*>(m_client_memory.get()) + dst_offset +
+                  static_cast<size_t>(y) * m_config.GetStride();
+        for (int x = 0; x < src_rect.GetWidth(); x++)
+          std::swap(row[x * 4], row[x * 4 + 2]);
+      }
+    }
     GetOGLGfx()->RestoreFramebufferBinding();
     m_needs_flush = false;
     return;

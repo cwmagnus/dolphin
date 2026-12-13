@@ -25,7 +25,14 @@ function warm({ module, numFuncs, calls, index, memory }) {
 }
 
 function step() {
-  queue.splice(0, MODULES_PER_STEP).forEach(warm);
+  for (const data of queue.splice(0, MODULES_PER_STEP)) {
+    // One module that can't be instantiated (out of memory...) must not stop the others.
+    try {
+      warm(data);
+    } catch (e) {
+      console.warn('JIT warm-up failed:', e);
+    }
+  }
   if (queue.length > 0) setTimeout(step, STEP_MS);
 }
 

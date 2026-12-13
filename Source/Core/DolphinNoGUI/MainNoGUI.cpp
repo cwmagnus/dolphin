@@ -408,6 +408,10 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
 // a game runs.
 EMSCRIPTEN_KEEPALIVE void dolphin_web_set_speed_limit(int limited)
 {
+  // While starting or stopping, the config layer this writes to may not exist; the setting is
+  // passed on the command line at the next start anyway.
+  if (!Core::IsRunning(Core::System::GetInstance()))
+    return;
   Config::SetCurrent(Config::MAIN_EMULATION_SPEED, limited ? 1.0f : 0.0f);
 }
 }
