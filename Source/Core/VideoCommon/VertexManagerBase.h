@@ -135,6 +135,7 @@ public:
   void InvalidatePipelineObject()
   {
     m_current_pipeline_object = nullptr;
+    m_current_zcomploc_depth_object = nullptr;
     m_pipeline_config_changed = true;
   }
 
@@ -183,6 +184,8 @@ public:
   struct SubmittedDrawCallData
   {
     const AbstractPipeline* pipeline = nullptr;
+    // Depth-only pass drawn after `pipeline`, see m_current_zcomploc_depth_object.
+    const AbstractPipeline* depth_pass_pipeline = nullptr;
     AbstractFramebuffer* frame_buffer = nullptr;
     u32 base_index = 0;
     u32 base_vertex = 0;
@@ -239,6 +242,11 @@ protected:
   VideoCommon::GXPipelineUid m_current_pipeline_config;
   VideoCommon::GXUberPipelineUid m_current_uber_pipeline_config;
   const AbstractPipeline* m_current_pipeline_object = nullptr;
+  // Without early depth tests in the backend, a draw with early depth (zcomploc), depth writes and
+  // an alpha test is drawn twice: m_current_pipeline_object draws colour and depth where the alpha
+  // test passes, then this depth-only pass writes depth for the fragments the alpha test rejected,
+  // which the hardware writes too, as it tests and writes depth before alpha testing.
+  const AbstractPipeline* m_current_zcomploc_depth_object = nullptr;
   PrimitiveType m_current_primitive_type = PrimitiveType::Points;
   bool m_pipeline_config_changed = true;
   bool m_rasterization_state_changed = true;

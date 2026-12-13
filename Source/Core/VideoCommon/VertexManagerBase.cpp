@@ -6,6 +6,8 @@
 #include <array>
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <utility>
 
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
@@ -860,20 +862,63 @@ void VertexManagerBase::UpdatePipelineConfig()
   }
 }
 
+// Backends without early depth tests can't discard a fragment in the alpha test after its depth
+// was written, which draws with zcomploc set (early depth) and depth writes expect. On its own,
+// ApplyDriverBugs then makes such a draw's alpha test always pass (ZCOMPLOC HACK), so fragments
+// meant to be invisible are drawn. The two pipeline uids returned here split the draw instead: the
+// colour pass with the alpha test (which writes depth only where it passes), then a depth-only pass
+// whose alpha test always passes, adding the depth of the rejected fragments. Drawing colour first
+// keeps the order of overlapping triangles within the draw; what is lost is a rejected fragment
+// hiding a later triangle of the same draw.
+static std::optional<std::pair<VideoCommon::GXPipelineUid, VideoCommon::GXPipelineUid>>
+GetZComplocPasses(const VideoCommon::GXPipelineUid& uid)
+{
+  const pixel_shader_uid_data* ps = uid.ps_uid.GetUidData();
+  if (g_backend_info.bSupportsEarlyZ || ps->ztest != EmulatedZ::ForcedEarly ||
+      !uid.depth_state.update_enable || ps->Pretest == AlphaTestResult::Pass)
+  {
+    return std::nullopt;
+  }
+
+  VideoCommon::GXPipelineUid color = uid;
+  color.ps_uid.GetUidData()->ztest = EmulatedZ::Early;
+
+  VideoCommon::GXPipelineUid depth = uid;
+  depth.blending_state.blend_enable = false;
+  depth.blending_state.logic_op_enable = false;
+  depth.blending_state.color_update = false;
+  depth.blending_state.alpha_update = false;
+  return std::make_pair(color, depth);
+}
+
 void VertexManagerBase::UpdatePipelineObject()
 {
   if (!m_pipeline_config_changed)
     return;
 
   m_current_pipeline_object = nullptr;
+  m_current_zcomploc_depth_object = nullptr;
   m_pipeline_config_changed = false;
+
+  const auto zcomploc = g_ActiveConfig.iShaderCompilationMode !=
+                                ShaderCompilationMode::SynchronousUberShaders ?
+                            GetZComplocPasses(m_current_pipeline_config) :
+                            std::nullopt;
 
   switch (g_ActiveConfig.iShaderCompilationMode)
   {
   case ShaderCompilationMode::Synchronous:
   {
     // Ubershaders disabled? Block and compile the specialized shader.
-    m_current_pipeline_object = g_shader_cache->GetPipelineForUid(m_current_pipeline_config);
+    if (zcomploc)
+    {
+      m_current_pipeline_object = g_shader_cache->GetPipelineForUid(zcomploc->first);
+      m_current_zcomploc_depth_object = g_shader_cache->GetPipelineForUid(zcomploc->second);
+    }
+    else
+    {
+      m_current_pipeline_object = g_shader_cache->GetPipelineForUid(m_current_pipeline_config);
+    }
   }
   break;
 
@@ -889,8 +934,19 @@ void VertexManagerBase::UpdatePipelineObject()
   case ShaderCompilationMode::AsynchronousSkipRendering:
   {
     // Can we background compile shaders? If so, get the pipeline asynchronously.
-    auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config);
-    if (res)
+    if (zcomploc)
+    {
+      // Queue both passes before checking either, so they compile together.
+      auto color = g_shader_cache->GetPipelineForUidAsync(zcomploc->first);
+      auto depth = g_shader_cache->GetPipelineForUidAsync(zcomploc->second);
+      if (color && depth)
+      {
+        m_current_pipeline_object = *color;
+        m_current_zcomploc_depth_object = *depth;
+        return;
+      }
+    }
+    else if (auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config))
     {
       // Specialized shaders are ready, prefer these.
       m_current_pipeline_object = *res;
@@ -1051,6 +1107,8 @@ void VertexManagerBase::ProcessEmulatedMesh(
 
   SubmittedDrawCallData draw_call_data;
   draw_call_data.pipeline = pipeline;
+  if (pipeline == m_current_pipeline_object)
+    draw_call_data.depth_pass_pipeline = m_current_zcomploc_depth_object;
   draw_call_data.frame_buffer = g_gfx->GetCurrentFramebuffer();
   draw_call_data.base_index = base_index;
   draw_call_data.base_vertex = base_vertex;
@@ -1100,4 +1158,10 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
 
   if (PerfQueryBase::ShouldEmulate())
     g_perf_query->DisableQuery(bpmem.zcontrol.early_ztest ? PQG_ZCOMP_ZCOMPLOC : PQG_ZCOMP);
+
+  if (draw_call_data.depth_pass_pipeline)
+  {
+    g_gfx->SetPipeline(draw_call_data.depth_pass_pipeline);
+    DrawCurrentBatch(draw_call_data.base_index, draw_call_data.index_size, base_vertex);
+  }
 }

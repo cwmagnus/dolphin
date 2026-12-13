@@ -171,8 +171,23 @@ Fixed (share of differing pixels in the worst frame, before -> after):
 
 No speed change in the race (169.0% against 168.4% over four alternating pairs).
 
+- Early depth with an alpha test (zcomploc): the GPU tests and writes depth before the alpha test,
+  so a rejected fragment still writes depth. WebGL has no early fragment tests, and Dolphin's
+  fallback for that (the ZCOMPLOC HACK in PipelineUtils.cpp) makes the alpha test always pass, so
+  fragments meant to be invisible were drawn: Mario Super Sluggers' white-out test had a pale box
+  over the top of the picture (a quad with alpha 0). Such draws (depth writes on, alpha test not
+  known to pass) are now drawn twice: colour with the alpha test, then depth only with the alpha
+  test passing, which adds the depth of the rejected fragments (VertexManagerBase, any backend
+  without early depth). Drawing colour first keeps overlapping triangles of one draw in order (a
+  depth-first version lost the back faces of Lesson08's see-through cube); what is still lost is a
+  rejected fragment hiding a later triangle of the same draw. Sluggers 63.8% -> 1.3%, no other log
+  changed; the race is about 0.6% slower (175.7% -> 174.6%, three alternating runs). Ubershaders
+  don't use the hack and so respect the alpha test but write no depth for rejected fragments.
+- NaN checks: ANGLE translates the shaders to HLSL on Windows, whose compiler assumes values are
+  never NaN and drops isnan() (it warns X3577). The web build now uses the bit-pattern check
+  Dolphin uses for D3D (texture coordinates are set to 1 when NaN). No log changed.
+
 Left:
-- Mario Super Sluggers' "white-out" test: a pale box covers the top of the picture.
 - Spyro (SpyroTest): a dark band across the middle where the fog should be smooth.
 - oversized_depth_range draws nothing (a viewport 1.2 times the hardware's depth range): the
   vertex shader's depth range is applied, but the triangle is lost. Not seen in a game.

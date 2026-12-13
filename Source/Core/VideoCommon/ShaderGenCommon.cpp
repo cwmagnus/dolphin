@@ -98,7 +98,14 @@ std::string GetDiskShaderCacheFileName(APIType api_type, const char* type, bool 
 
 void WriteIsNanHeader(ShaderCode& out, APIType api_type)
 {
-  if (api_type == APIType::D3D)
+#ifdef __EMSCRIPTEN__
+  // Browsers on Windows translate GLSL to HLSL through ANGLE, so the HLSL compiler's assumption
+  // below applies to WebGL as well.
+  const bool hlsl_underneath = true;
+#else
+  const bool hlsl_underneath = false;
+#endif
+  if (api_type == APIType::D3D || hlsl_underneath)
   {
     out.Write("bool dolphin_isnan(float f) {{\n"
               "  // Workaround for the HLSL compiler deciding that isnan can never be true and\n"
