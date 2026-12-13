@@ -102,6 +102,59 @@ addToLibrary({
     GL.offscreenCanvases[id] = { offscreenCanvas: new OffscreenCanvas(width, height), id };
   },
 
+  // Direct presentation (builds with -sJSPI): the rendering thread draws each frame into the
+  // page's own canvas, handed to its worker (a GPU copy, no readback), then lets its worker return
+  // to the event loop once, which is when the browser shows a canvas drawn from another thread,
+  // and when the thread's other tasks run. The thread's stack is suspended meanwhile.
+  dolphin_webgl_direct_available: () => (typeof WebAssembly.Suspending === 'function' ? 1 : 0),
+
+  // Runs on the page's main thread: asks the page for its canvas (Module.dolphinTakeCanvas, an
+  // OffscreenCanvas made with transferControlToOffscreen) and sends it to `thread`'s worker.
+  dolphin_web_take_canvas__proxy: 'sync',
+  dolphin_web_take_canvas__deps: ['$PThread'],
+  dolphin_web_take_canvas: (thread) => {
+    const canvas = Module['dolphinTakeCanvas']?.();
+    const worker = PThread.pthreads[thread];
+    if (!canvas || !worker) return 0;
+    worker.postMessage({ dolphinCanvas: canvas }, [canvas]);
+    return 1;
+  },
+
+  // Draws the default framebuffer (width x height) into the page's canvas at the display's size,
+  // then suspends until the event loop has run. Resolves to 1 if it was drawn, 0 while the canvas
+  // is on its way, -1 if the page has none to give (use the readback then).
+  dolphin_webgl_present_direct__async: true,
+  dolphin_webgl_present_direct__deps: ['$GL', 'dolphin_web_take_canvas', 'pthread_self'],
+  dolphin_webgl_present_direct: async (width, height, displayWidth, displayHeight) => {
+    if (!GL.dolphinDirect) {
+      const state = GL.dolphinDirect = { ctx: null, given: 0 };
+      self.addEventListener('message', (e) => {
+        const canvas = e.data?.dolphinCanvas;
+        if (canvas) state.ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      });
+      state.given = _dolphin_web_take_canvas(_pthread_self());
+    }
+    const state = GL.dolphinDirect;
+    if (!state.given) return -1;
+    let shown = 0;
+    if (state.ctx) {
+      const canvas = state.ctx.canvas;
+      if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
+        canvas.width = displayWidth;
+        canvas.height = displayHeight;
+      }
+      state.ctx.drawImage(GL.currentContext.GLctx.canvas, 0, 0, width, height, 0, 0,
+                          displayWidth, displayHeight);
+      shown = 1;
+    }
+    await new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = resolve;
+      channel.port2.postMessage(0);
+    });
+    return shown;
+  },
+
   dolphin_webgl_destroy_canvas__deps: ['$GL'],
   dolphin_webgl_destroy_canvas: (id) => {
     if (GL.offscreenCanvases) delete GL.offscreenCanvases[UTF8ToString(id)];

@@ -169,15 +169,28 @@ async function importFromServer(name) {
 
 // ---- Display ---------------------------------------------------------------------------------
 
-const screenContext = ui.screen.getContext(
-    'webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+// The screen canvas is either drawn here from frames read back by the rendering thread (a WebGL
+// context made on first use), or handed to the rendering thread, which then draws into it itself
+// (Module.dolphinTakeCanvas, builds with JSPI). A canvas can only do one of the two.
+let screenContext = null;
+let screenTransferred = false;
+function getScreenContext() {
+  if (!screenContext && !screenTransferred) {
+    screenContext = ui.screen.getContext(
+        'webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+  }
+  return screenContext;
+}
 
 function updateDisplaySize() {
   const rect = ui.screen.getBoundingClientRect();
   const width = Math.max(1, Math.round(rect.width * devicePixelRatio));
   const height = Math.max(1, Math.round(rect.height * devicePixelRatio));
-  ui.screen.width = width;
-  ui.screen.height = height;
+  // A transferred canvas is resized by the rendering thread (to the size given here).
+  if (!screenTransferred) {
+    ui.screen.width = width;
+    ui.screen.height = height;
+  }
   if (runtimeReady) Module._dolphin_web_set_display_size(width, height);
 }
 new ResizeObserver(updateDisplaySize).observe(ui.screen);
@@ -290,7 +303,7 @@ let screenState = null;
 
 // Sets up drawing a texture over the whole screen canvas.
 function initScreen() {
-  const gl = screenContext;
+  const gl = getScreenContext();
   const compile = (type, source) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, source);
@@ -330,7 +343,7 @@ function showPendingFrame() {
   const frame = pendingFrame;
   pendingFrame = null;
   if (!frame) return;
-  const gl = screenContext;
+  const gl = getScreenContext();
   if (!ui.screen.hidden && gl && !gl.isContextLost()) {
     screenState ??= initScreen();
     const pixels =
@@ -393,6 +406,15 @@ var Module = {
   dolphinJitWarmUp: (module, numFuncs, calls, index, memory) => {
     jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
     jitWarmUpWorker.postMessage({ module, numFuncs, calls, index, memory });
+  },
+  // The rendering thread asks for the screen canvas to draw into it (see library_dolphin.js).
+  // Not once frames have been drawn here, nor with ?env=DOLPHIN_WEB_NO_DIRECT=1.
+  dolphinTakeCanvas: () => {
+    if (screenContext || screenTransferred || !ui.screen.transferControlToOffscreen) return null;
+    if (new URLSearchParams(location.search).getAll('env').some((e) => e.startsWith('DOLPHIN_WEB_NO_DIRECT')))
+      return null;
+    screenTransferred = true;
+    return ui.screen.transferControlToOffscreen();
   },
   dolphinPresentFrame: (memory, pixels, width, height) => {
     presentedFrames++;
@@ -536,7 +558,7 @@ async function encodePng(rgba, width, height) {
 window.dolphinScreenshot = async (name = 'screenshot', canvas = false) => {
   if (!running) throw new Error('Nothing is running.');
   const frame = await new Promise((resolve, reject) => {
-    if (canvas) {
+    if (canvas && !screenTransferred) {
       pendingCanvasCapture = resolve;
     } else {
       pendingCapture = resolve;
@@ -708,6 +730,9 @@ function checkSupport() {
   if (typeof SharedArrayBuffer === 'undefined') missing.push('SharedArrayBuffer');
   if (typeof OffscreenCanvas === 'undefined') missing.push('OffscreenCanvas');
   if (!navigator.storage?.getDirectory) missing.push('Origin Private File System');
+  // The build uses JSPI (-sJSPI): the rendering thread suspends once per frame to show it.
+  if (typeof WebAssembly.Suspending !== 'function')
+    missing.push('WebAssembly JSPI (Chrome 137 or Firefox 153 or newer)');
   return missing;
 }
 

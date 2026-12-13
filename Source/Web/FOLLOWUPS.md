@@ -76,14 +76,12 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
 - Dual core is the web default; Pokemon XD needs single core (its game settings ask for it).
 - `Tools/web/node-pre.js` and `Source/Web/jit-warmup-worker.js` have the first-calls code twice.
 
-## 8. A visible page runs no faster than the display on the slower machine
+## 8. Browsers without JSPI
 
-On node a (Intel graphics) the race stays near 100% with the page visible, even with "Cap frame
-rate" off; minimized, the same running game went to 118% within seconds, and the benchmarks
-(hidden page) reach 160%+. Probably the frame readback (getBufferSubData) waiting for a GPU that
-also serves the visible desktop at the display's rate. Not looked into; it matters when a game
-runs below full speed with the page visible. Rendering into a canvas the page shows directly
-(see 10, JSPI) would remove the readback.
+The build needs JSPI (frames are drawn into the page's canvas by the rendering thread, which
+suspends once per frame; see WASM_BATCHING_DESIGN.md session 17): Chrome 137+, Firefox 153+,
+not Safari yet. A second build without -sJSPI (readback path only) would cover the rest.
+(With the readback, a visible page on the slower machine stayed near 100%; this path doesn't.)
 
 ## 9. Correctness issues found by the reviews
 
@@ -135,7 +133,8 @@ roughly by expected value (estimates from reading code, not measured):
   empty passes; FIFO data consumed in bigger chunks.
 - **Frame path:** read back only the picture, not the letterbox bars (the race is 16:9 in a 4:3
   canvas: about a quarter of every frame is black); acknowledge only frames the page drew; render
-  into the visible canvas through JSPI (no readback at all).
+  into the visible canvas through JSPI: done (session 17); the readback path is now only the
+  fallback.
 - **Loading pauses:** compile Source/Core/VideoCommon/TextureDecoder_ARM64.cpp (NEON) on
   Emscripten, whose arm_neon.h emulation maps vqtbl1q_u8 to i8x16.swizzle (generic C decoding
   now).

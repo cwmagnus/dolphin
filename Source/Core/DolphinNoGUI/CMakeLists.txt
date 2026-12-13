@@ -87,6 +87,8 @@ if(EMSCRIPTEN)
     -sINITIAL_MEMORY=${DOLPHIN_WASM_INITIAL_MEMORY}
     -sALLOW_MEMORY_GROWTH
     -sMAXIMUM_MEMORY=${DOLPHIN_WASM_MAX_MEMORY}
+    # cpp-optparse uses native WebAssembly exceptions (Externals/cpp-optparse/CMakeLists.txt).
+    -fwasm-exceptions
     -sSTACK_SIZE=4MB
     -sDEFAULT_PTHREAD_STACK_SIZE=2MB
     # The WebAssembly JIT adds compiled blocks to the function table.
@@ -121,6 +123,11 @@ if(EMSCRIPTEN)
       # (bufferData, texImage2D... several per draw). Emscripten only uses them with memory over
       # 2 GB when Firefox 151 (which fixed a bug with large offsets) is the oldest one supported.
       -sMIN_FIREFOX_VERSION=151
+      # JSPI: the rendering thread suspends once per frame, which lets the browser show the
+      # frame it drew into the page's canvas (see dolphin_webgl_present_direct). Thread entry
+      # points become promising; nothing may call through JS frames (no invoke_* trampolines:
+      # see the exception and setjmp settings of cpp-optparse and curl).
+      -sJSPI
       # The page calls callMain() once a game has been chosen, and these (Source/Web/main.js).
       -sINVOKE_RUN=0
       -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_request_capture,_dolphin_web_save_state,_dolphin_web_set_speed_limit

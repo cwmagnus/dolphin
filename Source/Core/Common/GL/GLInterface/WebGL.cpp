@@ -26,6 +26,8 @@ void dolphin_webgl_destroy_canvas(const char* id);
 void dolphin_webgl_resize_canvas(const char* id, int width, int height);
 void dolphin_webgl_present(const u8* pixels, int width, int height);
 void dolphin_webgl_capture(const u8* pixels, int width, int height);
+int dolphin_webgl_direct_available();
+int dolphin_webgl_present_direct(int width, int height, int display_width, int display_height);
 void dolphin_webgl_instrument(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE context, int mode);
 // WebGL 2's getBufferSubData, from Emscripten's <webgl/webgl2.h> (whose GL declarations would
 // clash with Dolphin's).
@@ -242,6 +244,26 @@ void GLContextWebGL::Swap()
                  pixels.data());
     dolphin_webgl_capture(pixels.data(), static_cast<int>(m_backbuffer_width),
                           static_cast<int>(m_backbuffer_height));
+  }
+
+  // Direct presentation (see dolphin_webgl_present_direct): the frame goes straight into the
+  // page's canvas, without a readback. $DOLPHIN_WEB_NO_DIRECT uses the readback.
+  static const bool direct_available =
+      std::getenv("DOLPHIN_WEB_NO_DIRECT") == nullptr && dolphin_webgl_direct_available() != 0;
+  static bool direct_refused = false;
+  if (direct_available && !direct_refused)
+  {
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_framebuffer);
+    if (dolphin_webgl_present_direct(static_cast<int>(m_backbuffer_width),
+                                     static_cast<int>(m_backbuffer_height),
+                                     static_cast<int>(s_display_width.load()),
+                                     static_cast<int>(s_display_height.load())) >= 0)
+    {
+      return;
+    }
+    direct_refused = true;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
   }
 
   // Two buffers in turn: with fewer than MAX_FRAMES_IN_FLIGHT frames out, the page can only

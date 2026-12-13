@@ -48,6 +48,12 @@ if(ANDROID)
   set(CURL_CA_PATH "/system/etc/security/cacerts" CACHE STRING "")
 endif()
 
+if(EMSCRIPTEN)
+  # No sigsetjmp/alarm name resolution timeouts: setjmp would go through Emscripten's invoke_*
+  # trampolines (JS frames), which JSPI can't suspend across, and there are no signals anyway.
+  set(HAVE_SIGSETJMP 0 CACHE INTERNAL "" FORCE)
+  set(HAVE_ALARM 0 CACHE INTERNAL "" FORCE)
+endif()
 add_subdirectory(curl)
 
 if(UNIX AND NOT MBEDTLS_FOUND)

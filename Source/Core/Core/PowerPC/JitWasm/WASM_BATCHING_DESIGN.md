@@ -897,3 +897,23 @@ node a, Chrome, race uncapped, three alternating runs each:
 - Rejected: returns to a block of the same region branching inside the function (no change in
   Node or Chrome); static branch hints from the PowerPC prediction rule (Chrome -8%, Node
   slower too); growable array buffers (see above).
+
+## Session 17 (2026-12-12) -- frames drawn straight into the page's canvas (JSPI)
+
+The slower machine's "~100% with the page visible" (session 16) was the frame readback: with the
+page shown, the GPU served the desktop too, and each getBufferSubData waited for it. Now the
+build uses JSPI (-sJSPI; thread entry points become promising): GLContextWebGL::Swap draws the
+frame into the page's canvas, which the page hands to the rendering thread's worker
+(transferControlToOffscreen, sent by a proxied call through PThread.pthreads), with
+drawImage (a GPU copy), then suspends until its worker's event loop has run once: a canvas drawn
+from another thread is shown at the end of a task, and the thread's other tasks (which the
+transferToImageBitmap leak of session 11 waited for) run then. No readback. Needed first: no
+invoke_* trampolines (JS frames, which JSPI can't suspend across): cpp-optparse built with
+-fwasm-exceptions, curl without sigsetjmp/alarm.
+
+Chrome on node a, race uncapped, page visible: 100.9/100.8/136.3% -> 167.5/166.7/166.0%;
+single core 100.5/100.8% -> 116.6/116.6%; minimized 115.1% -> 111.4% (not how anyone plays).
+Capped: a steady 60 FPS. GPU process 541-569 MB and renderer ~1.55-1.61 GB flat over two
+minutes. The picture follows window resizes. JSPI alone (before the direct path) was neutral.
+The readback stays for browsers where the page can't give its canvas ($DOLPHIN_WEB_NO_DIRECT).
+The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
