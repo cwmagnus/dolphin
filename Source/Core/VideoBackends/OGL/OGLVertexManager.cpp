@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "Common/Align.h"
+#include "Common/WebStats.h"
 #include "Common/CommonTypes.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
@@ -153,6 +154,7 @@ bool VertexManager::UploadTexelBuffer(const void* data, u32 data_size, TexelBuff
 #ifdef __EMSCRIPTEN__
   // Only palettes (TextureCacheBase::CreatePaletteEntryWithOffset) come here on WebGL: GPU texture
   // decoding needs compute shaders. They go to an R16UI texture on unit 12 (TextureConversionShader).
+  WEB_FEATURE("palette-conversion");
   constexpr u32 ROW_TEXELS = 4096;
   if (format != TEXEL_BUFFER_FORMAT_R16_UINT || data_size > ROW_TEXELS * 2)
     return false;
@@ -286,6 +288,7 @@ void VertexManager::CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_in
 #ifdef __EMSCRIPTEN__
 void VertexManager::UploadExpandInput(const u8* data, u32 size)
 {
+  WEB_FEATURE("line-point-expand");
   constexpr u32 ROW_WORDS = 4096;
   const u32 words = (size + 3) / 4;
   const u32 rows = (words + ROW_WORDS - 1) / ROW_WORDS;

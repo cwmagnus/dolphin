@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "Common/ChunkFile.h"
+#include "Common/WebStats.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Core/Config/GraphicsSettings.h"
@@ -382,6 +383,7 @@ AbstractTexture* FramebufferManager::ResolveEFBDepthTexture(const MathUtil::Rect
 
 bool FramebufferManager::ReinterpretPixelData(EFBReinterpretType convtype)
 {
+  WEB_FEATURE("efb-format-change");
   if (!m_format_conversion_pipelines[static_cast<u32>(convtype)])
     return false;
 

@@ -2277,6 +2277,7 @@ bool TextureCacheBase::CopyFilterCanOverflow(const std::array<u32, 3>& coefficie
 
 void TextureCacheBase::CopyRenderTargetToTexture(FramebufferCopyResolvedData& resolved_data)
 {
+  WEB_FEATURE("efb-copy");
   // Emulation methods:
   //
   // - EFB to RAM:
@@ -3391,6 +3392,7 @@ void TextureCacheBase::CopyRenderTargetToRam(RcTcacheEntry& entry,
                                              const FramebufferCopyResolvedData& resolved_data,
                                              bool defer_write)
 {
+  WEB_FEATURE("efb-copy-to-ram");
   std::unique_ptr<AbstractStagingTexture> staging_texture = GetEFBCopyStagingTexture();
   if (staging_texture)
   {

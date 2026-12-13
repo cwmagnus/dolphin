@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "Common/ChunkFile.h"
+#include "Common/WebStats.h"
 #include "Common/CommonTypes.h"
 #include "Common/Contains.h"
 #include "Common/EnumMap.h"
@@ -1163,7 +1164,10 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
   }
 
   if (draw_call_data.framebuffer_copy)
+  {
+    WEB_FEATURE("logic-op-copy");
     CopyFramebufferForFetch();
+  }
 
   if (PerfQueryBase::ShouldEmulate())
     g_perf_query->EnableQuery(bpmem.zcontrol.early_ztest ? PQG_ZCOMP_ZCOMPLOC : PQG_ZCOMP);
@@ -1178,6 +1182,7 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
 
   if (draw_call_data.depth_pass_pipeline)
   {
+    WEB_FEATURE("zcomploc-two-pass");
     g_gfx->SetPipeline(draw_call_data.depth_pass_pipeline);
     DrawCurrentBatch(draw_call_data.base_index, draw_call_data.index_size, base_vertex);
   }

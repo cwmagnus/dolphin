@@ -11,7 +11,11 @@
 #     --label NAME         results folder name (default a timestamp)
 #     --baseline TABLE     an earlier run's table.txt: also print the logs that changed
 #     --deploy             deploy build/wasm-release/Binaries to the pages first
+#     --record-features    note which features each log uses ($DOLPHIN_WEB_FEATURE_LOG) in
+#                          features.txt; with --all also rewrite Tools/web/fifo_features.txt
 #
+# Each log always plays on the same page (picked by a hash of its name), so the page's Chrome
+# shader cache and Dolphin's pipeline list for it (in the page's storage) are warm next time.
 # Logs live in the test machine's library ($DOLPHIN_DELL_WEB/library). Results go to
 # build/wasm-tests/fifo/runs/LABEL/: the frames, table.txt (one line per log, largest
 # difference first, from fifo_compare.mjs) and side by side images of each log's worst frame.
@@ -19,6 +23,7 @@
 # produced no frames (it timed out or crashed). $FIFO_TIMEOUT: seconds per log (default 400).
 . "$(dirname "$0")/testlib.sh"
 pages=(2 3) logs=() features=() all=0 backend=OGL query= label=$(date +%Y%m%d-%H%M%S) baseline= deploy=0
+record=0
 while [ $# -gt 0 ]; do
   case $1 in
     --pages) read -ra pages <<< "$2"; shift ;;
@@ -29,6 +34,7 @@ while [ $# -gt 0 ]; do
     --label) label=$2; shift ;;
     --baseline) baseline=$2; shift ;;
     --deploy) deploy=1 ;;
+    --record-features) record=1 ;;
     -*) die "unknown option $1" ;;
     *) logs+=("$1") ;;
   esac
@@ -56,6 +62,7 @@ mapfile -t logs < <(printf '%s\n' "${logs[@]}" | sed 's/\.dff$//; s/$/.dff/' | s
 for p in "${pages[@]}"; do ensure_forward "$p"; done
 
 case $backend in SW) backend_name="Software Renderer";; *) backend_name=OGL;; esac
+[ $record = 1 ] && query+="&env=DOLPHIN_WEB_FEATURE_LOG=1"
 settings="&config=Dolphin.Movie.DumpFrames=True&config=Graphics.Settings.DumpFramesAsImages=True"
 settings+="&config=Dolphin.Movie.DumpFramesSilent=True&config=Dolphin.FifoPlayer.LoopReplay=False"
 settings+="&config=Graphics.Settings.ShaderCompilationMode=0&config=Graphics.Hacks.EFBScaledCopy=False"
@@ -79,19 +86,36 @@ play() {
   state=$(echo "$r" | grep -o '"status":"[^"]*"' | head -1)
   n=$(page_ctl "$p" uploadDumps "{\"prefix\":\"$name-$backend\"}" 300 | grep -o '[0-9]\+' | head -1)
   dell_get "$DOLPHIN_DELL_WEB/$site/captures/$name-$backend-framedump_*.png" "$RUN/" 2> /dev/null
+  if [ $record = 1 ]; then
+    echo "$name $(page_ctl "$p" log '{"lines":3000}' 20 | grep -o '\[feature\] [a-z0-9-]*' | cut -d' ' -f2 | sort -u | tr '\n' ' ')" >> "$RUN/features.$p.txt"
+  fi
   echo "page $p: $name: ${n:-0} frames, $state"
 }
 
-# Each page works through every Nth log.
+# Each log goes to the page its name hashes to.
 status_file=$RUN/status.txt; : > "$status_file"
+rm -f "$RUN"/features.*.txt
 for idx in "${!pages[@]}"; do
   (
-    for ((k = idx; k < ${#logs[@]}; k += ${#pages[@]})); do
-      play "${pages[$idx]}" "${logs[$k]}" | tee -a "$status_file"
+    for dff in "${logs[@]}"; do
+      [ $(( $(echo -n "$dff" | cksum | cut -d' ' -f1) % ${#pages[@]} )) = "$idx" ] || continue
+      play "${pages[$idx]}" "$dff" | tee -a "$status_file"
     done
   ) &
 done
 wait
+if [ $record = 1 ]; then
+  sort "$RUN"/features.*.txt > "$RUN/features.txt"
+  if [ $all = 1 ]; then
+    # feature log log ...
+    { echo "# Which FIFO logs use which features, from web-fifo.sh --all --record-features ($label)."
+      echo "# Format: FEATURE LOG... (web-fifo.sh --feature FEATURE plays these)."
+      awk '{ for (i = 2; i <= NF; i++) logs[$i] = logs[$i] " " $1 } END { for (f in logs) print f logs[f] }' \
+        "$RUN/features.txt" | sort
+    } > "$WEB_TOOLS/fifo_features.txt"
+    echo "rewrote Tools/web/fifo_features.txt"
+  fi
+fi
 
 failed=$(grep -c ': 0 frames' "$status_file")
 [ "$backend" = SW ] && { echo "references updated in $SW ($failed logs without frames)"; exit $((failed > 0)); }

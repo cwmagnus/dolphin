@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include "Common/CommonTypes.h"
 
@@ -50,4 +52,24 @@ private:
   std::atomic<u64>& m_counter;
   std::chrono::steady_clock::time_point m_start;
 };
+// $DOLPHIN_WEB_FEATURE_LOG: prints "[feature] NAME" the first time each emulation feature that
+// a change might affect is used (see WEB_FEATURE), so Tools/web/web-fifo.sh --record-features can
+// map which FIFO logs exercise what (Tools/web/fifo_features.txt).
+inline bool FeatureLogging()
+{
+  static const bool enabled = std::getenv("DOLPHIN_WEB_FEATURE_LOG") != nullptr;
+  return enabled;
+}
 }  // namespace Common::WebStats
+
+// Notes that feature `name` (a string literal) was used, once (see FeatureLogging).
+#define WEB_FEATURE(name)                                                                          \
+  do                                                                                               \
+  {                                                                                                \
+    static std::atomic<bool> web_feature_seen{false};                                              \
+    if (Common::WebStats::FeatureLogging() && !web_feature_seen.exchange(true))                    \
+    {                                                                                              \
+      std::fprintf(stdout, "[feature] %s\n", name);                                               \
+      std::fflush(stdout);                                                                         \
+    }                                                                                              \
+  } while (0)

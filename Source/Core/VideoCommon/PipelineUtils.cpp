@@ -6,6 +6,7 @@
 #include <cstdlib>
 
 #include "Common/Assert.h"
+#include "Common/WebStats.h"
 #include "Common/Logging/Log.h"
 
 #include "VideoCommon/BPMemory.h"

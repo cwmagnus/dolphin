@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "Common/Assert.h"
+#include "Common/WebStats.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/SmallVector.h"
@@ -230,6 +231,7 @@ void SetScissorAndViewport(FramebufferManager* frame_buffer_manager, ScissorPos 
 
   if (VertexShaderManager::UseVertexDepthRange())
   {
+    WEB_FEATURE("vertex-depth-range");
     // We need to ensure depth values are clamped the maximum value supported by the console GPU.
     // Taking into account whether the depth range is inverted or not.
     if (viewport.zRange < 0.0f && g_backend_info.bSupportsReversedDepthRange)
