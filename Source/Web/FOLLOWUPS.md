@@ -96,13 +96,59 @@ not Safari yet. A second build without -sJSPI (readback path only) would cover t
 ## 9. Correctness issues found by the reviews
 
 - Integer loads and stores in JitWasm have no page-crossing check (FPMemoryAccess has one): an
-  unaligned lwz/stw in the last bytes of a 128 KiB BAT page uses the next host bytes, which is
-  only right where pages are contiguous on the host (inside MEM1, not at its end or MEM2's).
+  unaligned lwz/stw in the last bytes of a 128 KiB BAT page uses the next host bytes. Pages are
+  contiguous inside each region, so this is only wrong at a region's end; past MEM2's end the
+  allocation is now padded (c3240d1ba4), but the result still differs from the Interpreter's.
 - Games that use the MMU page table (Rogue Squadron II/III...) take the slow path on every
   access: on wasm32 WantsPageTableMappings() is false and the JIT's table only holds BAT
   mappings. A 4 KiB-granular table filled from MMU::PageTableUpdated would fix it.
 - -sGROWABLE_ARRAYBUFFERS=2 together with the garbage-free WebGL calls (-sMIN_FIREFOX_VERSION=151)
   gives a black picture: WebGL doesn't take views of a resizable buffer. Only the second is used.
+
+Open findings of the 12-agent correctness review (2026-12-13); the fixed ones are in
+c3240d1ba4 and 4d09e43a19:
+- Missing kart previews on Mario Kart Wii's vehicle screen (reported by the user, not yet
+  reproduced). Lead: in "Compile shaders in the background" mode, draws whose pipeline isn't
+  ready are skipped while EFB copies still run, so a preview rendered once and copied keeps an
+  old image; AsyncShaderCompiler retrieves finished programs strictly in order, once a frame,
+  so one slow program holds back ready ones. Test with the setting off; fix by retrieving
+  ready programs out of order.
+- The two-pass zcomploc draw changes perf query counts (only the colour pass is counted, after
+  the alpha test), and for Pretest == Fail the colour pass has no alpha test (redundant, not
+  wrong).
+- Logic ops through the framebuffer copy: overlapping primitives of one draw read the copy made
+  before the draw (split the draw per primitive to fix).
+- Without EXT_depth_clamp/WEBGL_clip_cull_distance, reversed depth ranges are rejected by
+  glDepthRange (near > far) again.
+- The palette texture is one 4096-texel row: C14X2 palettes (16384 entries) fail to upload.
+- `o.pos.z = clipDepth` (VertexShaderGen, UberShaderVertex) is guarded by
+  !backend_reversed_depth_range, so it also applies to D3D/Vulkan/Metal builds, not only WebGL.
+- Depth peeks read R32F as RED/FLOAT, which WebGL 2 only allows if the implementation reports
+  it; RGBA/FLOAT is the guaranteed combination.
+- User mode: supervisor-only mfspr/mfmsr, rfi and mtmsr fall back to the Interpreter, whose
+  program exception is taken late (as in the Cached Interpreter). Alignment exceptions from
+  Interpreter fallbacks (unaligned lmw/stmw, dcbz with DCE off) aren't checked (as in upstream).
+- An external interrupt pending at rfi's slow path waits for the next timeslice; CP/PE
+  interrupts after a gather pipe flush wait likewise.
+- JitBaseBlockCache::RelinkBlock relinks by effective address without checking translation
+  (MMU games only).
+- The JIT's code budget counts function bodies, but V8 keeps a whole module while any of its
+  functions is in the table; a module that fails to install leaves its blocks in the Cached
+  Interpreter for the session (m_failed_blocks is never cleared). In the Node build one
+  exception in the first-calls worker stops first calls for good (Tools/web/node-pre.js).
+- PlatformWeb's stats read CoreTiming::GetTicks() from the host thread (a racy, possibly torn
+  64-bit read); emulated_us overflows after about 3.5 hours.
+- Save states: a failed write (storage quota) still replaces the good state and its backup
+  (upstream State.cpp); dolphinSaveState(name) can return the old file when the name exists.
+- Pressing Stop while emulation is shutting down can write into the freed platform object.
+- The test suite can't catch what happens after a lag spike: the selftest runs straight-line
+  code with interrupts off, never runs invalidated code again, never forms multi-block region
+  loops, and nothing compares the JIT with the Interpreter in a real game. Proposed, in order of
+  value: a per-block shadow verifier (run each function, undo, run the Interpreter for the same
+  instructions, compare; ~25 min per emulated minute, or sampled), an exact-timing lockstep
+  against a Cached Interpreter trace, a link-transfer audit, and selftest programs with
+  interrupts and a lazy FPU switch, region loop shapes, self-modifying code run again, and
+  memory edges.
 
 ## 10. Untested ideas from three rounds of code review (2026-12-12)
 
