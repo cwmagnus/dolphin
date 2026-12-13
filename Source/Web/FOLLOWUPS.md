@@ -22,7 +22,11 @@ Shaders the game hasn't used before compile in the browser's background now
 "Compile shaders in the background" setting turns on): without a shader cache, the shader time
 in a race's pauses went from 245 ms to 30 ms. Not measured on a quiet machine yet.
 
-Ubershaders (Graphics.Settings.ShaderCompilationMode=1) draw nothing at all on WebGL.
+Ubershaders work on WebGL now (ShaderCompilationMode=1 and 2 render the race correctly), but
+WebGL can't compile them in the background, so the ones a game needs compile at first use: a
+2.7 s pause after loading the race state with hybrid ubershaders (mode 2), and 166.5% against
+169.5% uncapped. The default stays "asynchronous (skip drawing)" (mode 3): with the pipeline
+cache saved, objects only go missing the first time their shader is seen.
 
 ## 2. The pause when a save state is loaded
 
