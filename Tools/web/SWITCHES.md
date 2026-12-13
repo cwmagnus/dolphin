@@ -1,0 +1,72 @@
+# Environment switches of the web build
+
+Every experimental or comparison-worthy behaviour has a switch, so one build covers both sides of
+an A/B. In Node set them as environment variables; on the page pass `?env=NAME=VALUE` (several
+`env=` parameters are allowed). Dolphin settings go through `?config=Section.Key=Value` instead.
+New experimental changes get a switch in the same commit.
+
+## JIT (`DOLPHIN_JITWASM_*`, Source/Core/Core/PowerPC/JitWasm/JitWasm.cpp)
+
+Turn a feature off, for comparisons:
+
+| Switch | Effect |
+|---|---|
+| `NO_REGIONS` | One block per function (no regions) |
+| `NO_CONTINUE` | Without regions: blocks end at conditional branches |
+| `NO_FOLLOW` | Don't follow unconditional branches and calls |
+| `NO_REGION_LOOPS` | No wasm loops for loops of region blocks |
+| `NO_BULK_LOOPS` | No bulk execution of cache-flush loops |
+| `NO_LINK` | No block linking |
+| `NO_EXIT_TAILS` | No shared exit tails |
+| `NO_RAS` | No return address stack |
+| `NO_TIMESLICE_HELPER` | Out of cycles: always back to the dispatcher |
+| `NO_FP` | Floating point left to the Interpreter |
+| `NO_SIMD` | Paired singles one lane at a time instead of v128 |
+| `NO_INLINE_QUANT` | Quantized psq_l/psq_st always through helpers |
+| `NO_GATHER_PIPE` | FIFO writes through the MMU |
+| `NO_WARMUP` | No TurboFan warm-up calls on the helper worker |
+| `NO_FIRST_CALLS` | New functions' first calls on the CPU thread |
+
+Turn something on or tune it:
+
+| Switch | Effect |
+|---|---|
+| `VERIFY=N` | Check compiled functions against the Interpreter (see below) |
+| `YIELD_SKIP` | The OSYieldThread idle skip (off by default: it skips time on a guess) |
+| `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
+| `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
+| `CACHE_MB=N` | Installed WebAssembly before a full cache clear (default 128) |
+| `REGION_BLOCKS=N`, `REGION_INSTRUCTIONS=N` | Region size limits |
+| `RESPECULATE_MISSES=N` | GQR speculation misses before a recompile |
+| `FP_BATCH`, `BATCH_REGIONS` | The (unfinished) FP batching replay path |
+| `COUNT` | Counts instructions, blocks and exits |
+| `PROFILE` | Per-block execution counts |
+| `DUMP`, `DUMP_DIR=path` | Block listings; each module as a .wasm file |
+
+`VERIFY`: every compiled function the dispatcher runs is undone and run again by the Interpreter,
+and registers and every written byte are compared (JitWasm::VerifyCall). Calls that touch hardware
+are skipped. Linking, exit caches, the return address stack, exit tails, the timeslice helper,
+bulk loops and the inline gather pipe are off meanwhile. Use it in Node: it is far too slow for
+speed numbers, and Node's numbers don't count for speed anyway.
+
+## WebGL and the page (`DOLPHIN_WEB_*`)
+
+| Switch | Effect |
+|---|---|
+| `NO_ZCOMPLOC_PASSES` | Early depth + alpha test in one draw with the alpha test forced to pass (the old hack) |
+| `NO_LOGIC_OP_COPY` | Logic ops approximated with blending instead of done in the shader |
+| `NO_VS_EXPAND` | No wide line / large point expansion in the vertex shader |
+| `NO_DEPTH_CLAMP` | No depth ranges through depth clamp and clip distances |
+| `NO_CLIP_CONTROL` | No 0..1 clip-space depth (EXT_clip_control) |
+| `NO_PALETTE_CONVERSION` | No palette conversion of EFB copies |
+| `NO_DUAL_SOURCE` | No dual-source blending |
+| `NO_BACKGROUND_SHADERS` | No background (parallel) shader compiles |
+| `NO_SHADER_BATCH` | Check each shader compile at once instead of in batches |
+| `NO_DIRECT` | Present frames by readback instead of drawing into the canvas |
+| `SYNC_READBACK` | Read each frame back at once (readback path) |
+| `READBACK_DEPTH=N` | Swaps before a frame is read back (readback path) |
+| `FULL_BACKBUFFER` | Backbuffer at the canvas's full size |
+| `PRIMITIVE_RESTART` | Use WebGL 2's primitive restart (untested) |
+| `GL_ERRORS` | Log the first GL errors after draws (slow) |
+| `GL_PROFILE=1/2` | Log where WebGL time goes; 2 also checks every draw |
+| `DUMP_SHADERS` | Write every vertex shader's source to User/Dump |

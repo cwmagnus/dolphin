@@ -3,6 +3,8 @@
 
 #include "VideoCommon/PipelineUtils.h"
 
+#include <cstdlib>
+
 #include "Common/Assert.h"
 #include "Common/Logging/Log.h"
 
@@ -160,8 +162,10 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
 bool UsesFramebufferCopyForLogicOp(const GXPipelineUid& in)
 {
 #ifdef __EMSCRIPTEN__
+  // $DOLPHIN_WEB_NO_LOGIC_OP_COPY: the blending approximations, as before, for comparisons.
+  static const bool enabled = std::getenv("DOLPHIN_WEB_NO_LOGIC_OP_COPY") == nullptr;
   BlendingState blend = in.blending_state;
-  return blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
+  return enabled && blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
          !g_backend_info.bSupportsFramebufferFetch && !blend.LogicOpApproximationIsExact();
 #else
   return false;

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -874,8 +875,10 @@ void VertexManagerBase::UpdatePipelineConfig()
 static std::optional<std::pair<VideoCommon::GXPipelineUid, VideoCommon::GXPipelineUid>>
 GetZComplocPasses(const VideoCommon::GXPipelineUid& uid)
 {
+  // $DOLPHIN_WEB_NO_ZCOMPLOC_PASSES: one draw with the ZCOMPLOC HACK, as before, for comparisons.
+  static const bool enabled = std::getenv("DOLPHIN_WEB_NO_ZCOMPLOC_PASSES") == nullptr;
   const pixel_shader_uid_data* ps = uid.ps_uid.GetUidData();
-  if (g_backend_info.bSupportsEarlyZ || ps->ztest != EmulatedZ::ForcedEarly ||
+  if (!enabled || g_backend_info.bSupportsEarlyZ || ps->ztest != EmulatedZ::ForcedEarly ||
       !uid.depth_state.update_enable || ps->Pretest == AlphaTestResult::Pass)
   {
     return std::nullopt;

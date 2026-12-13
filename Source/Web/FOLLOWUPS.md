@@ -235,6 +235,10 @@ No speed change in the race (169.0% against 168.4% over four alternating pairs).
   rejected fragment hiding a later triangle of the same draw. Sluggers 63.8% -> 1.3%, no other log
   changed; the race is about 0.6% slower (175.7% -> 174.6%, three alternating runs). Ubershaders
   don't use the hack and so respect the alpha test but write no depth for rejected fragments.
+- Logic ops (354f078251): OR, AND and the other inexact ones are done in the pixel shader,
+  reading a copy of the EFB made before the draw ($DOLPHIN_WEB_NO_LOGIC_OP_COPY turns it off).
+  Only fifolog_missing_bridge changed (4.2% -> 4.0%); that commit also credits SpyroEFB2RAM's
+  68.8% -> 67.2% to it, but the switch shows that came from the two-pass zcomploc draw.
 - NaN checks: ANGLE translates the shaders to HLSL on Windows, whose compiler assumes values are
   never NaN and drops isnan() (it warns X3577). The web build now uses the bit-pattern check
   Dolphin uses for D3D (texture coordinates are set to 1 when NaN). No log changed.
