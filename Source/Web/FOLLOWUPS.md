@@ -77,6 +77,12 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
 - The cold boot's remaining real pause (about 155 ms, 1650 blocks in one frame when the game
   loads its main code).
 - No audio backend on web.
+- No mouse input, so Wii games can't be played properly. The only input device is the "Web"
+  keyboard (InputCommon/ControllerInterface/Web), and the emulated Wii Remote's default mapping
+  (WiimoteEmu::LoadDefaults) puts the pointer on `Cursor X-/X+/Y-/Y+`, A and B on `Click 0` and
+  `Click 1` and shake on `Click 2`, none of which exist; only 1, 2, - (Q), + (E), Home (Return)
+  and the D-pad (arrows) work. Fix: give the web device those inputs and have the page send the
+  mouse's position over the canvas and its buttons, so the defaults work without remapping.
 - Dual core is the web default; Pokemon XD needs single core (its game settings ask for it).
 - `Tools/web/node-pre.js` and `Source/Web/jit-warmup-worker.js` have the first-calls code twice.
 
