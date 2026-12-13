@@ -36,6 +36,7 @@ Turn something on or tune it:
 | `VERIFY_CONTINUE` | With VERIFY: report up to 100 differences instead of stopping at the first |
 | `VERIFY_PLANT` | A deliberate bug (every addi adds one more), to check that VERIFY catches it |
 | `YIELD_SKIP` | The OSYieldThread idle skip (off by default: it skips time on a guess) |
+| `DETERMINISTIC` | Blocks compile at the same points every run (one at a time, no batch timer, first calls on the CPU thread) |
 | `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
 | `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
 | `CACHE_MB=N` | Installed WebAssembly before a full cache clear (default 128) |
@@ -76,3 +77,14 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `GL_ERRORS` | Log the first GL errors after draws (slow) |
 | `GL_PROFILE=1/2` | Log where WebGL time goes; 2 also checks every draw |
 | `DUMP_SHADERS` | Write every vertex shader's source to User/Dump |
+| `FEATURE_LOG` | Print `[feature] NAME` the first time each feature is used (for fifo_features.txt) |
+
+## Node runs (`DOLPHIN_*`, Tools/web/node-pre.js and DolphinNoGUI/PlatformHeadless.cpp)
+
+| Switch | Effect |
+|---|---|
+| `INPUT_SCRIPT` | Keyboard input, state saves and exit: `time:key[:hold],time:@save:/host/x.sav,time:@exit` |
+| `INPUT_EMULATED` | INPUT_SCRIPT's times are emulated milliseconds from the run's start (or its state load) |
+| `TRACE=path` | One `ticks pc hash` line per timeslice (compare with Tools/web/dell/trace-diff.mjs) |
+| `TRACE_DUMP=ticks` | Print all registers at the first timeslice at or after that emulated time |
+| `HOST_DIR`, `HOST_DIR2` | Host folders mounted at /host and /host2 |

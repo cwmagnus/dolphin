@@ -38,6 +38,13 @@ class System;
 
 namespace CoreTiming
 {
+#ifdef __EMSCRIPTEN__
+// Called on the CPU thread at the start of every Advance (every timeslice) with the emulated
+// time: the Node test build replays input and records traces on emulated time with it (see
+// DolphinNoGUI/PlatformHeadless.cpp), so the same run does the same thing every time.
+inline void (*g_web_advance_hook)(u64 ticks) = nullptr;
+#endif
+
 // These really shouldn't be global, but jit64 accesses them directly
 struct Globals
 {

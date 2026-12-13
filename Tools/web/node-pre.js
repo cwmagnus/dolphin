@@ -85,7 +85,9 @@ Module['preRun'].push(function () {
   }
 
   const script = process.env.DOLPHIN_INPUT_SCRIPT;
-  if (!script) return;
+  // $DOLPHIN_INPUT_EMULATED: the emulator replays the script on emulated time itself (see
+  // DolphinNoGUI/PlatformHeadless.cpp, WebDeterminism).
+  if (!script || process.env.DOLPHIN_INPUT_EMULATED) return;
   for (const entry of script.split(',')) {
     const [time, key, hold] = entry.trim().split(':');
     if (!key) continue;

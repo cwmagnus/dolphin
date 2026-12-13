@@ -141,6 +141,14 @@ c3240d1ba4 and 4d09e43a19:
 - Save states: a failed write (storage quota) still replaces the good state and its backup
   (upstream State.cpp); dolphinSaveState(name) can return the old file when the name exists.
 - Pressing Stop while emulation is shutting down can write into the freed platform object.
+- Deterministic runs (Tools/web/web-bisect.sh, 2026-12-13): with and without the return address
+  stack, block linking, exit tails, SIMD, inline quantization and the inline gather pipe the race
+  state's trace of every timeslice is identical. Without the timeslice helper it isn't: going on
+  inside a region function and going back to the dispatcher (which runs the function compiled
+  for that address, with other block boundaries and so other places where cycles are charged)
+  end timeslices a few cycles apart, so interrupts land a few cycles differently. Not a wrong
+  result, but timing that depends on how code was compiled; an exact-timing mode (downcount
+  checks at every block boundary inside regions too) would make them agree.
 - The test suite can't catch what happens after a lag spike: the selftest runs straight-line
   code with interrupts off, never runs invalidated code again, never forms multi-block region
   loops, and nothing compares the JIT with the Interpreter in a real game. Proposed, in order of

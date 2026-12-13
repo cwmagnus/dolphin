@@ -44,7 +44,7 @@ dell "mkdir $web\\$(winpath "$stage") 2>nul" > /dev/null
 dell_put "${files[@]}" "$DOLPHIN_DELL_WEB/$stage/" || die "copy failed"
 for p in "${pages[@]}"; do
   site=$(page_site "$p")
-  dell "del /q $web\\$site\\captures\\* 2>nul & copy /y $web\\$(winpath "$stage")\\* $web\\$site\\ >nul" > /dev/null
+  dell "del /q $web\\$site\\captures\\*.png 2>nul & copy /y $web\\$(winpath "$stage")\\* $web\\$site\\ >nul" > /dev/null
 done
 desc="$(git -C "$(lpath "$REPO")" rev-parse --short HEAD)$(git -C "$(lpath "$REPO")" diff --quiet || echo +changes)"
 [ -n "$as" ] && echo "deployed $desc as builds/$as"

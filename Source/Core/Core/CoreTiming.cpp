@@ -353,6 +353,10 @@ void CoreTimingManager::MoveEvents()
 
 void CoreTimingManager::Advance()
 {
+#ifdef __EMSCRIPTEN__
+  if (g_web_advance_hook)
+    g_web_advance_hook(GetTicks());
+#endif
   CPUThreadConfigCallback::CheckForConfigChanges();
 
   MoveEvents();

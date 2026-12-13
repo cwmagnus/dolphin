@@ -6576,6 +6576,15 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
   // tier-up as well: then little of a short test would reach generated code.
   m_first_calls_elsewhere =
       m_tier_up_runs != 0 && std::getenv("DOLPHIN_JITWASM_NO_FIRST_CALLS") == nullptr;
+  // $DOLPHIN_JITWASM_DETERMINISTIC: the same run compiles the same blocks at the same points every
+  // time (for comparing runs, Tools/web/web-bisect.sh): each block is compiled on its own when it
+  // gets hot, and called first here, instead of after a batch timer or by a helper thread.
+  if (std::getenv("DOLPHIN_JITWASM_DETERMINISTIC"))
+  {
+    m_deterministic = true;
+    m_batch_functions = 1;
+    m_first_calls_elsewhere = false;
+  }
 }
 
 JitWasm::~JitWasm()
@@ -6613,6 +6622,13 @@ void JitWasm::ClearCache()
   m_pending_blocks.clear();
   m_due_blocks.clear();
   m_new_region_blocks.clear();
+  if (m_deterministic)
+  {
+    // Forget which blocks got hot, too: a state load clears the cache at a point of the boot that
+    // varies between runs, and blocks compiled or not run with different timeslice boundaries.
+    m_hot_blocks.clear();
+    m_respeculations.clear();
+  }
   CachedInterpreter::ClearCache();
   // What was compiled for the next module is gone with its blocks (the function pointers were
   // released as they were destroyed).
@@ -6752,7 +6768,9 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
     jit.m_pending_blocks.push_back(counter.block->effectiveAddress);
   }
   // One block is enough to set it off: the others only follow if that one doesn't run again.
-  const bool ripe = jit.m_due_blocks.empty() ?
+  // Deterministic runs don't wait on the clock: every hot block is due at once.
+  const bool ripe = jit.m_deterministic ? true :
+                    jit.m_due_blocks.empty() ?
                         jit.m_pending_blocks.size() >= jit.m_batch_functions ||
                             now - jit.m_pending_since_us >= jit.m_batch_wait_us :
                         now - jit.m_due_since_us >= jit.m_batch_wait_us;

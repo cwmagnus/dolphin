@@ -30,9 +30,9 @@ done
 image=/host/${dol:-$game}
 emu_args="-p headless -v Null -e $image -C Dolphin.Core.CPUCore=6 -C Dolphin.Core.EmulationSpeed=0"
 [ -n "$state" ] && emu_args+=" -s /host/$state"
-env_list="DOLPHIN_HOST_DIR=$(winpath "$DOLPHIN_DELL_TESTS"),DOLPHIN_JITWASM_VERIFY=1"
-[ -n "$input" ] && env_list+=",DOLPHIN_INPUT_SCRIPT=$input"
-for e in "${envs[@]}"; do env_list+=",$e"; done
+env_list="DOLPHIN_HOST_DIR=$(winpath "$DOLPHIN_DELL_TESTS");DOLPHIN_JITWASM_VERIFY=1"
+[ -n "$input" ] && env_list+=";DOLPHIN_INPUT_SCRIPT=$input"
+for e in "${envs[@]}"; do env_list+=";$e"; done
 
 dell_put "$WEB_TOOLS/dell/run-node.ps1" "$DOLPHIN_DELL_WEB/" || die "copy failed"
 log=$(winpath "$DOLPHIN_DELL_WEB")\\verify.txt

@@ -189,6 +189,8 @@ private:
   bool m_batch_open = false;
   // Whether new functions wait for a helper thread's first call (see RunNewWasmBlock).
   bool m_first_calls_elsewhere = false;
+  // $DOLPHIN_JITWASM_DETERMINISTIC (see the constructor).
+  bool m_deterministic = false;
   // The other blocks of regions compiled lately, by address, with the number of the module the
   // region's function is in.
   std::unordered_map<u32, u32> m_new_region_blocks;

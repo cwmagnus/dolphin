@@ -10,6 +10,7 @@ switches (SWITCHES.md), so one build covers both sides of an A/B.
 | JIT against the Interpreter | `web-verify.sh` | Node on the Dell |
 | Rendering (FIFO-CI logs) | `web-fifo.sh` | Chrome pages 2 and 3 |
 | Speed | `web-speed.sh` | Chrome page 1, pages 2 and 3 closed |
+| Where two variants first differ | `web-bisect.sh` | Node on the Dell, deterministic |
 | Copying builds | `web-deploy.sh` | |
 | Everything, every night | `dell/nightly.mjs` (scheduled task DolphinNightly, 03:00) | the Dell |
 
@@ -28,12 +29,41 @@ scheduled tasks DolphinWeb, DolphinWeb2 and DolphinWeb3 run `dellweb*.cmd`, whic
 the selftest programs, `selftest_expected.txt`, `mkwii-usa.rvz` and save states in
 `C:\dev\dolphin\wasm-tests`.
 
+## Save states
+
+Mario Kart Wii states for quick checks, in the Dell's `C:\dev\web\library` (pages) and
+`C:\dev\dolphin\wasm-tests` (Node): `mkw_menu` (the Single Player menu), `mkw_vehicles` (the
+vehicle screen, where the kart previews are missing), `mkw_race_start` (Luigi Circuit at the
+start line, all twelve karts on screen), `mkw_race_mid` (45 s into that race) and `mkw_race`
+(a race state made earlier in Node). The ones made on a page were saved with remote-control
+`saveState` and are in that page's `captures` folder too. States don't keep EFB copies made to
+textures (the minimap outline is missing until the game makes it again).
+
+## Choosing FIFO logs
+
+`fifo_features.txt` maps features to the FIFO logs that use them (efb-copy, efb-copy-to-ram,
+efb-format-change, line-point-expand, logic-op-copy, palette-conversion, vertex-depth-range,
+zcomploc-two-pass), recorded by `web-fifo.sh --all --record-features` with
+$DOLPHIN_WEB_FEATURE_LOG. A change to one of them only needs `web-fifo.sh --feature NAME`. Each
+log always plays on the same page, so its shaders are in that page's caches next time.
+
+## Deterministic runs
+
+`web-bisect.sh` runs two variants in Node with single core, a fixed real-time clock, no emulated
+Wii Remote, `$DOLPHIN_JITWASM_DETERMINISTIC` (blocks compile at the same points every run) and
+input on emulated time (`$DOLPHIN_INPUT_EMULATED`), and compares traces of every timeslice
+(`$DOLPHIN_TRACE`). Two runs of the same variant agree; so do runs with and without a JIT feature
+that mustn't change behaviour (e.g. `--b DOLPHIN_JITWASM_NO_RAS=1`). Where they differ, it shows
+the timeslice and both sides' registers there.
+
 ## Examples
 
     Tools/web/web-deploy.sh --build --as new          # build, copy as builds/new
     Tools/web/web-speed.sh base new 'new:&env=DOLPHIN_JITWASM_NO_RAS=1'
     Tools/web/web-fifo.sh --deploy --baseline build/wasm-tests/fifo/runs/LAST/table.txt --all
-    Tools/web/web-verify.sh --deploy --seconds 1800
+    Tools/web/web-verify.sh --deploy --seconds 1800 --state mkw_race_start.sav
+    Tools/web/web-fifo.sh --deploy --feature logic-op-copy --baseline .../table.txt
+    Tools/web/web-bisect.sh --deploy --emulated 20 --a '' --b 'DOLPHIN_JITWASM_NO_LINK=1'
 
 The software renderer's frames (the FIFO references) are in `build/wasm-tests/fifo/sw`
 (`web-fifo.sh --backend SW --all` refreshes them; the nightly run keeps its own copy in

@@ -1,9 +1,11 @@
 // Nightly correctness run on the test machine, on whatever builds are deployed there
-// (Tools/web/web-deploy.sh): the selftest on every CPU core, the JIT verifier, and the FIFO logs
-// on test pages 2 and 3 compared with the software renderer and with the previous night.
+// (Tools/web/web-deploy.sh): the selftest on every CPU core, the JIT verifier, deterministic runs
+// with JIT features switched off that must not change anything (traces compared, as
+// Tools/web/web-bisect.sh does), and the FIFO logs on test pages 2 and 3 compared with the
+// software renderer and with the previous night.
 // Writes nightly/YYYY-MM-DD.txt (and nightly/latest.txt) under the web folder.
 //
-//   node nightly.mjs [--web C:\dev\web] [--skip selftest,verify,fifo] [--verify-seconds N]
+//   node nightly.mjs [--web C:\dev\web] [--skip selftest,verify,consistency,fifo] [--verify-seconds N]
 //                    [--fifo-limit N]
 //
 // Run by the scheduled task DolphinNightly (in the signed-in session: the pages need a desktop).
@@ -91,6 +93,35 @@ async function verify() {
   say(`verifier, race state, ${VERIFY_SECONDS} s: ${summary.replace('[verify] ', '')}`);
   const i = r.err.indexOf('[verify] DIFFERENCE');
   if (i >= 0) say(r.err.slice(i, i + 3000));
+}
+
+// Deterministic runs (see web-bisect.sh) of the race state with JIT features off that must not
+// change what the game does: their traces of every timeslice must match the run with everything on.
+async function consistency() {
+  const args = emu('/host/mkwii-usa.rvz', ['-s', '/host/mkw_race.sav', '-C', 'Dolphin.Core.CPUCore=6',
+    '-C', 'Dolphin.Core.CPUThread=False', '-C', 'Dolphin.Core.EnableCustomRTC=True',
+    '-C', 'Wiimote.Wiimote1.Source=0']);
+  const base = { DOLPHIN_JITWASM_DETERMINISTIC: '1', DOLPHIN_INPUT_EMULATED: '1',
+                 DOLPHIN_INPUT_SCRIPT: '3000:X:3000000,20000:@exit' };
+  // Not NO_TIMESLICE_HELPER: going on inside a region function and going back to the dispatcher
+  // (which runs the function compiled for that address, with other block boundaries) end
+  // timeslices at different instructions, so its timeline differs by design.
+  const variants = ['', 'DOLPHIN_JITWASM_NO_RAS', 'DOLPHIN_JITWASM_NO_LINK', 'DOLPHIN_JITWASM_NO_EXIT_TAILS',
+                    'DOLPHIN_JITWASM_NO_SIMD', 'DOLPHIN_JITWASM_NO_INLINE_QUANT',
+                    'DOLPHIN_JITWASM_NO_GATHER_PIPE'];
+  const trace = (v) => path.join(TESTS, `nightly_trace_${v || 'base'}.txt`);
+  await Promise.all(variants.slice(0, 4).map((v) =>
+    runNode(args, { ...base, DOLPHIN_TRACE: `/host/nightly_trace_${v || 'base'}.txt`, ...(v ? { [v]: '1' } : {}) }, 900)));
+  await Promise.all(variants.slice(4).map((v) =>
+    runNode(args, { ...base, DOLPHIN_TRACE: `/host/nightly_trace_${v}.txt`, [v]: '1' }, 900)));
+  const bad = [];
+  for (const v of variants.slice(1)) {
+    const r = spawnSync(process.execPath, [path.join(WEB, 'trace-diff.mjs'), trace(''), trace(v)], { encoding: 'utf8' });
+    if (r.status !== 0) bad.push(`${v}: ${r.stdout.split('\n')[0]}`);
+  }
+  say(`consistency (deterministic race, 20 s, ${variants.length - 1} switches): ` +
+      (bad.length ? `${bad.length} DIFFER` : 'all traces match'));
+  for (const line of bad) say(`  ${line}`);
 }
 
 // Remote control of a test page through its development server on this machine.
@@ -182,7 +213,8 @@ async function fifo() {
 }
 
 say(`nightly ${date}`);
-for (const [name, step] of [['selftest', selftest], ['verify', verify], ['fifo', fifo]]) {
+for (const [name, step] of [['selftest', selftest], ['verify', verify], ['consistency', consistency],
+                            ['fifo', fifo]]) {
   if (SKIP.has(name)) continue;
   try {
     await step();
