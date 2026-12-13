@@ -207,3 +207,79 @@ Metroid Prime 3, both Kirbys, Sonic Colors, Super Paper Mario, Wii Sports, Punch
 Muramasa, Fire Emblem, Black Ops, Rayman Origins) boot and render their title screens and
 attract modes for 4 minutes at full speed. Twilight Princess crashed after about 200 s in its
 opening (a JIT bug, fixed in 1fbb187051).
+
+## 12. Backlog: larger performance ideas (2026-12-13)
+
+Proposed by the user; not started. Notes in brackets are what is already known from this work.
+
+1. Flatten guest memory into linear memory, so a load is a bare `i32.load` at the guest address
+   (or a fixed offset from it), deleting the BAT check, the table walk and the host address
+   computation: about 5 of the ~11 overhead instructions per access, with memory operations
+   about 24% of the race. MMIO keeps a range check and the slow path.
+   [WebAssembly memory can't alias pages: the cached and uncached mirrors (0x8xxxxxxx and
+   0xCxxxxxxx of the same physical RAM) can't both map 1:1 without copying, so a flat layout
+   would map physical addresses and mask the effective address (one `and` per access), or keep
+   one mirror flat and the other slow. The emulator's own heap shares the same 4 GB, and
+   `memory.grow` commits what it grows to, so the layout needs reserving a fixed range early.]
+2. Profile-guided ahead-of-time compilation at boot: record the hot regions of a game's
+   startup, then compile game-specialized code before gameplay, so there is no JIT during
+   play. Removes the 110-152 ms compile pauses and allows unbounded compile time per region.
+3. Narrow exits: exits already tail-call (ReturnCallIndirect, JitWasm.cpp LinkToNextBlock),
+   but each carries about 55 host instructions (GPR writeback, five exit locals, downcount, the
+   link-slot test), about 2.3 per guest instruction. Emit smaller epilogues for blocks that
+   touch few registers or exit to known targets. Unlike the rejected register caching, this
+   skips writeback the next block doesn't need.
+4. Use the idle core: the video thread is 55% idle while the CPU thread is the bottleneck.
+   First step: move dispatch, DSP and gather-pipe bookkeeping (about 5% of the CPU thread) to
+   it. Research-grade: speculative parallel emulation with rollback.
+5. Remove the EFB/XFB to RAM round trip: every XFB copy runs TexDecoder_DecodeXFB,
+   CalculateHash and a VRAM upload on the CPU (TextureCacheBase). Keep the framebuffer in VRAM
+   and serve guest reads from a translated texture cache.
+6. Byte swap with SIMD: ByteSwap32 is 6 scalar operations (no bswap in WebAssembly);
+   `v128.load32_zero`, `i8x16.swizzle`, `i32x4.extract_lane 0` is 3. Must be measured: TurboFan
+   may not compile it cheaper [the 16-bit multiply swap was neutral].
+7. A vector JIT: recognize independent operation sequences (DSP, graphics, matrix code) and
+   emit v128 operations. High ceiling, high effort.
+
+Research on each (seven read-only agents, 2026-12-13; nothing implemented yet):
+1. Flat memory: a literal 1:1 layout gains nothing over a range check, because WebAssembly
+   can't trap on a bad page and recover, so an "is RAM" check stays on every access; and it
+   would commit about 1.8 GB more and need a patched sbrk. Worth one experiment: a MEM1 range
+   check (`t = ea + 0x80000000; t <u size`) in place of the table lookup, with no layout change.
+   Expected +1-4% (session 14's compile-time translation of r2/r13 accesses measured nothing,
+   which points low). First count MEM1 hits in the race (DOLPHIN_JITWASM_COUNT); under ~60%,
+   drop it.
+2. Ahead-of-time compilation: the 110-152 ms is total JIT time in all pauses over 100 ms of a
+   70 s cold boot, not one pause, and most pause time isn't compiling. AOT moves work to load
+   time and does nothing for steady-state speed (compile time doesn't limit code quality).
+   Worth doing instead: keep compiled functions across the cache clear a state load causes
+   (ClearSafe destroys everything today), and record/replay the compile order at a state load
+   (about 1-2 days as an experiment). Module bytes can't be reused across sessions without
+   relocation (about 91 baked pointers); V8 caches compiled wasm only for streaming compiles.
+3. Narrow exits: about 36 of the ~52 host instructions per exit plus entry are V8's call and
+   frame machinery and the entry loads, which an epilogue change doesn't touch. Skipping
+   writebacks isn't safe (interrupts, timeslice ends, exceptions; the native JITs never do it)
+   and stores are the cheapest part. Worth doing: drop the generation and feature-flag checks
+   from the return address stack (clear it at every generation bump), and a tail for exits
+   through the inline cache. Together +0.5-2%; price first with a probe that stores twice.
+4. Idle core: of the ~5% (dispatch/timing 2.3, DSP HLE 1.8, gather pipe 1.3) only DSP HLE can
+   usefully overlap (about +1.6%, with a deterministic join like DVDThread). Batching the gather
+   pipe at 128-256 bytes saves up to 1.3% without threads. The real use of the idle core is JIT
+   code generation on a helper thread (shorter pauses, not more speed). Speculative emulation
+   with rollback has no credible path in a browser.
+5. XFB/EFB to RAM: with the web settings Mario Kart Wii never decodes or uploads an XFB from RAM
+   (copies stay in VRAM); the 3-4% in the design log was measured with the Null backend. What
+   is left is a fill and two hashes per frame (0.1-0.3 ms) on the video thread. More useful:
+   games that need RAM copies (about 156 game INIs) stall the GPU on every copy on WebGL,
+   because readback is synchronous, so DeferEFBCopies gains nothing; async readback into a
+   pixel pack buffer would fix that. Depth peeks read RED/FLOAT, not guaranteed by WebGL 2.
+6. SIMD byte swap, measured in V8 13.6: loses for integer loads and stores (7 vs 3 cycles of
+   latency: the value has to go to an XMM register and back), wins for FP (lfd 17 x86
+   instructions to 4-7, ~40% faster in a microbenchmark; lfs ~15%), because the value ends in
+   an XMM register anyway. V8 doesn't pattern-match the scalar swap into bswap; importing
+   DataView.getInt32 does get a real bswap (V8 only, mixed trade). Expected +0.5-1.5% for the
+   FP and paired paths together. Kernels and disassembly: scratchpad bswap/.
+7. Vector JIT: the race's FP is mostly scalar compiled C (paired-single code is ~6% of
+   executed instructions and already v128); integer code doesn't pack; v128 locals for paired
+   registers were measured three times and lost. Ceiling about +5%, realistic +0.5-1.5%. Gate
+   first with an offline pairing count over a race profile with operands.
