@@ -30,7 +30,10 @@ MemArena::~MemArena()
 void MemArena::GrabSHMSegment(size_t size, std::string_view)
 {
   ASSERT(!m_memory);
-  m_memory = static_cast<u8*>(std::calloc(size, 1));
+  // JitWasm's inline loads and stores don't check for page ends: an access in the last bytes of
+  // the last view (MEM2) would reach up to 7 bytes past it. Pad so that stays in this allocation.
+  constexpr size_t PADDING = 16;
+  m_memory = static_cast<u8*>(std::calloc(size + PADDING, 1));
   if (!m_memory)
   {
     ERROR_LOG_FMT(MEMMAP, "Failed to allocate {} bytes of emulated memory", size);

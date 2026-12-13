@@ -37,6 +37,9 @@ public:
   void OnBlockDestroyed(const JitBlock& block) override;
   void WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest) override;
   void ClearCache() override;
+  // Generated code doesn't keep ppc_state.pc up to date, so CompileExceptionCheck would invalidate
+  // whatever block pc last named; and it doesn't read the exception address sets anyway.
+  bool UsesExceptionAddresses() const override { return false; }
   // Called by generated code when downcount ran out at an exit to `target`: starts the next
   // timeslice (CoreTiming::Advance) with pc = npc = target, and returns whether the code can go
   // on to the block at `target` instead of returning to the dispatcher.

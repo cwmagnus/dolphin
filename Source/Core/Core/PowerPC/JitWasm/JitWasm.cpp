@@ -86,6 +86,11 @@ void HelperCheckExceptions(PowerPC::PowerPCManager* power_pc)
 
 void HelperIdle(CoreTiming::CoreTimingManager* core_timing)
 {
+  // A forward branch inside a region can reach an idle loop after the timeslice ran out. Idle()
+  // sets downcount to 0, which from a negative downcount would move emulated time (and the time
+  // base the game reads) backwards. The loop's back edge starts the next timeslice instead.
+  if (Core::System::GetInstance().GetPPCState().downcount <= 0)
+    return;
   core_timing->Idle();
 }
 
@@ -318,6 +323,8 @@ u64 s_functions = 0;
 // exits (see LinkToNextBlock) and return address stack entries filled in an older generation may
 // name a released function, and are not used.
 u32 s_link_generation = 1;
+// s_link_generation when the dispatcher last entered generated code (RunWasmBlock).
+u32 s_entry_generation = 1;
 // Warm-up: V8 runs new functions with its baseline compiler (Liftoff), and compiles them with its
 // optimizing compiler (TurboFan, about 3x faster code here) once they have used up a tiering
 // budget of about 13M bytes of machine code, charged by the size passed at each return. Blocks
@@ -2676,7 +2683,10 @@ public:
   //   enabled = OSDisableInterrupts(); SelectThread(TRUE); OSRestoreInterrupts(enabled);
   bool IsYieldThreadReturn(u32 address) const
   {
-    static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_YIELD_SKIP") == nullptr;
+    // Off by default: it skips emulated time on a guess (the same registers twice in a short
+    // while), which can be wrong when another thread or a handler does short rounds of real work
+    // in between. $DOLPHIN_JITWASM_YIELD_SKIP turns it on.
+    static const bool enabled = std::getenv("DOLPHIN_JITWASM_YIELD_SKIP") != nullptr;
     if (!enabled)
       return false;
     // Word by word; 0 stands for any bl.
@@ -3922,7 +3932,9 @@ public:
     LoadPS(arith == FPArith::Mul ? inst.FC : inst.FB, 0);
     f.LocalSet(fb);
     // A single frC doesn't need Force25Bit (see ps_single_lanes; lane 0 here).
-    const bool round_c = arith == FPArith::Mul && single && !op.fprIsSingle[inst.FC];
+    // Not the analyzer's fprIsSingle: it calls lane 0 single after ps_merge10/11 of a register
+    // whose lane 1 a scalar fmr/fneg/fsel left as a double (see ps_single_lanes).
+    const bool round_c = arith == FPArith::Mul && single && !ps_single_lanes[inst.FC];
     if (round_c)
     {
       Force25Bit(fb);
@@ -4110,7 +4122,7 @@ public:
   // Whether the frC lanes a paired multiply uses (both, or lane `c_lane`) hold singles.
   bool CIsSingle(const PPCAnalyst::CodeOp& op, int c_lane) const
   {
-    return c_lane == 0 ? op.fprIsSingle[op.inst.FC] : ps_single_lanes[op.inst.FC];
+    return ps_single_lanes[op.inst.FC];
   }
 
   void EmitPairedArithmeticSimd(const PPCAnalyst::CodeOp& op, FPArith arith, int c_lane)
@@ -4343,6 +4355,19 @@ public:
     f.LocalSet(result);
     PushIsNaN(result);
     f.Emit(Op::I32Or);
+    if (!single)
+    {
+      // An infinite result: the product may have overflowed where the fused result (std::fma)
+      // is finite, e.g. 1.5 * 0x7FEFFFFFF8000000 - DBL_MAX. For singles the fused result is then
+      // far out of range too.
+      f.LocalGet(result);
+      f.Emit(Op::I64ReinterpretF64);
+      f.I64Const(static_cast<s64>(~DOUBLE_SIGN));
+      f.Emit(Op::I64And);
+      f.I64Const(0x7FF0'0000'0000'0000);
+      f.Emit(Op::I64Eq);
+      f.Emit(Op::I32Or);
+    }
     if (single)
     {
       // (bits & 0x1FFFFFFF) == 0x10000000: a tie when rounding to single precision.
@@ -4384,8 +4409,8 @@ public:
     f.LocalSet(fc);
     LoadPS(inst.FB, 0);
     f.LocalSet(fb);
-    FPMultiplyAdd(fa, fc, fb, sub, negate, single, fr0, op.fprIsSingle[inst.FA],
-                  op.fprIsSingle[inst.FC]);
+    FPMultiplyAdd(fa, fc, fb, sub, negate, single, fr0, ps_single_lanes[inst.FA],
+                  ps_single_lanes[inst.FC]);
     f.LocalGet(slow);
     FastOrInterpreter(op, [&] {
       if (single)
@@ -6280,6 +6305,7 @@ s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOp
 
   if (CountInstructions())
     s_dispatcher_entries++;
+  s_entry_generation = s_link_generation;
   operands.function();
   // Generated code always ends the block itself.
   return 0;
@@ -6299,6 +6325,7 @@ s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
   // No new link generation: nothing cached can name this function yet.
   if (operands.jit->jo.enableBlocklink)
     operands.jit->GetBlockCache()->RelinkBlock(*operands.block);
+  s_entry_generation = s_link_generation;
   operands.function();
   return 0;
 }
@@ -6627,9 +6654,11 @@ bool JitWasm::ContinueTimeslice(u32 target)
   const u32 generation = s_link_generation;
   const u64 cache_clears = s_cache_clears;
   m_system.GetCoreTiming().Advance();
+  // Code destroyed since the dispatcher entered generated code may be the function asking to go
+  // on (an icbi, a respeculation...): only the dispatcher can tell, so go back to it.
   return *state == CPU::State::Running && m_ppc_state.pc == target &&
          m_ppc_state.downcount > 0 && s_link_generation == generation &&
-         s_cache_clears == cache_clears;
+         s_link_generation == s_entry_generation && s_cache_clears == cache_clears;
 }
 
 void JitWasm::OnBlockDestroyed(const JitBlock& block)

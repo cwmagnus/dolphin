@@ -319,7 +319,7 @@ void JitInterface::InvalidateICacheLinesFromJIT(JitInterface& jit_interface, u32
 
 void JitInterface::CompileExceptionCheck(ExceptionType type)
 {
-  if (!m_jit)
+  if (!m_jit || !m_jit->UsesExceptionAddresses())
     return;
 
   Common::LazyMemoryRegionBitSet* exception_addresses = nullptr;

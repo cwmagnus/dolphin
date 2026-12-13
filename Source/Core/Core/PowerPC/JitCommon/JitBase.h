@@ -230,6 +230,10 @@ public:
 
   virtual bool WantsPageTableMappings() const;
 
+  // Whether compiled blocks check the exception address sets (fifoWriteAddresses etc.), which
+  // JitInterface::CompileExceptionCheck fills, invalidating the block at pc to recompile it.
+  virtual bool UsesExceptionAddresses() const { return true; }
+
   virtual bool HandleFault(uintptr_t access_address, SContext* ctx) = 0;
   bool HandleStackFault();
 
