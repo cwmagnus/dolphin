@@ -56,6 +56,32 @@
 #include "Core/System.h"
 
 #include "VideoCommon/EFBInterface.h"
+
+#ifdef __EMSCRIPTEN__
+#include "Core/PowerPC/JitWasm/JitWasmVerify.h"
+// JitWasm's verifier journals guest memory writes and notes hardware accesses (see JitWasmVerify).
+#define VERIFY_WRITE(host, size)                                                                   \
+  do                                                                                               \
+  {                                                                                                \
+    if (JitWasmVerify::g_journaling)                                                               \
+      JitWasmVerify::OnWrite(host, size);                                                          \
+  } while (0)
+#define VERIFY_HARDWARE()                                                                          \
+  do                                                                                               \
+  {                                                                                                \
+    if (JitWasmVerify::g_journaling)                                                               \
+      JitWasmVerify::OnHardware();                                                                 \
+  } while (0)
+#else
+#define VERIFY_WRITE(host, size)                                                                   \
+  do                                                                                               \
+  {                                                                                                \
+  } while (0)
+#define VERIFY_HARDWARE()                                                                          \
+  do                                                                                               \
+  {                                                                                                \
+  } while (0)
+#endif
 #include "VideoCommon/FramebufferManager.h"
 
 namespace PowerPC
@@ -237,6 +263,7 @@ T MMU::ReadFromHardware(u32 em_address)
 
   if (flag == XCheckTLBFlag::Read && (em_address & 0xF8000000) == 0x08000000)
   {
+    VERIFY_HARDWARE();
     if (em_address < 0x0c000000)
     {
       return EFB_Read(em_address);
@@ -376,6 +403,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
   if (flag == XCheckTLBFlag::Write &&
       (em_address & 0xFFFFF000) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
   {
+    VERIFY_HARDWARE();
     switch (size)
     {
     case 1:
@@ -401,6 +429,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
 
   if (flag == XCheckTLBFlag::Write && (em_address & 0xF8000000) == 0x08000000)
   {
+    VERIFY_HARDWARE();
     if (em_address < 0x0c000000)
     {
       EFB_Write(data, em_address);
@@ -435,6 +464,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
   if (m_memory.GetL1Cache() && (em_address >> 28 == 0xE) &&
       (em_address < (0xE0000000 + m_memory.GetL1CacheSize())))
   {
+    VERIFY_WRITE(&m_memory.GetL1Cache()[em_address & 0x0FFFFFFF], size);
     std::memcpy(&m_memory.GetL1Cache()[em_address & 0x0FFFFFFF], &swapped_data, size);
     return;
   }
@@ -450,6 +480,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     // TODO: This interrupt is supposed to have associated cause and address registers
     // TODO: This should trigger the hwtest's interrupt handling, but it does not seem to
     //       (https://github.com/dolphin-emu/hwtests/pull/42)
+    VERIFY_HARDWARE();
     m_system.GetProcessorInterface().SetInterrupt(ProcessorInterface::INT_CAUSE_PI);
 
     // Use the original effective address rather than the translated address to issue the underlying
@@ -479,7 +510,10 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
       m_ppc_state.dCache.Write(m_memory, em_address, &swapped_data, size, HID0(m_ppc_state).DLOCK);
 
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
+    {
+      VERIFY_WRITE(&m_memory.GetRAM()[em_address], size);
       std::memcpy(&m_memory.GetRAM()[em_address], &swapped_data, size);
+    }
 
     return;
   }
@@ -496,7 +530,10 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     }
 
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
+    {
+      VERIFY_WRITE(&m_memory.GetEXRAM()[em_address], size);
       std::memcpy(&m_memory.GetEXRAM()[em_address], &swapped_data, size);
+    }
 
     return;
   }
@@ -506,6 +543,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
   // [0x7E000000, 0x80000000).
   if (m_memory.GetFakeVMEM() && ((em_address & 0xFE000000) == 0x7E000000))
   {
+    VERIFY_WRITE(&m_memory.GetFakeVMEM()[em_address & m_memory.GetFakeVMemMask()], size);
     std::memcpy(&m_memory.GetFakeVMEM()[em_address & m_memory.GetFakeVMemMask()], &swapped_data,
                 size);
     return;
@@ -965,6 +1003,8 @@ bool MMU::HostIsInstructionRAMAddress(const Core::CPUThreadGuard& guard, u32 add
 
 void MMU::DMA_LCToMemory(const u32 mem_address, const u32 cache_address, const u32 num_blocks)
 {
+  // Copies outside the MMU's write paths: not undone by the verifier.
+  VERIFY_HARDWARE();
   // TODO: It's not completely clear this is the right spot for this code;
   // what would happen if, for example, the DVD drive tried to write to the EFB?
   // TODO: This is terribly slow.
@@ -998,6 +1038,8 @@ void MMU::DMA_LCToMemory(const u32 mem_address, const u32 cache_address, const u
 
 void MMU::DMA_MemoryToLC(const u32 cache_address, const u32 mem_address, const u32 num_blocks)
 {
+  // Copies outside the MMU's write paths: not undone by the verifier.
+  VERIFY_HARDWARE();
   // No known game uses this; here for completeness.
   // TODO: Refactor.
   if ((mem_address & 0x1F000000) == 0x08000000)

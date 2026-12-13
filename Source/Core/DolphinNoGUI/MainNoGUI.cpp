@@ -33,6 +33,9 @@
 #include "Core/Host.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#ifdef __EMSCRIPTEN__
+#include "Core/PowerPC/JitWasm/JitWasmVerify.h"
+#endif
 
 #include "UICommon/CommandLineParse.h"
 #ifdef USE_DISCORD_PRESENCE
@@ -348,6 +351,14 @@ int main(const int argc, char* argv[])
   Core::Shutdown(Core::System::GetInstance());
   s_platform.reset();
 
+#ifdef __EMSCRIPTEN__
+  // $DOLPHIN_JITWASM_VERIFY found a difference: exit with code 3 for scripts.
+  if (JitWasmVerify::g_failed)
+  {
+    std::fflush(nullptr);
+    emscripten_force_exit(3);
+  }
+#endif
   return 0;
 }
 

@@ -15,14 +15,17 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
+#include <emscripten/emscripten.h>
 #include <fmt/format.h>
 
 #include "Common/BitSet.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Common/WebStats.h"
+#include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
@@ -31,6 +34,7 @@
 #include "Core/PowerPC/ConditionRegister.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
+#include "Core/PowerPC/JitWasm/JitWasmVerify.h"
 #include "Core/PowerPC/JitWasm/WasmModuleBuilder.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -343,6 +347,31 @@ u32 WarmUpCalls(size_t module_size)
   return std::clamp<u32>(static_cast<u32>(6'000'000 / std::max<size_t>(module_size, 1)), 200, 20000);
 }
 u64 s_cache_clears = 0;
+
+// $DOLPHIN_JITWASM_VERIFY (see JitWasm::VerifyCall): every compiled function the dispatcher runs
+// is undone and run again by the Interpreter, and the two results are compared. Generated code
+// then counts the guest instructions it runs (s_verify_count) and journals its guest memory stores
+// (HelperVerifyJournal); functions always return to the dispatcher (no links, exit caches, return
+// address stack, exit tails, timeslice helper, bulk loops or inline gather pipe).
+bool VerifyMode()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_VERIFY") != nullptr;
+  return enabled;
+}
+u32 s_verify_count = 0;
+struct VerifyWrite
+{
+  u8* host;
+  u32 size;
+  std::array<u8, 32> old;
+};
+std::vector<VerifyWrite> s_verify_journal;
+bool s_verify_hardware = false;
+void HelperVerifyJournal(u32 host, u32 size)
+{
+  JitWasmVerify::OnWrite(reinterpret_cast<const void*>(host), size);
+}
+
 bool UseRegions()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_REGIONS") == nullptr;
@@ -376,7 +405,8 @@ bool UseRegionLoops()
 }
 bool UseBulkLoops()
 {
-  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_BULK_LOOPS") == nullptr;
+  static const bool enabled =
+      std::getenv("DOLPHIN_JITWASM_NO_BULK_LOOPS") == nullptr && !VerifyMode();
   return enabled;
 }
 bool UseExitTails()
@@ -386,7 +416,8 @@ bool UseExitTails()
 }
 bool UseTimesliceHelper()
 {
-  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_TIMESLICE_HELPER") == nullptr;
+  static const bool enabled =
+      std::getenv("DOLPHIN_JITWASM_NO_TIMESLICE_HELPER") == nullptr && !VerifyMode();
   return enabled;
 }
 bool UseReturnStack()
@@ -2185,6 +2216,8 @@ public:
           f.Emit(Op::I32And);
           f.Emit(Op::I32Add);
           f.LocalSet(a);
+          if (store)
+            VerifyJournal(a, 0, 4 * count);
           for (u32 k = 0; k < count; k++)
           {
             if (store)
@@ -2379,6 +2412,11 @@ public:
       f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
       f.Emit(Op::I32And);
       f.Emit(Op::I32Add);
+      if (VerifyMode())
+      {
+        f.LocalTee(a);
+        VerifyJournal(a, 0, size);
+      }
       push_swapped();
       f.Store(store_op, 0, 0);
       if (update)
@@ -3294,9 +3332,26 @@ public:
     ByteSwap32(value);
     f.LocalSet(value);
   }
+  // $DOLPHIN_JITWASM_VERIFY: journals `bytes` of guest memory at host address local `local` +
+  // `offset`, before a store writes them (see HelperVerifyJournal). Leaves the stack as it was.
+  void VerifyJournal(u32 local, u32 offset, u32 bytes)
+  {
+    if (!VerifyMode())
+      return;
+    f.LocalGet(local);
+    if (offset != 0)
+    {
+      f.I32Const(offset);
+      f.Emit(Op::I32Add);
+    }
+    f.I32Const(bytes);
+    f.Call(Import(FunctionPtr(&HelperVerifyJournal), type_ii));
+  }
+
   // Stores local `value` big-endian at local `a` + offset.
   void StoreHost32(u32 offset)
   {
+    VerifyJournal(a, offset, 4);
     f.LocalGet(a);
     ByteSwap32(value);
     f.Store(Op::I32Store, offset, 0);
@@ -3465,6 +3520,7 @@ public:
           EmitSimd(I32x4ExtractLane);
           f.Emit(0);
           const u32 bytes = lanes * (wide ? 2 : 1);
+          VerifyJournal(a, 0, bytes);
           f.Store(bytes == 4 ? Op::I32Store : bytes == 2 ? Op::I32Store16 : Op::I32Store8, 0, 0);
         }
         else
@@ -3521,10 +3577,12 @@ public:
             f.LocalSet(value);
             f.LocalGet(a);
             ByteSwap16(value);
+            VerifyJournal(a, 2 * i, 2);
             f.Store(Op::I32Store16, 2 * i, 0);
           }
           else
           {
+            VerifyJournal(a, i, 1);
             f.Store(Op::I32Store8, i, 0);
           }
         }
@@ -3871,6 +3929,7 @@ public:
         EmitSimd(V128AnyTrue);
         f.Emit(Op::I32Eqz);
         f.IfLikely();
+        VerifyJournal(a, 0, 8);
         f.LocalGet(a);
         swap32(vr);
         EmitSimd(V128Store64Lane);
@@ -4846,6 +4905,16 @@ public:
       f.I32Const(inst.OPCD == 14 ? static_cast<s32>(inst.SIMM_16) :
                                    static_cast<s32>(static_cast<u32>(inst.SIMM_16) << 16));
       f.Emit(Op::I32Add);
+      {
+        // $DOLPHIN_JITWASM_VERIFY_PLANT: a deliberate bug (addi adds one more), to check that
+        // $DOLPHIN_JITWASM_VERIFY catches differences.
+        static const bool plant = std::getenv("DOLPHIN_JITWASM_VERIFY_PLANT") != nullptr;
+        if (plant && inst.OPCD == 14)
+        {
+          f.I32Const(1);
+          f.Emit(Op::I32Add);
+        }
+      }
       f.LocalSet(value);
       WriteResult(inst.RD, false);
       return true;
@@ -5182,6 +5251,7 @@ public:
         f.Emit(Op::I32And);
         f.Emit(Op::I32Add);
         f.LocalSet(a);
+        VerifyJournal(a, 0, 32);
         for (u32 offset = 0; offset < 32; offset += 8)
         {
           f.LocalGet(a);
@@ -5602,6 +5672,15 @@ public:
       const PPCAnalyst::CodeOp& op = code_buffer[i];
       if (i > 0)
         UpdateSingleLanes(code_buffer[i - 1]);
+      if (VerifyMode())
+      {
+        // Every instruction the Interpreter would run, skipped ones too (see VerifyMode).
+        f.StoreAbs32Begin();
+        f.LoadAbs32(&s_verify_count);
+        f.I32Const(1);
+        f.Emit(Op::I32Add);
+        f.StoreAbs32End(&s_verify_count);
+      }
 
       downcount += op.opinfo->num_cycles;
       if (op.opinfo->flags & FL_LOADSTORE)
@@ -6173,7 +6252,308 @@ private:
   u32 num_load_stores = 0;
   u32 num_fp = 0;
 };
+
+// ---- Verification against the Interpreter ($DOLPHIN_JITWASM_VERIFY) ----------------------------
+//
+// The dispatcher's call of a compiled function (RunWasmBlock) runs VerifyCall instead: it saves
+// the PowerPC state, runs the function (which counts the guest instructions it runs and journals
+// its stores to guest memory), undoes the stores and restores the state, runs the Interpreter for
+// as many instructions, and compares registers and every byte either side wrote. The
+// Interpreter's result is kept, so a difference doesn't spread. Calls that touched hardware
+// (MMIO, the EFB, the gather pipe) can't be run twice and keep the function's result.
+// Sampling: the first 64 calls of each function, then 1 in 32 ($DOLPHIN_JITWASM_VERIFY_ALL checks
+// every call). The first difference is dumped in full and ends the program with exit code 3
+// ($DOLPHIN_JITWASM_VERIFY_CONTINUE goes on, reporting up to 100).
+
+struct VerifyStats
+{
+  u64 calls = 0;
+  u64 checked = 0;
+  u64 hardware = 0;
+  u64 time_reads = 0;
+  u64 instructions = 0;
+  u64 mismatching_calls = 0;
+};
+VerifyStats s_verify_stats;
+
+// The part of PowerPCState that instructions change (not the TLB or the caches).
+constexpr size_t VERIFY_STATE_SIZE = offsetof(PowerPC::PowerPCState, tlb);
+
+void ReportVerifyStats(bool force)
+{
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - last < std::chrono::seconds(5))
+    return;
+  last = now;
+  const VerifyStats& v = s_verify_stats;
+  std::fprintf(stdout,
+               "[verify] %llu calls, %llu checked (%llu instructions), %llu touched hardware, "
+               "%llu read the time, %llu with differences\n",
+               static_cast<unsigned long long>(v.calls), static_cast<unsigned long long>(v.checked),
+               static_cast<unsigned long long>(v.instructions),
+               static_cast<unsigned long long>(v.hardware),
+               static_cast<unsigned long long>(v.time_reads),
+               static_cast<unsigned long long>(v.mismatching_calls));
+}
+
+void VerifyCall(void (*function)())
+{
+  static const bool every_call = std::getenv("DOLPHIN_JITWASM_VERIFY_ALL") != nullptr;
+  static const bool keep_going = std::getenv("DOLPHIN_JITWASM_VERIFY_CONTINUE") != nullptr;
+  static std::unordered_map<void (*)(), u32> calls_of;
+  s_verify_stats.calls++;
+  if (JitWasmVerify::g_failed)
+  {
+    // Emulation is stopping after a difference.
+    function();
+    return;
+  }
+  u32& calls = calls_of[function];
+  const bool sample = every_call || calls < 64 || (calls - 64) % 32 == 0;
+  calls++;
+  if (!sample)
+  {
+    function();
+    return;
+  }
+  ReportVerifyStats(false);
+
+  Core::System& system = Core::System::GetInstance();
+  PowerPC::PowerPCState& ppc = system.GetPPCState();
+  alignas(16) static u8 before[VERIFY_STATE_SIZE];
+  alignas(16) static u8 after_jit[VERIFY_STATE_SIZE];
+  std::memcpy(before, static_cast<const void*>(&ppc), VERIFY_STATE_SIZE);
+
+  // The function.
+  s_verify_journal.clear();
+  s_verify_hardware = false;
+  s_verify_count = 0;
+  JitWasmVerify::g_journaling = true;
+  function();
+  JitWasmVerify::g_journaling = false;
+  const u32 count = s_verify_count;
+  if (s_verify_hardware || count == 0)
+  {
+    s_verify_stats.hardware++;
+    return;
+  }
+  std::memcpy(after_jit, static_cast<const void*>(&ppc), VERIFY_STATE_SIZE);
+  const auto& jit = *reinterpret_cast<const PowerPC::PowerPCState*>(after_jit);
+  const auto& start = *reinterpret_cast<const PowerPC::PowerPCState*>(before);
+
+  // What it wrote, then undone (in reverse, so the oldest contents win).
+  std::vector<VerifyWrite> jit_journal = std::move(s_verify_journal);
+  std::unordered_map<const u8*, u8> jit_bytes, start_bytes;
+  for (const VerifyWrite& w : jit_journal)
+  {
+    for (u32 k = 0; k < w.size; k++)
+      jit_bytes[w.host + k] = w.host[k];
+  }
+  for (auto it = jit_journal.rbegin(); it != jit_journal.rend(); ++it)
+  {
+    std::memcpy(it->host, it->old.data(), it->size);
+    for (u32 k = 0; k < it->size; k++)
+      start_bytes[it->host + k] = it->old[k];
+  }
+  std::memcpy(static_cast<void*>(&ppc), before, VERIFY_STATE_SIZE);
+
+  // The Interpreter, for as many instructions.
+  s_verify_journal.clear();
+  s_verify_hardware = false;
+  JitWasmVerify::g_journaling = true;
+  Interpreter& interpreter = system.GetInterpreter();
+  // The instructions run, for the report (the last TRAIL of them).
+  constexpr u32 TRAIL = 1024;
+  static std::array<std::pair<u32, u32>, TRAIL> trail{};
+  // Whether the time base or the decrementer was read or written: generated code advances
+  // downcount at block boundaries inside a function, the replay doesn't, so those differ.
+  bool reads_time = false;
+  {
+    const Core::CPUThreadGuard guard(system);
+    for (u32 i = 0; i < count; i++)
+    {
+      const u32 hex = PowerPC::MMU::HostRead<u32>(guard, ppc.pc);
+      trail[i % TRAIL] = {ppc.pc, hex};
+      const UGeckoInstruction inst{hex};
+      if (inst.OPCD == 31 && (inst.SUBOP10 == 371 || inst.SUBOP10 == 339 || inst.SUBOP10 == 467))
+      {
+        // mftb, mfspr, mtspr
+        const u32 spr = (inst.SPRU << 5) | (inst.SPRL & 0x1F);
+        if (inst.SUBOP10 == 371 || spr == SPR_DEC || spr == SPR_TL || spr == SPR_TU ||
+            spr == SPR_TL_W || spr == SPR_TU_W)
+        {
+          reads_time = true;
+        }
+      }
+      interpreter.SingleStepInner();
+    }
+  }
+  JitWasmVerify::g_journaling = false;
+  const bool interpreter_hardware = s_verify_hardware;
+  for (const VerifyWrite& w : s_verify_journal)
+  {
+    for (u32 k = 0; k < w.size; k++)
+      start_bytes.emplace(w.host + k, w.old[k]);
+  }
+  // Timing stays the function's (the Interpreter's steps don't count cycles here).
+  ppc.downcount = jit.downcount;
+
+  if (reads_time)
+  {
+    // Keep the function's result: undo the Interpreter's writes, redo the function's.
+    for (auto it = s_verify_journal.rbegin(); it != s_verify_journal.rend(); ++it)
+      std::memcpy(it->host, it->old.data(), it->size);
+    for (const auto& [host, value] : jit_bytes)
+      *const_cast<u8*>(host) = value;
+    std::memcpy(static_cast<void*>(&ppc), after_jit, VERIFY_STATE_SIZE);
+    s_verify_stats.time_reads++;
+    return;
+  }
+
+  s_verify_stats.checked++;
+  s_verify_stats.instructions += count;
+
+  std::vector<std::string> differences;
+  const auto check = [&](const std::string& name, u64 jit_value, u64 interpreter_value) {
+    if (jit_value != interpreter_value)
+    {
+      differences.push_back(fmt::format("{}: JIT {:08x}, Interpreter {:08x}", name, jit_value,
+                                        interpreter_value));
+    }
+  };
+  check("pc", jit.pc, ppc.pc);
+  for (u32 r = 0; r < 32; r++)
+    check(fmt::format("r{}", r), jit.gpr[r], ppc.gpr[r]);
+  for (u32 r = 0; r < 32; r++)
+  {
+    check(fmt::format("f{}.ps0", r), jit.ps[r].PS0AsU64(), ppc.ps[r].PS0AsU64());
+    check(fmt::format("f{}.ps1", r), jit.ps[r].PS1AsU64(), ppc.ps[r].PS1AsU64());
+  }
+  check("cr", jit.cr.Get(), ppc.cr.Get());
+  check("msr", jit.msr.Hex, ppc.msr.Hex);
+  // Rounding mode, NI and the exception enables: the JIT's fast paths don't set FPSCR's status
+  // bits (FPRF, FI, FR, sticky exceptions), like Dolphin's other JITs.
+  check("fpscr control", jit.fpscr.Hex & 0xFF, ppc.fpscr.Hex & 0xFF);
+  check("xer", jit.GetXER().Hex, ppc.GetXER().Hex);
+  check("exceptions", jit.Exceptions, ppc.Exceptions);
+  check("reserve", jit.reserve ? jit.reserve_address : 1, ppc.reserve ? ppc.reserve_address : 1);
+  check("feature flags", static_cast<u32>(jit.feature_flags),
+        static_cast<u32>(ppc.feature_flags));
+  for (u32 i = 0; i < 16; i++)
+    check(fmt::format("sr{}", i), jit.sr[i], ppc.sr[i]);
+  for (u32 i = 0; i < 1024; i++)
+  {
+    // Time and performance counters change with timing, and XER is checked above.
+    if (i == SPR_XER || i == SPR_DEC || i == SPR_TL || i == SPR_TU || i == SPR_TL_W ||
+        i == SPR_TU_W || i == SPR_PMC1 || i == SPR_PMC2 || i == SPR_PMC3 || i == SPR_PMC4 ||
+        i == SPR_SIA)
+    {
+      continue;
+    }
+    check(fmt::format("spr{}", i), jit.spr[i], ppc.spr[i]);
+  }
+  std::unordered_map<const u8*, u8> all = start_bytes;
+  for (const auto& [host, value] : jit_bytes)
+    all.emplace(host, value);
+  u32 memory_differences = 0;
+  Memory::MemoryManager& memory = system.GetMemory();
+  for (const auto& [host, unused] : all)
+  {
+    const auto jit_it = jit_bytes.find(host);
+    const u8 jit_value = jit_it != jit_bytes.end() ? jit_it->second : start_bytes.at(host);
+    if (jit_value != *host && memory_differences++ < 64)
+    {
+      // As a physical address where it's RAM.
+      std::string where = fmt::format("host {:08x}", reinterpret_cast<uintptr_t>(host));
+      if (host >= memory.GetRAM() && host < memory.GetRAM() + memory.GetRamSizeReal())
+        where = fmt::format("physical {:08x}", host - memory.GetRAM());
+      else if (memory.GetEXRAM() && host >= memory.GetEXRAM() &&
+               host < memory.GetEXRAM() + memory.GetExRamSizeReal())
+        where = fmt::format("physical {:08x}", 0x10000000 + (host - memory.GetEXRAM()));
+      differences.push_back(fmt::format("memory {}: before {:02x}, JIT {:02x}, Interpreter {:02x}",
+                                        where, start_bytes.at(host), jit_value, *host));
+    }
+  }
+  if (memory_differences > 64)
+    differences.push_back(fmt::format("... {} differing bytes in all", memory_differences));
+  if (interpreter_hardware)
+    differences.push_back("the Interpreter touched hardware, the JIT didn't");
+  if (differences.empty())
+    return;
+
+  s_verify_stats.mismatching_calls++;
+  static u32 reports = 0;
+  if (reports++ >= 100)
+    return;
+  std::string text = fmt::format("[verify] DIFFERENCE after {} instructions of the function "
+                                 "entered at {:08x} (feature flags {}):",
+                                 count, start.pc, static_cast<u32>(start.feature_flags));
+  for (const std::string& d : differences)
+    text += "\n  " + d;
+  text += "\n  state before:";
+  for (u32 r = 0; r < 32; r += 4)
+  {
+    text += fmt::format("\n    r{:<2} {:08x} {:08x} {:08x} {:08x}", r, start.gpr[r],
+                        start.gpr[r + 1], start.gpr[r + 2], start.gpr[r + 3]);
+  }
+  for (u32 r = 0; r < 32; r++)
+  {
+    text += fmt::format("\n    f{:<2} {:016x} {:016x}", r, start.ps[r].PS0AsU64(),
+                        start.ps[r].PS1AsU64());
+  }
+  text += fmt::format("\n    cr {:08x} xer {:08x} lr {:08x} ctr {:08x} msr {:08x} fpscr {:08x}",
+                      start.cr.Get(), start.GetXER().Hex, start.spr[SPR_LR], start.spr[SPR_CTR],
+                      start.msr.Hex, start.fpscr.Hex);
+  text += "\n    gqr";
+  for (u32 i = 0; i < 8; i++)
+    text += fmt::format(" {:08x}", start.spr[SPR_GQR0 + i]);
+  text += fmt::format("\n  instructions run{}:", count > TRAIL ? " (the last 1024)" : "");
+  for (u32 i = count > TRAIL ? count - TRAIL : 0; i < count; i++)
+  {
+    const auto [pc, hex] = trail[i % TRAIL];
+    text += fmt::format("\n    {:08x} {:08x} {}", pc, hex,
+                        PPCTables::GetInstructionName(UGeckoInstruction{hex}, pc));
+  }
+  text += "\n  (the function's listing: $DOLPHIN_JITWASM_DUMP; its module: $DOLPHIN_JITWASM_DUMP_DIR)";
+  std::fprintf(stderr, "%s\n", text.c_str());
+  if (!keep_going)
+  {
+    ReportVerifyStats(true);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    // Stop emulation; the program exits with code 3 afterwards (MainNoGUI).
+    JitWasmVerify::g_failed = true;
+    Core::QueueHostJob([](Core::System& s) { Core::Stop(s); });
+  }
+}
 }  // namespace
+
+namespace JitWasmVerify
+{
+bool g_journaling = false;
+bool g_failed = false;
+
+void OnWrite(const void* host, u32 size)
+{
+  const u8* bytes = static_cast<const u8*>(host);
+  while (size > 0)
+  {
+    const u32 n = std::min<u32>(size, 32);
+    VerifyWrite& w = s_verify_journal.emplace_back();
+    w.host = const_cast<u8*>(bytes);
+    w.size = n;
+    std::memcpy(w.old.data(), bytes, n);
+    bytes += n;
+    size -= n;
+  }
+}
+
+void OnHardware()
+{
+  s_verify_hardware = true;
+}
+}  // namespace JitWasmVerify
 
 JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
 {
@@ -6200,6 +6580,8 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
 
 JitWasm::~JitWasm()
 {
+  if (VerifyMode())
+    ReportVerifyStats(true);
   for (const auto& [function, data] : m_functions)
     dolphin_jit_wasm_release(FunctionPtr(function));
 }
@@ -6285,7 +6667,7 @@ bool JitWasm::Init()
     analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
   // Generated code links exits with fixed targets straight to the next block (WriteLinkBlock).
   // $DOLPHIN_JITWASM_NO_LINK turns that off, for comparisons.
-  jo.enableBlocklink = std::getenv("DOLPHIN_JITWASM_NO_LINK") == nullptr;
+  jo.enableBlocklink = std::getenv("DOLPHIN_JITWASM_NO_LINK") == nullptr && !VerifyMode();
   return true;
 }
 
@@ -6306,7 +6688,10 @@ s32 JitWasm::RunWasmBlock(PowerPC::PowerPCState& ppc_state, const RunWasmBlockOp
   if (CountInstructions())
     s_dispatcher_entries++;
   s_entry_generation = s_link_generation;
-  operands.function();
+  if (VerifyMode()) [[unlikely]]
+    VerifyCall(operands.function);
+  else
+    operands.function();
   // Generated code always ends the block itself.
   return 0;
 }
@@ -6326,7 +6711,10 @@ s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
   if (operands.jit->jo.enableBlocklink)
     operands.jit->GetBlockCache()->RelinkBlock(*operands.block);
   s_entry_generation = s_link_generation;
-  operands.function();
+  if (VerifyMode()) [[unlikely]]
+    VerifyCall(operands.function);
+  else
+    operands.function();
   return 0;
 }
 
@@ -6833,7 +7221,8 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
   static_assert(sizeof(CPUEmuFeatureFlags) == 4);
 
   // $DOLPHIN_JITWASM_NO_GATHER_PIPE sends FIFO writes through the MMU, for comparisons.
-  static const bool inline_gather_pipe = std::getenv("DOLPHIN_JITWASM_NO_GATHER_PIPE") == nullptr;
+  static const bool inline_gather_pipe =
+      std::getenv("DOLPHIN_JITWASM_NO_GATHER_PIPE") == nullptr && !VerifyMode();
 
   data.speculation_misses = std::make_unique<u32>(0);
   const BlockCompiler::Context context{m_ppc_state,
@@ -6843,7 +7232,8 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                        m_system.GetCoreTiming(),
                                        page_mappings,
                                        jo.memcheck,
-                                       GetBlockCache()->GetFastBlockMapFallback(),
+                                       VerifyMode() ? nullptr :
+                                                      GetBlockCache()->GetFastBlockMapFallback(),
                                        FunctionPtr(AnyCallbackCast(RunWasmBlock)),
                                        (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0,
                                        m_system.GetGPFifo(),

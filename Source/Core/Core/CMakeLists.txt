@@ -606,6 +606,7 @@ if(EMSCRIPTEN)
   target_sources(core PRIVATE
     PowerPC/JitWasm/JitWasm.cpp
     PowerPC/JitWasm/JitWasm.h
+    PowerPC/JitWasm/JitWasmVerify.h
     PowerPC/JitWasm/WasmModuleBuilder.cpp
     PowerPC/JitWasm/WasmModuleBuilder.h
   )

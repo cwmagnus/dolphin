@@ -31,7 +31,10 @@ Turn something on or tune it:
 
 | Switch | Effect |
 |---|---|
-| `VERIFY=N` | Check compiled functions against the Interpreter (see below) |
+| `VERIFY=1` | Check compiled functions against the Interpreter (see below) |
+| `VERIFY_ALL` | With VERIFY: check every call instead of sampling |
+| `VERIFY_CONTINUE` | With VERIFY: report up to 100 differences instead of stopping at the first |
+| `VERIFY_PLANT` | A deliberate bug (every addi adds one more), to check that VERIFY catches it |
 | `YIELD_SKIP` | The OSYieldThread idle skip (off by default: it skips time on a guess) |
 | `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
 | `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
@@ -43,11 +46,14 @@ Turn something on or tune it:
 | `PROFILE` | Per-block execution counts |
 | `DUMP`, `DUMP_DIR=path` | Block listings; each module as a .wasm file |
 
-`VERIFY`: every compiled function the dispatcher runs is undone and run again by the Interpreter,
-and registers and every written byte are compared (JitWasm::VerifyCall). Calls that touch hardware
-are skipped. Linking, exit caches, the return address stack, exit tails, the timeslice helper,
-bulk loops and the inline gather pipe are off meanwhile. Use it in Node: it is far too slow for
-speed numbers, and Node's numbers don't count for speed anyway.
+`VERIFY`: compiled functions the dispatcher runs are undone and run again by the Interpreter, and
+registers and every written byte are compared (JitWasm::VerifyCall): the first 64 calls of each
+function, then 1 in 32. Calls that touch hardware (MMIO, EFB, gather pipe) or read the time base
+keep the compiled result unchecked. The first difference is printed in full (every difference,
+the registers before, the instructions run) and the program exits with code 3. Linking, exit
+caches, the return address stack, exit tails, the timeslice helper, bulk loops and the inline
+gather pipe are off meanwhile. Use it in Node (Tools/web/web-verify.sh): it runs at a few percent
+of full speed, and Node's numbers don't count for speed anyway.
 
 ## WebGL and the page (`DOLPHIN_WEB_*`)
 
