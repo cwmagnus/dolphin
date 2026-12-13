@@ -3181,27 +3181,48 @@ public:
 
   // ConvertToSingle (stfs) or ConvertToSingleFTZ (psq_st floats): the i64 local `bits` to the
   // u32 local `value`.
-  void ConvertToSingle(u32 bits, bool flush_to_zero)
+  // With `double_local`, the value is in that f64 local, and `bits` is only set (to its bits)
+  // where the exact conversion doesn't apply: a double that went through a general register
+  // costs two moves.
+  void ConvertToSingle(u32 bits, bool flush_to_zero, std::optional<u32> double_local = std::nullopt)
   {
+    const auto push_double = [&] {
+      if (double_local)
+      {
+        f.LocalGet(*double_local);
+      }
+      else
+      {
+        f.LocalGet(bits);
+        f.Emit(Op::F64ReinterpretI64);
+      }
+    };
+    const auto set_bits = [&] {
+      if (double_local)
+      {
+        f.LocalGet(*double_local);
+        f.Emit(Op::I64ReinterpretF64);
+        f.LocalSet(bits);
+      }
+    };
     // A double that is exactly a single (zeros, infinities and exact subnormals included): the
     // single's bits, which is also what the truncation below gives. NaNs and inexact values fail
     // the compare and take the code below. Not with flush to zero, where an exact subnormal must
     // become a zero.
     if (!flush_to_zero)
     {
-      f.LocalGet(bits);
-      f.Emit(Op::F64ReinterpretI64);
+      push_double();
       f.Emit(Op::F32DemoteF64);
       f.Emit(Op::I32ReinterpretF32);
       f.LocalTee(value);
       f.Emit(Op::F32ReinterpretI32);
       f.Emit(Op::F64PromoteF32);
-      f.LocalGet(bits);
-      f.Emit(Op::F64ReinterpretI64);
+      push_double();
       f.Emit(Op::F64Eq);
       f.Emit(Op::I32Eqz);
       f.IfUnlikely();
     }
+    set_bits();
     // exponent > 896 || (x & ~sign) == 0: plain truncation.
     f.LocalGet(bits);
     f.I64Const(52);
@@ -3714,8 +3735,11 @@ public:
   {
     const u32 fs = op.inst.FS;
     FPMemoryAccess(op, double_precision ? 8 : 4, nullptr, [&] {
-      LoadPSBits(fs, 0);
-      f.LocalSet(bits0);
+      if (double_precision || integer)
+      {
+        LoadPSBits(fs, 0);
+        f.LocalSet(bits0);
+      }
       if (double_precision)
       {
         f.LocalGet(bits0);
@@ -3739,7 +3763,9 @@ public:
         }
         else
         {
-          ConvertToSingle(bits0, false);
+          LoadPS(fs, 0);
+          f.LocalSet(fa);
+          ConvertToSingle(bits0, false, fa);
         }
         StoreHost32(0);
       }
@@ -3794,18 +3820,18 @@ public:
       else
       {
         LoadHost32(0);
-        ConvertToDouble(bits0);
+        ConvertToDouble(fr0, true);
         if (single)
         {
-          f.I64Const(static_cast<s64>(0x3FF0'0000'0000'0000));  // 1.0
-          f.LocalSet(bits1);
+          F64Const(1.0);
+          f.LocalSet(fr1);
         }
         else
         {
           LoadHost32(4);
-          ConvertToDouble(bits1);
+          ConvertToDouble(fr1, true);
         }
-        StorePSPair(fr, bits0, bits1);
+        StorePSPairF64(fr, fr0, fr1);
       }
     };
     // Pushes the v128 local with the bytes of its 32-bit lanes swapped.

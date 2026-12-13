@@ -942,3 +942,5 @@ The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
   glGetUniformLocation first lists every active uniform of the program (the uniform blocks'
   members too), 245 ms of the video thread during a state load. Pauses unchanged (the video
   thread isn't what the CPU thread waits for then).
+- stfs converts from an f64 local (bits only taken on its rare path) and the scalar psq_l float
+  path converts into f64 locals, like lfs: 168.2 -> 169.1% (eight pairs, six won). Selftest 64/64.
