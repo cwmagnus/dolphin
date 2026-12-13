@@ -152,6 +152,30 @@ if(EMSCRIPTEN)
   set_property(TARGET dolphin-nogui APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_SOURCE_DIR}/Source/Web/library_dolphin.js"
     "${CMAKE_SOURCE_DIR}/Tools/web/node-pre.js")
+
+  # The same program linked again with function names kept (for CPU profiles), into
+  # Binaries/profiling: building target dolphin-nogui-profiling only relinks the objects the
+  # normal build compiled, and leaves the normal build alone (Tools/web/build.ps1 -Profiling).
+  get_target_property(nogui_sources dolphin-nogui SOURCES)
+  add_executable(dolphin-nogui-profiling ${nogui_sources})
+  foreach(property LINK_OPTIONS LINK_LIBRARIES COMPILE_DEFINITIONS LINK_DEPENDS)
+    get_target_property(value dolphin-nogui ${property})
+    if(value)
+      set_target_properties(dolphin-nogui-profiling PROPERTIES ${property} "${value}")
+    endif()
+  endforeach()
+  set_target_properties(dolphin-nogui-profiling PROPERTIES
+    OUTPUT_NAME dolphin-emu-nogui
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/profiling")
+  target_link_options(dolphin-nogui-profiling PRIVATE --profiling-funcs)
+  if(NOT DOLPHIN_WASM_ENVIRONMENT STREQUAL "node")
+    foreach(web_file index.html main.js jit-warmup-worker.js serve.py)
+      add_custom_command(TARGET dolphin-nogui-profiling POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui-profiling>/${web_file}"
+      )
+    endforeach()
+  endif()
 endif()
 
 set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} dolphin-nogui)

@@ -1,9 +1,11 @@
 # Builds the WebAssembly (Emscripten) version of Dolphin.
 #
-# Usage: Tools\web\build.ps1 [-Config release|debug] [-Node] [-Configure] [-Target <name>]
+# Usage: Tools\web\build.ps1 [-Config release|debug] [-Node] [-Profiling] [-Configure] [-Target <name>]
 #
 # Output goes to build\wasm-<config>\Binaries (browser build; serve it with serve.py there) or,
 # with -Node, build\wasm-node-release\Binaries (headless build for Node.js, release only).
+# -Profiling links the same objects again with function names kept, into Binaries\profiling
+# (target dolphin-nogui-profiling): only a relink, and the normal build stays as it is.
 #
 # Requires emsdk (https://github.com/emscripten-core/emsdk) installed and activated.
 # Set $env:EMSDK or pass -Emsdk; defaults to D:\emsdk.
@@ -14,7 +16,7 @@ param(
   [switch] $Configure,
   [switch] $ConfigureOnly,
   [switch] $KeepGoing,
-  # Keep function names in the .wasm (for CPU profiles). Sticks in the build directory's cache.
+  # Also/only link Binaries\profiling, with function names kept (for CPU profiles).
   [switch] $Profiling,
   [string] $Target = '',
   [string] $Emsdk = $(if ($env:EMSDK) { $env:EMSDK } else { 'D:\emsdk' })
@@ -44,13 +46,12 @@ Push-Location $repo
 try {
   $preset = if ($Node) { 'wasm-node-release' } else { "wasm-$Config" }
   $buildDir = "build/$preset"
-  # build.ninja only exists after a configure succeeded.
-  if ($Profiling) {
-    $Configure = $true
+  if ($Profiling -and ($Target -eq '' -or $Target -eq 'dolphin-nogui')) {
+    $Target = 'dolphin-nogui-profiling'
   }
+  # build.ninja only exists after a configure succeeded.
   if ($Configure -or $ConfigureOnly -or -not (Test-Path "$buildDir/build.ninja")) {
-    $profilingValue = if ($Profiling) { 'ON' } else { 'OFF' }
-    cmake --preset $preset "-DDOLPHIN_WASM_PROFILING=$profilingValue"
+    cmake --preset $preset
     if ($LASTEXITCODE) { throw "configure failed ($LASTEXITCODE)" }
   }
   if ($ConfigureOnly) { return }
