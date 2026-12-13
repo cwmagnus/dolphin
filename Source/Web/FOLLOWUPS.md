@@ -145,3 +145,44 @@ roughly by expected value (estimates from reading code, not measured):
 - **Boot (~1.3 s to the first frame on a slower machine):** SYSCONF written about 7 times per
   boot; the apploader while the video backend initializes; fewer stats per file check on OPFS.
 - **Build:** ThinLTO; -mtail-call.
+
+## 11. Rendering checked against the software renderer (FIFO-CI logs, 2026-12-13)
+
+The 141 FIFO logs Dolphin's FIFO-CI uses (fifo.ci/dff/) were played in Chrome on the slower
+machine with WebGL and with the software renderer, dumping every frame
+(Dolphin.Movie.DumpFrames, Graphics.Settings.DumpFramesAsImages, Dolphin.FifoPlayer.LoopReplay=
+False; the page's remote "uploadDumps" command fetches them), and compared with
+`Tools/web/fifo_compare.mjs`. FIFO-CI's own reference images are behind a bot check, so the
+software renderer is the reference, and it is wrong itself in many of the largest differences
+(Pokemon Channel's TV is black, EA's games pink, Kirby striped, Rogue Squadron's glass noise).
+
+Fixed (share of differing pixels in the worst frame, before -> after):
+- Wide lines and large points: WebGL has no geometry shaders or storage buffers, so they were 1
+  pixel. The vertex shader now expands them, reading the draw's vertices from a texture (also in
+  ubershaders). LineWidthTest 5.1% -> 0.5%, gx-points 22% -> 1.3%.
+- Depth ranges: WebGL refuses reversed ranges (glDepthRange with near > far), which games use;
+  depth clamping with clip distances (EXT_depth_clamp, WEBGL_clip_cull_distance) lets the vertex
+  shader apply them, and EXT_clip_control spares it the conversion to -1..1. Samurai Warriors 3
+  94% -> 14% (the scene was black), Zfighting2 28% -> 0.5%, Spider-Man 2 22% -> 6%,
+  inverted_depth_range 10% -> 0.3%.
+- Palette conversion of EFB copies (paletted textures made from the screen) reads the palette
+  from a 2D texture: WebGL has no texture buffers, and the copies came from RAM, which has
+  nothing while copies go to textures only. Mini Ninjas 60% -> 3%, The Simpsons Game 62% -> 6%.
+
+No speed change in the race (169.0% against 168.4% over four alternating pairs).
+
+Left:
+- Mario Super Sluggers' "white-out" test: a pale box covers the top of the picture.
+- Spyro (SpyroTest): a dark band across the middle where the fog should be smooth.
+- oversized_depth_range draws nothing (a viewport 1.2 times the hardware's depth range): the
+  vertex shader's depth range is applied, but the triangle is lost. Not seen in a game.
+- Fortune Street's blurred background differs a little more since palette conversion
+  (7.5% -> 9.5%); not visible as a fault.
+- Logic ops: WebGL has none and no framebuffer fetch; Dolphin approximates them with blending.
+- Primitive restart (always on in WebGL 2) is behind $DOLPHIN_WEB_PRIMITIVE_RESTART, untested.
+
+The 20 Wii games tried (Galaxy 1 and 2, Twilight Princess, Skyward Sword, Brawl, NSMBW, DKCR,
+Metroid Prime 3, both Kirbys, Sonic Colors, Super Paper Mario, Wii Sports, Punch-Out, RE4, MH3,
+Muramasa, Fire Emblem, Black Ops, Rayman Origins) boot and render their title screens and
+attract modes for 4 minutes at full speed. Twilight Princess crashed after about 200 s in its
+opening (a JIT bug, fixed in 1fbb187051).

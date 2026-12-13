@@ -51,6 +51,16 @@ protected:
   void UploadUniforms() override;
 
 private:
+#ifdef __EMSCRIPTEN__
+  void UploadExpandInput(const u8* data, u32 size);
+
+  // Vertices of line and point draws for expansion in the vertex shader (VertexShaderGen), which
+  // can't read the vertex buffer on WebGL: an R32UI texture of 4096-word rows on unit 11.
+  GLuint m_expand_texture = 0;
+  u32 m_expand_texture_rows = 0;
+  // Palettes for palette conversion (UploadTexelBuffer): an R16UI texture on unit 12.
+  GLuint m_palette_texture = 0;
+#endif
   std::unique_ptr<StreamBuffer> m_vertex_buffer;
   std::unique_ptr<StreamBuffer> m_index_buffer;
   std::unique_ptr<StreamBuffer> m_texel_buffer;

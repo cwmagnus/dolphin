@@ -694,6 +694,26 @@ const remoteCommands = {
   async saveState({ name }) {
     return window.dolphinSaveState(name);
   },
+  // Uploads the frames Dolphin dumped to User/Dump/Frames (Movie.DumpFrames with
+  // Graphics.Settings.DumpFramesAsImages) as captures/<prefix>-<file>, then deletes them, so the
+  // next run starts with an empty folder. Resolves to the number of files.
+  // `dir` is the folder under User, e.g. "Dump" for the shaders Dolphin failed to compile.
+  async uploadDumps({ prefix = 'dump', dir: path = 'Dump/Frames' }) {
+    let dir = await navigator.storage.getDirectory();
+    try {
+      for (const name of ['User', ...path.split('/')]) dir = await dir.getDirectoryHandle(name);
+    } catch {
+      return 0;
+    }
+    const names = [];
+    for await (const [name, handle] of dir.entries()) if (handle.kind === 'file') names.push(name);
+    names.sort();
+    for (const name of names) {
+      await uploadCapture(`${prefix}-${name}`, await (await dir.getFileHandle(name)).getFile());
+      await dir.removeEntry(name);
+    }
+    return names.length;
+  },
 };
 
 // ?remote=NAME listens on channel NAME only (commands posted with "channel": NAME), so several

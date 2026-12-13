@@ -67,11 +67,35 @@ ShaderCode GenVertexShader(APIType api_type, const ShaderHostConfig& host_config
 
   if (vertex_loader)
   {
+#ifdef __EMSCRIPTEN__
+    // WebGL has no storage buffers: line and point draws (the only ones that read vertices here,
+    // see LoadVertexAttribute) get their vertices from a texture, filled by OGL::VertexManager.
+    out.Write(R"(
+SAMPLER_BINDING(11) uniform highp usampler2D dolphin_input_texture;
+uint VERTEX_WORD(uint w) {{
+  return texelFetch(dolphin_input_texture, int2(int(w & 4095u), int(w >> 12)), 0).r;
+}}
+)");
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float4 attr_rawpos;\n", ShaderAttrib::Position);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in uint4 attr_posmtx;\n", ShaderAttrib::PositionMatrix);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float3 attr_rawnormal;\n", ShaderAttrib::Normal);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float3 attr_rawtangent;\n", ShaderAttrib::Tangent);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float3 attr_rawbinormal;\n", ShaderAttrib::Binormal);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float4 attr_rawcolor0;\n", ShaderAttrib::Color0);
+    out.Write("ATTRIBUTE_LOCATION({:s}) in float4 attr_rawcolor1;\n", ShaderAttrib::Color1);
+    for (u32 i = 0; i < 8; ++i)
+    {
+      out.Write("ATTRIBUTE_LOCATION({:s}) in float3 attr_rawtex{};\n", ShaderAttrib::TexCoord0 + i,
+                i);
+    }
+#else
     out.Write(R"(
 SSBO_BINDING(1) readonly restrict buffer Vertices {{
   uint vertex_buffer[];
 }};
+#define VERTEX_WORD(x) vertex_buffer[x]
 )");
+#endif
     if (api_type == APIType::D3D)
     {
       // Write a function to get an offset into vertex_buffer corresponding to this vertex.
@@ -100,7 +124,7 @@ SSBO_BINDING(1) readonly restrict buffer Vertices {{
 
     out.Write(R"(
 uint4 load_input_uint4_ubyte4(uint vtx_offset, uint attr_offset) {{
-  uint value = vertex_buffer[vtx_offset + attr_offset];
+  uint value = VERTEX_WORD(vtx_offset + attr_offset);
   return uint4(value & 0xffu, (value >> 8) & 0xffu, (value >> 16) & 0xffu, value >> 24);
 }}
 
@@ -110,38 +134,38 @@ float4 load_input_float4_ubyte4(uint vtx_offset, uint attr_offset) {{
 
 float3 load_input_float3_float3(uint vtx_offset, uint attr_offset) {{
   uint offset = vtx_offset + attr_offset;
-  return float3(uintBitsToFloat(vertex_buffer[offset + 0]),
-                uintBitsToFloat(vertex_buffer[offset + 1]),
-                uintBitsToFloat(vertex_buffer[offset + 2]));
+  return float3(uintBitsToFloat(VERTEX_WORD(offset + 0u)),
+                uintBitsToFloat(VERTEX_WORD(offset + 1u)),
+                uintBitsToFloat(VERTEX_WORD(offset + 2u)));
 }}
 
 float4 load_input_float4_rawpos(uint vtx_offset, uint attr_offset) {{
   uint components = attr_offset >> 16;
-  uint offset = vtx_offset + (attr_offset & 0xffff);
-  if (components < 3)
-    return float4(uintBitsToFloat(vertex_buffer[offset + 0]),
-                  uintBitsToFloat(vertex_buffer[offset + 1]),
+  uint offset = vtx_offset + (attr_offset & 0xffffu);
+  if (components < 3u)
+    return float4(uintBitsToFloat(VERTEX_WORD(offset + 0u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 1u)),
                   0.0f, 1.0f);
   else
-    return float4(uintBitsToFloat(vertex_buffer[offset + 0]),
-                  uintBitsToFloat(vertex_buffer[offset + 1]),
-                  uintBitsToFloat(vertex_buffer[offset + 2]),
+    return float4(uintBitsToFloat(VERTEX_WORD(offset + 0u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 1u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 2u)),
                   1.0f);
 }}
 
 float3 load_input_float3_rawtex(uint vtx_offset, uint attr_offset) {{
   uint components = attr_offset >> 16;
-  uint offset = vtx_offset + (attr_offset & 0xffff);
-  if (components < 2)
-    return float3(uintBitsToFloat(vertex_buffer[offset + 0]), 0.0f, 0.0f);
-  else if (components < 3)
-    return float3(uintBitsToFloat(vertex_buffer[offset + 0]),
-                  uintBitsToFloat(vertex_buffer[offset + 1]),
+  uint offset = vtx_offset + (attr_offset & 0xffffu);
+  if (components < 2u)
+    return float3(uintBitsToFloat(VERTEX_WORD(offset + 0u)), 0.0f, 0.0f);
+  else if (components < 3u)
+    return float3(uintBitsToFloat(VERTEX_WORD(offset + 0u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 1u)),
                   0.0f);
   else
-    return float3(uintBitsToFloat(vertex_buffer[offset + 0]),
-                  uintBitsToFloat(vertex_buffer[offset + 1]),
-                  uintBitsToFloat(vertex_buffer[offset + 2]));
+    return float3(uintBitsToFloat(VERTEX_WORD(offset + 0u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 1u)),
+                  uintBitsToFloat(VERTEX_WORD(offset + 2u)));
 }}
 
 )");
@@ -200,7 +224,7 @@ float3 load_input_float3_rawtex(uint vtx_offset, uint attr_offset) {{
             "\n");
   if (host_config.backend_vs_point_line_expand)
   {
-    out.Write("uint vertex_id = gl_VertexID;\n"
+    out.Write("uint vertex_id = uint(gl_VertexID);\n"
               "if (vs_expand != 0u) {{\n"
               "  vertex_id = vertex_id >> 2;\n"
               "}}\n"
@@ -366,8 +390,8 @@ float3 load_input_float3_rawtex(uint vtx_offset, uint attr_offset) {{
     out.Write("    uint other_posidx = load_input_uint4_ubyte4(other_base_offset, "
               "vertex_offset_posmtx).r;\n"
               "    other_p0 = " I_TRANSFORMMATRICES "[other_posidx];\n"
-              "    other_p1 = " I_TRANSFORMMATRICES "[other_posidx+1];\n"
-              "    other_p2 = " I_TRANSFORMMATRICES "[other_posidx+2];\n"
+              "    other_p1 = " I_TRANSFORMMATRICES "[other_posidx+1u];\n"
+              "    other_p2 = " I_TRANSFORMMATRICES "[other_posidx+2u];\n"
               "  }}\n"
               "  float4 other_pos = float4(dot(other_p0, other_rawpos), "
               "dot(other_p1, other_rawpos), dot(other_p2, other_rawpos), 1.0);\n");
@@ -426,6 +450,9 @@ float3 load_input_float3_rawtex(uint vtx_offset, uint attr_offset) {{
     out.Write("float clipDepth = o.pos.z * (1.0 - 1e-7);\n"
               "float clipDist0 = clipDepth + o.pos.w;\n"  // Near: z < -w
               "float clipDist1 = -clipDepth;\n");         // Far: z > 0
+    // See VertexShaderGen: geometry on the near plane without a reversed depth range.
+    if (!host_config.backend_reversed_depth_range)
+      out.Write("o.pos.z = clipDepth;\n");
     if (host_config.backend_geometry_shaders)
     {
       out.Write("o.clipDist0 = clipDist0;\n"
@@ -633,6 +660,24 @@ static void GenVertexShaderTexGens(APIType api_type, const ShaderHostConfig& hos
             "    {{\n");
   out.Write("      if ((components & ({}u /* VB_HAS_TEXMTXIDX0 */ << texgen)) != 0u) {{\n",
             std::to_underlying(VB_HAS_TEXMTXIDX0));
+#ifdef __EMSCRIPTEN__
+  if (host_config.backend_vs_point_line_expand)
+  {
+    // Vertex attributes, or the texture for line and point draws (see LoadVertexAttribute).
+    out.Write("        int tmp = 0;\n"
+              "        if (vs_expand != 0u) {{\n"
+              "          tmp = int(load_input_float3_rawtex(vertex_base_offset, "
+              "vertex_offset_rawtex[texgen / 4u][texgen % 4u]).z);\n"
+              "        }} else {{\n"
+              "          switch (texgen) {{\n");
+    for (u32 i = 0; i < num_texgen; i++)
+      out.Write("          case {}u: tmp = int(attr_rawtex{}.z); break;\n", i, i);
+    out.Write("          }}\n"
+              "        }}\n"
+              "\n");
+  }
+  else
+#endif
   if (host_config.backend_dynamic_vertex_loader || host_config.backend_vs_point_line_expand)
   {
     out.Write("        int tmp = int(load_input_float3_rawtex(vertex_base_offset, "
@@ -714,6 +759,17 @@ static void LoadVertexAttribute(ShaderCode& code, const ShaderHostConfig& host_c
                                 std::string_view name, std::string_view shader_type,
                                 std::string_view stored_type, std::string_view offset_name)
 {
+#ifdef __EMSCRIPTEN__
+  if (host_config.backend_vs_point_line_expand)
+  {
+    // Only line and point draws use the texture; the others have their vertex attributes.
+    code.Write("{:{}}{} {} = vs_expand != 0u ? load_input_{}_{}(vertex_base_offset, "
+               "vertex_offset_{}) : attr_{};\n",
+               "", indent, shader_type, name, shader_type, stored_type,
+               offset_name.empty() ? name : offset_name, name);
+    return;
+  }
+#endif
   if (host_config.backend_dynamic_vertex_loader || host_config.backend_vs_point_line_expand)
   {
     code.Write("{:{}}{} {} = load_input_{}_{}(vertex_base_offset, vertex_offset_{});\n", "", indent,

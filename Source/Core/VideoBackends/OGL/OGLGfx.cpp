@@ -3,6 +3,8 @@
 
 #include "VideoBackends/OGL/OGLGfx.h"
 
+#include <cstdlib>
+
 #include "Common/GL/GLContext.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
@@ -26,6 +28,14 @@
 
 #include <algorithm>
 #include <string_view>
+
+#ifdef __EMSCRIPTEN__
+// WebGL's EXT_clip_control (see OGLConfig).
+extern "C" void glClipControlEXT(GLenum origin, GLenum depth);
+#define WEB_CLIP_CONTROL glClipControlEXT
+#else
+#define WEB_CLIP_CONTROL glClipControl
+#endif
 
 namespace OGL
 {
@@ -180,7 +190,7 @@ OGLGfx::OGLGfx(std::unique_ptr<GLContext> main_gl_context, float backbuffer_scal
     m_main_gl_context->SwapInterval(g_ActiveConfig.bVSyncActive);
 
   if (g_backend_info.bSupportsClipControl)
-    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    WEB_CLIP_CONTROL(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
 
   if (g_backend_info.bSupportsDepthClamp)
   {
@@ -324,6 +334,20 @@ void OGLGfx::DrawIndexed(u32 base_index, u32 num_indices, u32 base_vertex)
     glDrawElements(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(),
                    num_indices, GL_UNSIGNED_SHORT, static_cast<u16*>(nullptr) + base_index);
   }
+#ifdef __EMSCRIPTEN__
+  // $DOLPHIN_WEB_GL_ERRORS: logs the first GL errors after draws (glGetError waits for the GPU
+  // process, so only for debugging).
+  static const bool check_errors = std::getenv("DOLPHIN_WEB_GL_ERRORS") != nullptr;
+  static int errors_logged = 0;
+  if (check_errors && errors_logged < 40)
+  {
+    if (const GLenum error = glGetError(); error != GL_NO_ERROR)
+    {
+      errors_logged++;
+      ERROR_LOG_FMT(VIDEO, "GL error {:#x} after a draw of {} indices", error, num_indices);
+    }
+  }
+#endif
 }
 
 void OGLGfx::DispatchComputeShader(const AbstractShader* shader, u32 groupsize_x, u32 groupsize_y,

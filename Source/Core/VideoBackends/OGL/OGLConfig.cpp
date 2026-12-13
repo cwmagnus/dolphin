@@ -733,6 +733,28 @@ bool PopulateConfig(GLContext* m_main_gl_context)
   g_backend_info.bSupportsBackgroundCompiling = false;
   supports_glsl_cache = false;
   g_ogl_config.bSupportsGLSync = false;
+  // Without geometry shaders, wide lines and large points are expanded to quads in the vertex
+  // shader. WebGL has no storage buffers to read the other vertices from, so OGL::VertexManager
+  // copies the draw's vertices into a texture instead (see VertexShaderGen).
+  g_backend_info.bSupportsVSLinePointExpand = !std::getenv("DOLPHIN_WEB_NO_VS_EXPAND");
+  // Depth clamping with clip distances for the near and far planes lets the vertex shader apply
+  // depth ranges that glDepthRange can't: WebGL refuses reversed ranges (near > far), which games
+  // use, and oversized ones (VertexShaderManager::UseVertexDepthRange).
+  g_backend_info.bSupportsDepthClamp = GLExtensions::Supports("GL_EXT_depth_clamp") &&
+                                       GLExtensions::Supports("GL_WEBGL_clip_cull_distance") &&
+                                       !std::getenv("DOLPHIN_WEB_NO_DEPTH_CLAMP");
+  // A 0..1 depth range in clip space (EXT_clip_control, glClipControlEXT) spares the vertex shader
+  // the lossy conversion to -1..1.
+  g_backend_info.bSupportsClipControl =
+      GLExtensions::Supports("GL_EXT_clip_control") && !std::getenv("DOLPHIN_WEB_NO_CLIP_CONTROL");
+  // Palette conversion of EFB copies (paletted textures made from the screen) reads the palette
+  // from a 2D texture on WebGL, which has no texture buffers (OGL::VertexManager::
+  // UploadTexelBuffer). Without it such textures come from RAM, which has nothing while EFB
+  // copies go to textures only.
+  g_backend_info.bSupportsPaletteConversion = !std::getenv("DOLPHIN_WEB_NO_PALETTE_CONVERSION");
+  // WebGL 2 always restarts primitives at index 0xFFFF, so triangle strips needn't become lists.
+  if (std::getenv("DOLPHIN_WEB_PRIMITIVE_RESTART"))
+    g_backend_info.bSupportsPrimitiveRestart = true;
 #endif
 
   // Program binaries are supported on GL4.1+, ARB_get_program_binary, or ES3.

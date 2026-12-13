@@ -108,7 +108,12 @@ static void WritePrimitiveExpand(APIType api_type, const ShaderHostConfig& host_
   {
     out.Write("\tuint vertex_id = uint(gl_VertexID) >> 2u;\n");
   }
+#ifdef __EMSCRIPTEN__
+  // WebGL has no storage buffers: the vertices come from a texture (see dolphin_input_data).
+  out.Write("\treturn dolphin_input_data(uint(int(vertex_id) + index_offset));\n");
+#else
   out.Write("\treturn input_buffer[vertex_id + index_offset];\n");
+#endif
   out.Write("}}\n\n");
 }
 
@@ -446,9 +451,20 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
         "  return uint4(value & 0xffu, (value >> 8) & 0xffu, (value >> 16) & 0xffu, value >> 24);\n"
         "}}\n\n"
         "struct InputData {{\n");
+    // The same fields, read one 32-bit word at a time from the WebGL input texture.
+    ShaderCode fetch;
+    u32 words = 0;
+    const auto fetch_word = [&](std::string_view field, bool is_float) {
+      if (is_float)
+        fetch.Write("  d.{} = uintBitsToFloat(dolphin_input_word(base + {}u));\n", field, words);
+      else
+        fetch.Write("  d.{} = dolphin_input_word(base + {}u);\n", field, words);
+      words++;
+    };
     if (uid_data->components & VB_HAS_POSMTXIDX)
     {
       out.Write("  uint posmtx;\n");
+      fetch_word("posmtx", false);
       // Note: posmtx is handled in the matrix transform functions and
       // doesn't need to be added to 'input_extract'
     }
@@ -457,12 +473,17 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       out.Write("  float pos0;\n"
                 "  float pos1;\n"
                 "  float pos2;\n");
+      fetch_word("pos0", true);
+      fetch_word("pos1", true);
+      fetch_word("pos2", true);
       input_extract.Write("float4 rawpos = float4(i.pos0, i.pos1, i.pos2, 1.0f);\n");
     }
     else
     {
       out.Write("  float pos0;\n"
                 "  float pos1;\n");
+      fetch_word("pos0", true);
+      fetch_word("pos1", true);
       input_extract.Write("float4 rawpos = float4(i.pos0, i.pos1, 0.0f, 1.0f);\n");
     }
     std::array<std::string_view, 3> names = {"normal", "binormal", "tangent"};
@@ -474,6 +495,8 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
                   "  float {0}1;\n"
                   "  float {0}2;\n",
                   names[i]);
+        for (int k = 0; k < 3; k++)
+          fetch_word(fmt::format("{}{}", names[i], k), true);
         input_extract.Write("float3 raw{0} = float3(i.{0}0, i.{0}1, i.{0}2);\n", names[i]);
       }
     }
@@ -482,6 +505,7 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       if (uid_data->components & (VB_HAS_COL0 << i))
       {
         out.Write("  uint color{};\n", i);
+        fetch_word(fmt::format("color{}", i), false);
         input_extract.Write("float4 rawcolor{0} = float4(unpack_ubyte4(i.color{0})) / 255.0f;\n",
                             i);
       }
@@ -492,12 +516,15 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       {
       case 1:
         out.Write("  float tex{};\n", i);
+        fetch_word(fmt::format("tex{}", i), true);
         input_extract.Write("float3 rawtex{0} = float3(i.tex{0}, 0.0f, 0.0f);\n", i);
         break;
       case 2:
         out.Write("  float tex{0}_0;\n"
                   "  float tex{0}_1;\n",
                   i);
+        for (int k = 0; k < 2; k++)
+          fetch_word(fmt::format("tex{}_{}", i, k), true);
         input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, 0.0f);\n", i);
         break;
       case 3:
@@ -505,14 +532,32 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
                   "  float tex{0}_1;\n"
                   "  float tex{0}_2;\n",
                   i);
+        for (int k = 0; k < 3; k++)
+          fetch_word(fmt::format("tex{}_{}", i, k), true);
         input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, i.tex{0}_2);\n", i);
         break;
       }
     }
+#ifdef __EMSCRIPTEN__
+    // OGL::VertexManager puts the draw's vertices in an R32UI texture, 4096 words per row.
+    out.Write("}};\n\n"
+              "SAMPLER_BINDING(11) uniform highp usampler2D dolphin_input_texture;\n"
+              "uint dolphin_input_word(uint w) {{\n"
+              "  return texelFetch(dolphin_input_texture, int2(int(w & 4095u), int(w >> 12)), 0).r;\n"
+              "}}\n"
+              "InputData dolphin_input_data(uint index) {{\n"
+              "  uint base = index * {}u;\n"
+              "  InputData d;\n"
+              "{}"
+              "  return d;\n"
+              "}}\n\n",
+              words, fetch.GetBuffer());
+#else
     out.Write("}};\n\n"
               "SSBO_BINDING(1) readonly restrict buffer InputBuffer {{\n"
               "  InputData input_buffer[];\n"
               "}};\n\n");
+#endif
   }
 
   if (host_config.backend_geometry_shaders)
@@ -744,10 +789,10 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       out.Write("float4 other_pos = float4(other.pos0, other.pos1, 0.0f, 1.0f);\n");
     if (uid_data->components & VB_HAS_POSMTXIDX)
     {
-      out.Write("uint other_posidx = other.posmtx & 0xff;\n"
+      out.Write("uint other_posidx = other.posmtx & 0xffu;\n"
                 "float4 other_p0 = " I_TRANSFORMMATRICES "[other_posidx];\n"
-                "float4 other_p1 = " I_TRANSFORMMATRICES "[other_posidx + 1];\n"
-                "float4 other_p2 = " I_TRANSFORMMATRICES "[other_posidx + 2];\n"
+                "float4 other_p1 = " I_TRANSFORMMATRICES "[other_posidx + 1u];\n"
+                "float4 other_p2 = " I_TRANSFORMMATRICES "[other_posidx + 2u];\n"
                 "other_pos = float4(dot(other_p0, other_pos), dot(other_p1, other_pos), "
                 "dot(other_p2, other_pos), 1.0f);\n");
     }
@@ -785,6 +830,11 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
     out.Write("float clipDepth = o.pos.z * (1.0 - 1e-7);\n"
               "float clipDist0 = clipDepth + o.pos.w;\n"  // Near: z < -w
               "float clipDist1 = -clipDepth;\n");         // Far: z > 0
+    // Without a reversed depth range (WebGL), depth is stored as 1 - depth, and geometry on the
+    // near plane would land exactly on the end of the range and fail the depth test: use the
+    // adjusted depth for drawing too, as without depth clamping.
+    if (!host_config.backend_reversed_depth_range)
+      out.Write("o.pos.z = clipDepth;\n");
 
     if (host_config.backend_geometry_shaders)
     {

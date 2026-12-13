@@ -98,7 +98,10 @@ void EnablePrimitiveRestart(const GLContext* context)
 
   if (context->IsGLES())
   {
+#ifndef __EMSCRIPTEN__
+    // WebGL 2 always restarts at the fixed index and has no such capability.
     glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+#endif
   }
   else
   {

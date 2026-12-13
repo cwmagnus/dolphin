@@ -167,6 +167,12 @@ addToLibrary({
                        GLctx.getUniformLocation(p, `samp${a}`);
       if (location) GLctx.uniform1i(location, a);
     }
+    // Vertices for line and point expansion (OGL::VertexManager, VertexShaderGen).
+    const input = GLctx.getUniformLocation(p, 'dolphin_input_texture');
+    if (input) GLctx.uniform1i(input, 11);
+    // Palettes for EFB copies used as paletted textures (OGL::VertexManager::UploadTexelBuffer).
+    const palette = GLctx.getUniformLocation(p, 'dolphin_palette_texture');
+    if (palette) GLctx.uniform1i(palette, 12);
   },
 
   dolphin_webgl_destroy_canvas__deps: ['$GL'],

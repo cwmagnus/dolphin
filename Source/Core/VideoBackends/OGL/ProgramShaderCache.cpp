@@ -3,6 +3,7 @@
 
 #include "VideoBackends/OGL/ProgramShaderCache.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -46,6 +47,23 @@
 // Source/Web/library_dolphin.js: sets the samp[0..7] / samp0..7 sampler uniforms of the current
 // program to texture units 0..7.
 extern "C" void dolphin_gl_bind_samplers(GLuint program);
+#endif
+
+static constexpr bool IsWebGL()
+{
+#ifdef __EMSCRIPTEN__
+  return true;
+#else
+  return false;
+#endif
+}
+
+#ifdef __EMSCRIPTEN__
+// WebGL's EXT_clip_control (see OGLConfig).
+extern "C" void glClipControlEXT(GLenum origin, GLenum depth);
+#define WEB_CLIP_CONTROL glClipControlEXT
+#else
+#define WEB_CLIP_CONTROL glClipControl
 #endif
 
 namespace OGL
@@ -209,6 +227,28 @@ void SHADER::SetProgramBindings(bool is_compute)
     glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::TexCoord0 + i),
                          fmt::format("rawtex{}", i).c_str());
   }
+
+#ifdef __EMSCRIPTEN__
+  // The vertex ubershader's attributes when it also reads line and point vertices from a texture
+  // (UberShaderVertex.cpp).
+  if (!is_compute)
+  {
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Position), "attr_rawpos");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::PositionMatrix),
+                         "attr_posmtx");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Color0), "attr_rawcolor0");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Color1), "attr_rawcolor1");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Normal), "attr_rawnormal");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Tangent), "attr_rawtangent");
+    glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::Binormal),
+                         "attr_rawbinormal");
+    for (int i = 0; i < 8; i++)
+    {
+      glBindAttribLocation(glprogid, static_cast<GLuint>(ShaderAttrib::TexCoord0 + i),
+                           fmt::format("attr_rawtex{}", i).c_str());
+    }
+  }
+#endif
 }
 
 void SHADER::Bind() const
@@ -395,6 +435,19 @@ GLuint ProgramShaderCache::CompileSingleShader(GLenum type, std::string_view cod
 {
   const GLuint result = glCreateShader(type);
 
+#ifdef __EMSCRIPTEN__
+  // $DOLPHIN_WEB_DUMP_SHADERS: writes the source of every vertex shader to User/Dump (debugging).
+  static const bool dump_shaders = std::getenv("DOLPHIN_WEB_DUMP_SHADERS") != nullptr;
+  static int dumped = 0;
+  if (dump_shaders && type == GL_VERTEX_SHADER && dumped < 200)
+  {
+    std::ofstream file;
+    File::OpenFStream(file, fmt::format("{}vs_{}.txt", File::GetUserPath(D_DUMP_IDX), dumped++),
+                      std::ios_base::out);
+    file << s_glsl_header << code;
+  }
+#endif
+
   constexpr GLsizei num_strings = 2;
   const std::array<const char*, num_strings> src{
       s_glsl_header.data(),
@@ -506,6 +559,30 @@ bool ProgramShaderCache::CheckProgramLinkResult(GLuint id, std::string_view vcod
         file << s_glsl_header << gcode << '\n';
       if (!pcode.empty())
         file << s_glsl_header << pcode << '\n';
+      if (vcode.empty() && gcode.empty() && pcode.empty())
+      {
+        // Programs linked in a batch (EndBatch) don't have their sources here: write the attached
+        // shaders that failed to compile, with their sources and logs.
+        GLuint shaders[3] = {};
+        GLsizei count = 0;
+        glGetAttachedShaders(id, 3, &count, shaders);
+        for (GLsizei i = 0; i < count; i++)
+        {
+          GLint compiled = GL_FALSE;
+          glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
+          if (compiled == GL_TRUE)
+            continue;
+          GLint log_length = 0, source_length = 0;
+          glGetShaderiv(shaders[i], GL_INFO_LOG_LENGTH, &log_length);
+          glGetShaderiv(shaders[i], GL_SHADER_SOURCE_LENGTH, &source_length);
+          std::string source(std::max(source_length, 1), '\0');
+          std::string log(std::max(log_length, 1), '\0');
+          glGetShaderSource(shaders[i], source_length, nullptr, source.data());
+          glGetShaderInfoLog(shaders[i], log_length, nullptr, log.data());
+          file << source.c_str() << "\n" << log.c_str() << "\n";
+          ERROR_LOG_FMT(VIDEO, "Shader in the failed program:\n{}", log.c_str());
+        }
+      }
 
       file << info_log;
       file << "\n";
@@ -914,6 +991,11 @@ void ProgramShaderCache::CreateHeader()
       earlyz_string += "#extension GL_ARB_conservative_depth : enable\n";
     }
   }
+#ifdef __EMSCRIPTEN__
+  // gl_ClipDistance for the depth range emulation (WEBGL_clip_cull_distance, see OGLConfig).
+  if (g_backend_info.bSupportsDepthClamp)
+    earlyz_string += "#extension GL_ANGLE_clip_cull_distance : enable\n";
+#endif
 
   std::string framebuffer_fetch_string;
   switch (g_ogl_config.SupportedFramebufferFetch)
@@ -1106,8 +1188,9 @@ void ProgramShaderCache::CreateHeader()
           "",
       is_glsles ? "precision highp float;" : "", is_glsles ? "precision highp int;" : "",
       is_glsles ? "precision highp sampler2DArray;" : "",
-      (is_glsles && g_backend_info.bSupportsPaletteConversion) ? "precision highp usamplerBuffer;" :
-                                                                 "",
+      (is_glsles && g_backend_info.bSupportsPaletteConversion && !IsWebGL()) ?
+          "precision highp usamplerBuffer;" :
+          "",
       use_multisample_2d_array_precision ? "precision highp sampler2DMSArray;" : "",
       v >= GlslEs310 ? "precision highp image2DArray;" : "");
 }
@@ -1142,7 +1225,7 @@ bool SharedContextAsyncShaderCompiler::WorkerThreadInitWorkerThread(void* param)
   if (!context->IsGLES())
     glEnable(GL_PROGRAM_POINT_SIZE);
   if (g_backend_info.bSupportsClipControl)
-    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    WEB_CLIP_CONTROL(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
   if (g_backend_info.bSupportsDepthClamp)
   {
     glEnable(GL_CLIP_DISTANCE0);

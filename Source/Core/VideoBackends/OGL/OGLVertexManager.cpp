@@ -3,12 +3,14 @@
 
 #include "VideoBackends/OGL/OGLVertexManager.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "Common/Align.h"
 #include "Common/CommonTypes.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
+#include "Common/MathUtil.h"
 
 #include "VideoBackends/OGL/OGLGfx.h"
 #include "VideoBackends/OGL/OGLStreamBuffer.h"
@@ -35,7 +37,15 @@ VertexManager::VertexManager() = default;
 
 VertexManager::~VertexManager()
 {
+#ifdef __EMSCRIPTEN__
+  if (m_palette_texture)
+    glDeleteTextures(1, &m_palette_texture);
+  if (m_expand_texture)
+    glDeleteTextures(1, &m_expand_texture);
+  if (false)
+#else
   if (g_backend_info.bSupportsPaletteConversion)
+#endif
   {
     glDeleteTextures(static_cast<GLsizei>(m_texel_buffer_views.size()),
                      m_texel_buffer_views.data());
@@ -55,12 +65,20 @@ bool VertexManager::Initialize()
 
   m_vertex_buffer = StreamBuffer::Create(GL_ARRAY_BUFFER, VERTEX_STREAM_BUFFER_SIZE);
   m_index_buffer = StreamBuffer::Create(GL_ELEMENT_ARRAY_BUFFER, INDEX_STREAM_BUFFER_SIZE);
+#ifndef __EMSCRIPTEN__
   if (g_ActiveConfig.UseVSForLinePointExpand() || g_backend_info.bSupportsDynamicVertexLoader)
+#else
+  if (g_backend_info.bSupportsDynamicVertexLoader)
+#endif
   {
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_vertex_buffer->GetGLBufferId());
   }
 
+#ifdef __EMSCRIPTEN__
+  if (false)
+#else
   if (g_backend_info.bSupportsPaletteConversion)
+#endif
   {
     // The minimum MAX_TEXTURE_BUFFER_SIZE that the spec mandates is 65KB, we are asking for a 1MB
     // buffer here. This buffer is also used as storage for undecoded textures when compute shader
@@ -99,6 +117,34 @@ void VertexManager::UploadUtilityUniforms(const void* uniforms, u32 uniforms_siz
 bool VertexManager::UploadTexelBuffer(const void* data, u32 data_size, TexelBufferFormat format,
                                       u32* out_offset)
 {
+#ifdef __EMSCRIPTEN__
+  // Only palettes (TextureCacheBase::CreatePaletteEntryWithOffset) come here on WebGL: GPU texture
+  // decoding needs compute shaders. They go to an R16UI texture on unit 12 (TextureConversionShader).
+  constexpr u32 ROW_TEXELS = 4096;
+  if (format != TEXEL_BUFFER_FORMAT_R16_UINT || data_size > ROW_TEXELS * 2)
+    return false;
+  glActiveTexture(GL_TEXTURE12);
+  if (!m_palette_texture)
+  {
+    glGenTextures(1, &m_palette_texture);
+    glBindTexture(GL_TEXTURE_2D, m_palette_texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16UI, ROW_TEXELS, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  }
+  else
+  {
+    glBindTexture(GL_TEXTURE_2D, m_palette_texture);
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, data_size / 2, 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT,
+                  data);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glActiveTexture(GL_MUTABLE_TEXTURE_INDEX);
+  ADDSTAT(g_stats.this_frame.bytes_uniform_streamed, data_size);
+  *out_offset = 0;
+  return true;
+#endif
   if (data_size > m_texel_buffer->GetSize())
     return false;
 
@@ -120,6 +166,9 @@ bool VertexManager::UploadTexelBuffer(const void* data, u32 data_size, TexelBuff
                                       u32* out_offset, const void* palette_data, u32 palette_size,
                                       TexelBufferFormat palette_format, u32* out_palette_offset)
 {
+#ifdef __EMSCRIPTEN__
+  return false;
+#endif
   const u32 elem_size = GetTexelBufferElementSize(format);
   const u32 palette_elem_size = GetTexelBufferElementSize(palette_format);
   const u32 reserve_size = data_size + palette_size + palette_elem_size;
@@ -173,16 +222,75 @@ void VertexManager::CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_in
 {
   u32 vertex_data_size = num_vertices * vertex_stride;
   u32 index_data_size = num_indices * sizeof(u16);
+  u32 vertex_upload_size = vertex_data_size;
 
   *out_base_vertex = vertex_stride > 0 ? (m_vertex_buffer->GetCurrentOffset() / vertex_stride) : 0;
   *out_base_index = m_index_buffer->GetCurrentOffset() / sizeof(u16);
 
-  m_vertex_buffer->Unmap(vertex_data_size);
+#ifdef __EMSCRIPTEN__
+  // The vertex buffer is always filled from offset 0 on WebGL (StreamBuffer::Create), so vertex 0
+  // of the texture is base vertex 0.
+  const PrimitiveType primitive = GetCurrentPrimitiveType();
+  if ((primitive == PrimitiveType::Points || primitive == PrimitiveType::Lines) &&
+      g_ActiveConfig.UseVSForLinePointExpand())
+  {
+    UploadExpandInput(m_base_buffer_pointer, vertex_data_size);
+    // The indices are vertex * 4 + corner. The vertex ubershader still has vertex attributes, and
+    // WebGL refuses draws whose indices go past the end of an attribute's buffer, so make the
+    // buffer that long (the attributes aren't used in these draws).
+    vertex_upload_size = std::min<u32>((num_vertices * 4 + 1) * vertex_stride,
+                                       m_vertex_buffer->GetSize());
+  }
+#endif
+
+  m_vertex_buffer->Unmap(vertex_upload_size);
   m_index_buffer->Unmap(index_data_size);
 
   ADDSTAT(g_stats.this_frame.bytes_vertex_streamed, vertex_data_size);
   ADDSTAT(g_stats.this_frame.bytes_index_streamed, index_data_size);
 }
+
+#ifdef __EMSCRIPTEN__
+void VertexManager::UploadExpandInput(const u8* data, u32 size)
+{
+  constexpr u32 ROW_WORDS = 4096;
+  const u32 words = (size + 3) / 4;
+  const u32 rows = (words + ROW_WORDS - 1) / ROW_WORDS;
+  if (rows == 0)
+    return;
+
+  glActiveTexture(GL_TEXTURE11);
+  if (rows > m_expand_texture_rows)
+  {
+    if (m_expand_texture)
+      glDeleteTextures(1, &m_expand_texture);
+    m_expand_texture_rows = std::max<u32>(MathUtil::NextPowerOf2(rows), 16);
+    glGenTextures(1, &m_expand_texture);
+    glBindTexture(GL_TEXTURE_2D, m_expand_texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, ROW_WORDS, m_expand_texture_rows);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  }
+  else
+  {
+    glBindTexture(GL_TEXTURE_2D, m_expand_texture);
+  }
+
+  const u32 full_rows = words / ROW_WORDS;
+  const u32 rest = words % ROW_WORDS;
+  if (full_rows != 0)
+  {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ROW_WORDS, full_rows, GL_RED_INTEGER, GL_UNSIGNED_INT,
+                    data);
+  }
+  if (rest != 0)
+  {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, full_rows, rest, 1, GL_RED_INTEGER, GL_UNSIGNED_INT,
+                    data + full_rows * ROW_WORDS * 4);
+  }
+  glActiveTexture(GL_MUTABLE_TEXTURE_INDEX);
+}
+#endif
 
 void VertexManager::BindCommittedBuffer(u32 /*vertex_stride*/)
 {

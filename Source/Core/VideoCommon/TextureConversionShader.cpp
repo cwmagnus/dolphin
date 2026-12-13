@@ -1182,8 +1182,15 @@ float4 DecodePixel(int val)
 
   if (api_type == APIType::Metal)
     ss << "SSBO_BINDING(0) readonly buffer Palette { uint16_t palette[]; };\n";
+#ifdef __EMSCRIPTEN__
+  // WebGL has no texture buffers: OGL::VertexManager::UploadTexelBuffer puts the palette in an
+  // R16UI texture of 4096-texel rows on unit 12.
+  else
+    ss << "SAMPLER_BINDING(12) uniform highp usampler2D dolphin_palette_texture;\n";
+#else
   else
     ss << "TEXEL_BUFFER_BINDING(0) uniform usamplerBuffer samp0;\n";
+#endif
   ss << "SAMPLER_BINDING(1) uniform sampler2DArray samp1;\n";
   ss << "UBO_BINDING(std140, 1) uniform PSBlock {\n";
 
@@ -1207,8 +1214,17 @@ float4 DecodePixel(int val)
   ss << "  int src = int(round(texture(samp1, coords).r * multiplier));\n";
   if (api_type == APIType::Metal)
     ss << "  src = int(palette[uint(src)]);\n";
+#ifdef __EMSCRIPTEN__
+  else
+  {
+    ss << "  int palette_index = src + texel_buffer_offset;\n";
+    ss << "  src = int(texelFetch(dolphin_palette_texture, int2(palette_index & 4095, "
+          "palette_index >> 12), 0).r);\n";
+  }
+#else
   else
     ss << "  src = int(texelFetch(samp0, src + texel_buffer_offset).r);\n";
+#endif
 
   ss << "  src = ((src << 8) | (src >> 8)) & 0xFFFF;\n";
   ss << "  ocol0 = DecodePixel(src);\n";
