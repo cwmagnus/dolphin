@@ -928,3 +928,9 @@ The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
   visible, same build switched ($DOLPHIN_JITWASM_NO_REGION_LOOPS), six pairs: 166.2 -> 167.0%
   (five of six). Selftest 64/64.
 - Rejected again, now measurable: caching only the registers a function writes (167.6 -> 166.3%).
+- Neutral, not kept (page visible, +-1% runs): each slow-path condition of scalar arithmetic and
+  frsp as its own unlikely br_if instead of or-ed 0/1 values (167.7 vs 167.4%, V8 already does
+  fine with the or); DSP HLE reading MEM1 straight from RAM instead of Read_U8 (167.8 vs 167.7%).
+- Where the time goes now (Chrome, page visible, race uncapped, 12 s): CPU thread 89% JIT blocks,
+  2.3% dispatch/timing, 1.8% DSP HLE, 1.3% gather pipe; the video thread is idle 55%. Single core
+  (117%): vertex loading ~7% and bufferData 3.6% of the thread.
