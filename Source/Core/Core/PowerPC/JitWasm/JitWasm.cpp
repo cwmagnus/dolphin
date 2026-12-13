@@ -6434,8 +6434,16 @@ void JitWasm::Jit(u32 address)
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
 {
   // The data of destroyed blocks is freed here: the block cache is done unlinking them, and none
-  // of their functions is running (see OnBlockDestroyed).
-  m_block_data_to_free.clear();
+  // of their functions is running (see OnBlockDestroyed). A function destroyed while it ran can
+  // still have pushed return address stack entries or filled inline caches after that, in the
+  // new link generation, naming its link slots: start another one, or a return predicted later
+  // would call whatever the freed memory then holds ("table index is out of bounds" in Twilight
+  // Princess's opening).
+  if (!m_block_data_to_free.empty())
+  {
+    s_link_generation++;
+    m_block_data_to_free.clear();
+  }
 
   // The debugger and profiler rely on Cached Interpreter code, and HLE hooks are rare.
   if (IsDebuggingEnabled() || IsProfilingEnabled() || BlockHasFunctionHooks())
