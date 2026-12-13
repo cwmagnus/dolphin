@@ -362,6 +362,11 @@ u32 s_ras_top = 0;
 // removed or moved (generated code has their addresses).
 alignas(16) std::array<std::array<u64, 2>, 64> s_simd_pool{};
 u32 s_simd_pool_size = 0;
+bool UseRegionLoops()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_REGION_LOOPS") == nullptr;
+  return enabled;
+}
 bool UseBulkLoops()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_BULK_LOOPS") == nullptr;
@@ -875,6 +880,29 @@ public:
       f.Emit(Op::I32Sub);
       f.StoreAbs32End(&ppc.downcount);
       f.Br(f.Depth() - label_depths[target_index]);
+      return;
+    }
+    if (region && it != region_starts.end() && current_loop_depth != 0 &&
+        target_index == current_loop_header && current_block >= current_loop_header &&
+        current_block <= current_loop_end && !(target_index == current_block && self_loop))
+    {
+      // Back to the first block of the loop this block is in (see FindLoops): while downcount
+      // is positive, branch to the loop instead of through the br_table.
+      f.StoreAbs32Begin();
+      f.LoadAbs32(&ppc.downcount);
+      f.I32Const(downcount);
+      f.Emit(Op::I32Sub);
+      f.LocalTee(entry);
+      f.StoreAbs32End(&ppc.downcount);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.Likely();
+      f.BrIf(f.Depth() - current_loop_depth);
+      ContinueTimesliceAt(target, current_loop_depth, std::nullopt);
+      f.I32Const(target);
+      f.LocalSet(exit_target);
+      ExitBlock(ExitKind::Next, 0, 0);
       return;
     }
     if (region && it != region_starts.end() && target_index == current_block && self_loop)
@@ -5783,14 +5811,28 @@ public:
       }
       f.Loop();
       dispatch_depth = f.Depth();
+      FindLoops(blocks, entry_index);
       std::vector<u32> depths(num_blocks);
       label_depths.resize(num_blocks);
-      for (u32 j = 0; j < num_blocks; j++)
+      // Labels for the blocks outside loops (see FindLoops): the innermost (opened last) ends
+      // right before block 0's code. A loop's other blocks get theirs inside the loop.
+      std::vector<u32> outer;
+      for (u32 k = 0; k < num_blocks; k++)
       {
-        // The innermost block (opened last) ends right before block 0's code.
+        if (!loop_interior[k])
+          outer.push_back(k);
+      }
+      for (u32 j = 0; j < outer.size(); j++)
+      {
         f.Block();
-        label_depths[num_blocks - 1 - j] = f.Depth();
-        depths[j] = j;
+        label_depths[outer[outer.size() - 1 - j]] = f.Depth();
+        depths[outer[j]] = j;
+      }
+      for (u32 k = 0; k < num_blocks; k++)
+      {
+        // Never a br_table target (see FindLoops); the header's label as a placeholder.
+        if (loop_interior[k])
+          depths[k] = depths[loop_header[k]];
       }
       // Entering the function goes to the entry block: a compare and a branch instead of the
       // br_table's bounds check and indirect jump. Loops back to other blocks take the table.
@@ -5814,6 +5856,19 @@ public:
     {
       if (region)
         f.End();
+      if (region && loop_end[k] != 0)
+      {
+        // A loop's first block: the loop, then labels for its other blocks.
+        f.Loop();
+        current_loop_depth = f.Depth();
+        current_loop_header = k;
+        current_loop_end = loop_end[k];
+        for (u32 b = loop_end[k]; b > k; b--)
+        {
+          f.Block();
+          label_depths[b] = f.Depth();
+        }
+      }
       const SubBlock& block = blocks[k];
       current_block = k;
       listing.clear();
@@ -5845,6 +5900,12 @@ public:
       if (self_loop)
         f.End();
       self_loop = false;
+      if (region && current_loop_end == k && current_loop_depth != 0)
+      {
+        f.End();
+        current_loop_depth = 0;
+        current_loop_end = 0;
+      }
       index_base += block.num_instructions;
       if (std::FILE* dump = GetDumpFile())
       {
@@ -5949,6 +6010,102 @@ private:
   u32 region_entry = 0;
   u32 region_index = 0;
   u32 dispatch_depth = 0;
+  // Loops of the region (FindLoops): for each block, the last block of the loop it starts (0 if
+  // none), whether it is inside a loop but not its first block, and that first block. While a
+  // loop's blocks are compiled, the depth of its wasm loop (0 otherwise), its first and last.
+  std::vector<u32> loop_end, loop_header;
+  std::vector<bool> loop_interior;
+  u32 current_loop_depth = 0, current_loop_header = 0, current_loop_end = 0;
+
+  // Region loops: the blocks of a region all share one wasm loop (the br_table dispatch), whose
+  // header merges every cached register; a guest loop goes around it on every iteration. Blocks
+  // i..j (consecutive in the region's order) that only enter from outside at i, and only branch
+  // back to i, get a wasm loop of their own: their back edges go there, and V8 only merges what
+  // the loop changes. Branch targets are taken from the code the way CompileBlock ends blocks
+  // (EndBlockTo): fixed branch targets, mtmsr's next instruction, next_pc, the instruction after
+  // the last one.
+  template <typename Blocks>
+  void FindLoops(const Blocks& blocks, u32 entry_index)
+  {
+    const u32 n = static_cast<u32>(blocks.size());
+    loop_end.assign(n, 0);
+    loop_header.assign(n, 0);
+    loop_interior.assign(n, false);
+    if (!UseRegionLoops())
+      return;
+    const auto index_of = [&](u32 address) -> std::optional<u32> {
+      const auto it = std::find(region_starts.begin(), region_starts.end(), address);
+      if (it == region_starts.end())
+        return std::nullopt;
+      return static_cast<u32>(it - region_starts.begin());
+    };
+    std::vector<std::vector<u32>> targets(n);
+    for (u32 k = 0; k < n; k++)
+    {
+      const PPCAnalyst::CodeBuffer& code = *blocks[k].code_buffer;
+      const auto add = [&](u32 address) {
+        if (const auto t = index_of(address))
+          targets[k].push_back(*t);
+      };
+      const PPCAnalyst::CodeOp* last = nullptr;
+      for (u32 i = 0; i < blocks[k].num_instructions; i++)
+      {
+        const PPCAnalyst::CodeOp& op = code[i];
+        if (op.skip)
+          continue;
+        last = &op;
+        if (op.inst.OPCD == 16 || op.inst.OPCD == 18)
+          add(*FixedBranchTarget(op));
+        if (op.inst.OPCD == 31 && op.inst.SUBOP10 == 146)
+          add(op.address + 4);
+      }
+      add(blocks[k].next_pc);
+      if (last)
+        add(last->address + 4);
+    }
+    // Candidates: back edges j -> i (i < j), smallest first.
+    std::vector<std::pair<u32, u32>> candidates;
+    for (u32 j = 0; j < n; j++)
+    {
+      for (const u32 i : targets[j])
+      {
+        if (i < j)
+          candidates.emplace_back(i, j);
+      }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& x, const auto& y) {
+      return x.second - x.first < y.second - y.first;
+    });
+    std::vector<bool> used(n, false);
+    for (const auto& [i, j] : candidates)
+    {
+      bool ok = !(entry_index > i && entry_index <= j);
+      for (u32 b = i; ok && b <= j; b++)
+        ok = !used[b];
+      for (u32 b = 0; ok && b < n; b++)
+      {
+        for (const u32 t : targets[b])
+        {
+          const bool inside_b = b >= i && b <= j;
+          if (!inside_b && t > i && t <= j)
+            ok = false;  // entered from outside, not at i
+          if (inside_b && t >= i && t <= j && t < b && t != i)
+            ok = false;  // a back edge to another of its blocks
+        }
+      }
+      if (!ok)
+        continue;
+      loop_end[i] = j;
+      for (u32 b = i; b <= j; b++)
+      {
+        used[b] = true;
+        loop_header[b] = i;
+        if (b != i)
+          loop_interior[b] = true;
+      }
+    }
+  }
+
   // Whether the block being compiled is a loop of its own, and the depth of that loop.
   bool self_loop = false;
   u32 self_loop_depth = 0;

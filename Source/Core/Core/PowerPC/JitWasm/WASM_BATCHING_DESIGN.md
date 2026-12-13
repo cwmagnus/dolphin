@@ -920,3 +920,11 @@ The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
 - With the page visible and frames drawn directly, node a measures to about +-1%. Garbage-free
   WebGL calls (-sMIN_FIREFOX_VERSION=151), measured again: dual core 166.4 -> 167.4% (3 pairs),
   single core 117.0 -> 115.6% (2 pairs): dropped.
+- Region loops: TurboFan's code for the hottest region (Node 24, --no-liftoff --print-wasm-code
+  on a dumped module) has ~23% of its instructions on stack slots, much of it edge blocks of
+  10-15 moves where the cached registers meet at the dispatch loop's header. Blocks i..j that are
+  consecutive in the region, entered from outside only at i and branching back only to i, now get
+  a wasm loop of their own (FindLoops; their labels inside it): back edges go there. Chrome, page
+  visible, same build switched ($DOLPHIN_JITWASM_NO_REGION_LOOPS), six pairs: 166.2 -> 167.0%
+  (five of six). Selftest 64/64.
+- Rejected again, now measurable: caching only the registers a function writes (167.6 -> 166.3%).
