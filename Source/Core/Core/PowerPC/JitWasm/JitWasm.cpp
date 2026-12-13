@@ -3119,8 +3119,9 @@ public:
     f.StoreAbs32End(&ppc.fpscr.Hex);
   }
 
-  // ConvertToDouble: the u32 in local `value` to the i64 local `result` (lfs, psq_l floats).
-  void ConvertToDouble(u32 result)
+  // ConvertToDouble: the u32 in local `value` to the i64 local `result` (lfs, psq_l floats),
+  // or with `as_f64` to the f64 local `result` (its bits: NaNs keep their payload).
+  void ConvertToDouble(u32 result, bool as_f64 = false)
   {
     // Anything but a NaN converts exactly (subnormals too), which is what the instruction does.
     f.LocalGet(value);
@@ -3132,7 +3133,8 @@ public:
     f.LocalGet(value);
     f.Emit(Op::F32ReinterpretI32);
     f.Emit(Op::F64PromoteF32);
-    f.Emit(Op::I64ReinterpretF64);
+    if (!as_f64)
+      f.Emit(Op::I64ReinterpretF64);
     f.LocalSet(result);
     f.Else();
     // NaNs keep their bits, which a conversion would change (it quiets signaling ones):
@@ -3171,6 +3173,8 @@ public:
     f.I64Const(29);
     f.Emit(Op::I64Shl);
     f.Emit(Op::I64Or);
+    if (as_f64)
+      f.Emit(Op::F64ReinterpretI64);
     f.LocalSet(result);
     f.End();
   }
@@ -3697,8 +3701,8 @@ public:
       else
       {
         LoadHost32(0);
-        ConvertToDouble(bits0);
-        StorePSBoth(fd, bits0, true);
+        ConvertToDouble(fr0, true);
+        StorePSBoth(fd, fr0);
       }
       if (update)
         StoreGprFromLocal(op.inst.RA, ea);

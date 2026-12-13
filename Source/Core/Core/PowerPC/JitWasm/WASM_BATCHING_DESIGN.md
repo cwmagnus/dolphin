@@ -934,3 +934,11 @@ The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
 - Where the time goes now (Chrome, page visible, race uncapped, 12 s): CPU thread 89% JIT blocks,
   2.3% dispatch/timing, 1.8% DSP HLE, 1.3% gather pipe; the video thread is idle 55%. Single core
   (117%): vertex loading ~7% and bufferData 3.6% of the thread.
+- lfs converts to an f64 local (the NaN arm reinterprets its bits) and stores it with f64x2.splat,
+  instead of going through an i64 local: TurboFan's code moved the double to a GPR and straight
+  back (vmovq r, xmm; vmovq xmm, r) on every lfs. 167.4 -> 169.4% (four of four pairs).
+  Selftest 64/64.
+- OGL on web binds the sampler uniforms with WebGL's getUniformLocation directly: Emscripten's
+  glGetUniformLocation first lists every active uniform of the program (the uniform blocks'
+  members too), 245 ms of the video thread during a state load. Pauses unchanged (the video
+  thread isn't what the CPU thread waits for then).

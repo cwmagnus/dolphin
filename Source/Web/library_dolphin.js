@@ -155,6 +155,20 @@ addToLibrary({
     return shown;
   },
 
+  // Sets the sampler uniforms samp[0..7] (or samp0..7) of `program`, which is current, to
+  // texture units 0..7, with WebGL's own getUniformLocation: Emscripten's glGetUniformLocation
+  // first lists every active uniform of the program to number the locations.
+  dolphin_gl_bind_samplers__deps: ['$GL'],
+  dolphin_gl_bind_samplers: (program) => {
+    const p = GL.programs[program];
+    if (!p) return;
+    for (let a = 0; a < 8; a++) {
+      const location = GLctx.getUniformLocation(p, `samp[${a}]`) ??
+                       GLctx.getUniformLocation(p, `samp${a}`);
+      if (location) GLctx.uniform1i(location, a);
+    }
+  },
+
   dolphin_webgl_destroy_canvas__deps: ['$GL'],
   dolphin_webgl_destroy_canvas: (id) => {
     if (GL.offscreenCanvases) delete GL.offscreenCanvases[UTF8ToString(id)];

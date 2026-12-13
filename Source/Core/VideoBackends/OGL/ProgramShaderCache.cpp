@@ -42,6 +42,12 @@
 #include "VideoCommon/VideoBackendBase.h"
 #include "VideoCommon/VideoConfig.h"
 
+#ifdef __EMSCRIPTEN__
+// Source/Web/library_dolphin.js: sets the samp[0..7] / samp0..7 sampler uniforms of the current
+// program to texture units 0..7.
+extern "C" void dolphin_gl_bind_samplers(GLuint program);
+#endif
+
 namespace OGL
 {
 u32 ProgramShaderCache::s_ubo_buffer_size;
@@ -146,6 +152,12 @@ void SHADER::SetProgramVariables()
     glUniformBlockBinding(glprogid, UBERBlock_id, 5);
 
   // Bind Texture Samplers
+#ifdef __EMSCRIPTEN__
+  // Emscripten's glGetUniformLocation first lists every active uniform of the program (all the
+  // members of the uniform blocks too) to map location numbers; that took a quarter of a second
+  // of the video thread while a game loaded. Nothing else here uses uniform locations.
+  dolphin_gl_bind_samplers(glprogid);
+#else
   for (int a = 0; a < 8; ++a)
   {
     // Still need to get sampler locations since we aren't binding them statically in the shaders
@@ -155,6 +167,7 @@ void SHADER::SetProgramVariables()
     if (loc >= 0)
       glUniform1i(loc, a);
   }
+#endif
 
   // Restore previous program binding.
   glUseProgram(CurrentProgram);
