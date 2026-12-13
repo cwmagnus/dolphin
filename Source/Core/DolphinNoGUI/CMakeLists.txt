@@ -119,10 +119,6 @@ if(EMSCRIPTEN)
     target_compile_definitions(dolphin-nogui PRIVATE DOLPHIN_WEB)
     target_link_options(dolphin-nogui PRIVATE
       -sENVIRONMENT=web,worker
-      # WebGL 2 calls that take an offset into the heap instead of a new typed array per call
-      # (bufferData, texImage2D... several per draw). Emscripten only uses them with memory over
-      # 2 GB when Firefox 151 (which fixed a bug with large offsets) is the oldest one supported.
-      -sMIN_FIREFOX_VERSION=151
       # JSPI: the rendering thread suspends once per frame, which lets the browser show the
       # frame it drew into the page's canvas (see dolphin_webgl_present_direct). Thread entry
       # points become promising; nothing may call through JS frames (no invoke_* trampolines:

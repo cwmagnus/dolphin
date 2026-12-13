@@ -917,3 +917,6 @@ Capped: a steady 60 FPS. GPU process 541-569 MB and renderer ~1.55-1.61 GB flat 
 minutes. The picture follows window resizes. JSPI alone (before the direct path) was neutral.
 The readback stays for browsers where the page can't give its canvas ($DOLPHIN_WEB_NO_DIRECT).
 The page now needs JSPI (Chrome 137+, Firefox 153+; not Safari yet).
+- With the page visible and frames drawn directly, node a measures to about +-1%. Garbage-free
+  WebGL calls (-sMIN_FIREFOX_VERSION=151), measured again: dual core 166.4 -> 167.4% (3 pairs),
+  single core 117.0 -> 115.6% (2 pairs): dropped.
