@@ -800,6 +800,34 @@ def selftest_program(seed, count):
     a.fixups.append((len(a.words), "start", "bc"))
     a.words.append((16 << 26) | (4 << 21) | (30 << 16))  # bne cr7, start
 
+    # Cache flush loops (dcbX 0, r10; addi r10, r10, 32; bdnz), a block of their own each, which
+    # the WebAssembly JIT runs at once where it can: short and long loops, one crossing a BAT page
+    # (128 KiB) boundary, one far longer than a timeslice, and a dcbf over this program's own
+    # (compiled) code. r10 and CTR are folded after each.
+    loops = [(1, 0), (2, 0x40), (7, 0x104), (300, 0x200), (300, 0x1FF00), (20000, 0x400)]
+    for sub in (54, 86, 470):
+        for count, offset in loops:
+            unique = len(a.words)
+            a.load32(10, SELFTEST_BUFFER_ADDR + offset)
+            a.load32(11, count)
+            a.mtctr(11)
+            a.label(f"cache{unique}")
+            a.words.append((31 << 26) | (10 << 11) | (sub << 1))  # dcbX 0, r10
+            a.addi(10, 10, 32)
+            a.bdnz(f"cache{unique}")
+            fold(10)
+            mfspr(11, 9)  # CTR
+            fold(11)
+    unique = len(a.words)
+    a.load32(10, LOAD_ADDR)
+    a.load32(11, 64)
+    a.mtctr(11)
+    a.label(f"cache{unique}")
+    a.words.append((31 << 26) | (10 << 11) | (86 << 1))  # dcbf 0, r10
+    a.addi(10, 10, 32)
+    a.bdnz(f"cache{unique}")
+    fold(10)
+
     # Dump registers and special registers, then flag completion.
     for r in range(32):
         a.stw(r, r * 4, 29)

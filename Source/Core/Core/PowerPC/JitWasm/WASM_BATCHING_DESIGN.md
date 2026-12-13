@@ -883,3 +883,17 @@ node a, Chrome, race uncapped, three alternating runs each:
   visible and 100-118% minimized, against 164% before: someone on its desktop (the console
   session active, AnyDesk running). Comparisons since are same-build switches or alternating
   pairs in that state, or Node runs there (Node's race on node a is stable to ~0.5%).
+- Bulk cache loops: a block that is exactly `dcbf/dcbi/dcbst rA,rB; addi rP,rP,32; bdnz` runs
+  all its iterations but the last at once at its start when none of them would do anything
+  (page mapped; for dcbf no compiled code in the lines; dcbi in supervisor mode); the block's
+  code runs the last one with its usual exits, so iterations, CTR and downcount end as before.
+  The selftest now has such loops (short, long, across a BAT page, longer than a timeslice, a
+  dcbf over its own code): 19 loop blocks take the bulk path, all cores agree (new expected
+  checksums). Node, same build switched: +1.2% (3 pairs); Chrome: 110.8 -> 114.4% (4 pairs, two
+  of them slightly the other way). $DOLPHIN_JITWASM_NO_BULK_LOOPS turns it off.
+- Neutral (kept, selftest): CR logical instructions set the bit in the 64-bit form like
+  Jit64::SetCRFieldBit; HID2[LSQE] tested as a sign and the GQR compared without shifts; the AX
+  resampler takes its sample callback as a template (was std::function).
+- Rejected: returns to a block of the same region branching inside the function (no change in
+  Node or Chrome); static branch hints from the PowerPC prediction rule (Chrome -8%, Node
+  slower too); growable array buffers (see above).

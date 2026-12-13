@@ -362,6 +362,11 @@ u32 s_ras_top = 0;
 // removed or moved (generated code has their addresses).
 alignas(16) std::array<std::array<u64, 2>, 64> s_simd_pool{};
 u32 s_simd_pool_size = 0;
+bool UseBulkLoops()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_BULK_LOOPS") == nullptr;
+  return enabled;
+}
 bool UseExitTails()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_EXIT_TAILS") == nullptr;
@@ -948,6 +953,193 @@ public:
     f.LocalSet(exit_target);
     ExitBlock(ExitKind::Next, slot);
   }
+  // A block that is exactly `dcbf/dcbi/dcbst rA,rB; addi rP,rP,32; bdnz <itself>` (games flush
+  // and invalidate whole buffers a line per instruction): at its start, run all its iterations
+  // but the last at once, when none of them would do anything (the page is mapped and, for
+  // dcbf, no line holds compiled code; dcbi in supervisor mode). The block's own code then runs
+  // the last one, with the usual exits. Iterations, CTR and downcount end the same as one at a
+  // time: n = min(CTR (0 = 2^32), ceil(downcount / cycles)) iterations, of which n - 1 here,
+  // all in the BAT page of the first.
+  template <typename Block>
+  void EmitBulkCacheLoop(const Block& block)
+  {
+    if (!c.page_mappings || block.num_instructions != 3)
+      return;
+    const PPCAnalyst::CodeBuffer& code = *block.code_buffer;
+    const UGeckoInstruction dcb = code[0].inst, addi = code[1].inst, bc = code[2].inst;
+    if (code[0].skip || code[1].skip || code[2].skip || dcb.OPCD != 31 ||
+        (dcb.SUBOP10 != 86 && dcb.SUBOP10 != 470 && dcb.SUBOP10 != 54))
+      return;
+    const u32 rp = addi.RD;
+    if (addi.OPCD != 14 || addi.RA != rp || addi.SIMM_16 != 32 || rp == 0 ||
+        (rp != dcb.RB && rp != dcb.RA) || dcb.RA == dcb.RB)
+      return;
+    if (bc.OPCD != 16 || bc.BO != 16 || bc.LK || bc.AA ||
+        FixedBranchTarget(code[2]) != block.start)
+      return;
+    u32 cycles = 0;
+    for (u32 i = 0; i < 3; i++)
+      cycles += code[i].opinfo->num_cycles;
+    if (cycles == 0)
+      return;
+    const bool dcbf = dcb.SUBOP10 == 86;
+    if (CountInstructions())
+      std::fprintf(stdout, "[jit] bulk cache loop at %08x\n", block.start);
+
+    f.Block();
+    // a = (rA|0) + rB, the first iteration's address.
+    LoadGprOrZero(dcb.RA);
+    LoadGpr(dcb.RB);
+    f.Emit(Op::I32Add);
+    f.LocalSet(a);
+    // b = min(CTR - 1 (as u32), (downcount - 1) / cycles, lines left in the page - 1)
+    f.LoadAbs32(&ppc.spr[SPR_CTR]);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    f.LocalSet(b);
+    const auto min_with = [&] {  // b = min_u(b, top of stack)
+      f.LocalTee(value);
+      f.LocalGet(b);
+      f.LocalGet(value);
+      f.LocalGet(b);
+      f.Emit(Op::I32LtU);
+      f.Emit(Op::Select);
+      f.LocalSet(b);
+    };
+    // A block of the region can be entered with downcount <= 0 (forward branches don't check
+    // it): then it runs once, as without this.
+    f.LoadAbs32(&ppc.downcount);
+    f.LocalTee(value);
+    f.I32Const(0);
+    f.Emit(Op::I32LeS);
+    f.BrIf(0);
+    f.LocalGet(value);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    f.I32Const(cycles);
+    f.Emit(Op::I32DivU);
+    min_with();
+    // Lines left in the page from the first one; with none past it, leave.
+    f.I32Const(PowerPC::BAT_PAGE_SIZE);
+    f.LocalGet(a);
+    f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+    f.Emit(Op::I32And);
+    f.Emit(Op::I32Sub);
+    f.I32Const(5);
+    f.Emit(Op::I32ShrU);
+    f.LocalTee(entry);
+    f.Emit(Op::I32Eqz);
+    f.BrIf(0);
+    f.LocalGet(entry);
+    f.I32Const(1);
+    f.Emit(Op::I32Sub);
+    min_with();
+    // Nothing to skip: leave.
+    f.LocalGet(b);
+    f.Emit(Op::I32Eqz);
+    f.BrIf(0);
+    if (dcb.SUBOP10 == 470)
+    {
+      UReg_MSR pr{};
+      pr.PR = 1;
+      f.LoadAbs32(&ppc.msr.Hex);
+      f.I32Const(pr.Hex);
+      f.Emit(Op::I32And);
+      f.BrIf(0);
+    }
+    if (!dcbf)
+    {
+      // dcbi, dcbst: the page is mapped.
+      f.LocalGet(a);
+      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+      f.Emit(Op::I32Eqz);
+      f.BrIf(0);
+    }
+    else
+    {
+      // dcbf: the physical address (as EmitInline's dcbf finds it) of the first line ...
+      f.LocalGet(a);
+      f.LocalSet(ea);
+      if (ppc.feature_flags & FEATURE_FLAG_MSR_IR)
+      {
+        f.LocalGet(a);
+        f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+        f.Emit(Op::I32ShrU);
+        f.I32Const(2);
+        f.Emit(Op::I32Shl);
+        f.Load(Op::I32Load, Ptr(c.mmu.GetIBATTable().data()), 2);
+        f.LocalTee(entry);
+        f.I32Const(PowerPC::BAT_MAPPED_BIT);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Eqz);
+        f.BrIf(0);
+        f.LocalGet(entry);
+        f.I32Const(~(PowerPC::BAT_PAGE_SIZE - 1));
+        f.Emit(Op::I32And);
+        f.LocalGet(a);
+        f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+        f.Emit(Op::I32And);
+        f.Emit(Op::I32Or);
+        f.LocalSet(ea);
+      }
+      // ... and no compiled code in the lines skipped: valid_block words (32 lines each) from
+      // ea >> 10 to (ea + 32 * (b - 1)) >> 10 are all zero.
+      f.LocalGet(ea);
+      f.LocalGet(b);
+      f.I32Const(1);
+      f.Emit(Op::I32Sub);
+      f.I32Const(5);
+      f.Emit(Op::I32Shl);
+      f.Emit(Op::I32Add);
+      f.I32Const(10);
+      f.Emit(Op::I32ShrU);
+      f.LocalSet(value);  // last word
+      f.LocalGet(ea);
+      f.I32Const(10);
+      f.Emit(Op::I32ShrU);
+      f.LocalSet(entry);  // word
+      f.Loop();
+      f.LocalGet(entry);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.jit->GetBlockCache()->GetBlockBitSet()), 2);
+      f.BrIf(1);
+      f.LocalGet(entry);
+      f.I32Const(1);
+      f.Emit(Op::I32Add);
+      f.LocalTee(entry);
+      f.LocalGet(value);
+      f.Emit(Op::I32LeU);
+      f.BrIf(0);
+      f.End();
+    }
+    // rP += 32 * b; CTR -= b; downcount -= cycles * b.
+    LoadGpr(rp);
+    f.LocalGet(b);
+    f.I32Const(5);
+    f.Emit(Op::I32Shl);
+    f.Emit(Op::I32Add);
+    f.LocalSet(value);
+    StoreGprFromLocal(rp, value);
+    f.StoreAbs32Begin();
+    f.LoadAbs32(&ppc.spr[SPR_CTR]);
+    f.LocalGet(b);
+    f.Emit(Op::I32Sub);
+    f.StoreAbs32End(&ppc.spr[SPR_CTR]);
+    f.StoreAbs32Begin();
+    f.LoadAbs32(&ppc.downcount);
+    f.LocalGet(b);
+    f.I32Const(cycles);
+    f.Emit(Op::I32Mul);
+    f.Emit(Op::I32Sub);
+    f.StoreAbs32End(&ppc.downcount);
+    f.End();
+  }
+
   // Out of cycles at a branch to `target` in this function: starts the next timeslice
   // (JitWasm::ContinueTimeslice) like the dispatcher would, and if this function can go on,
   // branches to the loop at `depth` (with the region index set to `region_block`, if given).
@@ -1535,18 +1727,72 @@ public:
       f.Emit(Op::I32Xor);
     }
     f.LocalSet(value);
-
-    // field = (field & ~mask) | (result << (3 - (bit & 3)))
-    const u32 shift = 3 - (inst.CRBD & 3);
-    PushCRField4(inst.CRBD >> 2);
-    f.I32Const(~(1u << shift));
-    f.Emit(Op::I32And);
-    f.LocalGet(value);
-    f.I32Const(static_cast<s32>(shift));
-    f.Emit(Op::I32Shl);
-    f.Emit(Op::I32Or);
-    SetCRField4(inst.CRBD >> 2);
+    SetCRBit(inst.CRBD, value);
     return true;
+  }
+
+  // Sets CR bit `bit` to the i32 local `in` (0 or 1) directly in the 64-bit form, like
+  // Jit64::SetCRFieldBit (no conversion to the 4-bit value and back through s_crTable).
+  void SetCRBit(u32 bit, u32 in)
+  {
+    const u32 field = bit >> 2;
+    PushCRField(field);
+    f.LocalSet(cr);
+    if ((bit & 3) != 1)
+    {
+      // GT is clear when the value is <= 0: a zero value gets bit 63, so that setting another
+      // bit doesn't make it positive.
+      f.LocalGet(cr);
+      f.LocalGet(cr);
+      f.Emit(Op::I64Eqz);
+      f.Emit(Op::I64ExtendI32U);
+      f.I64Const(63);
+      f.Emit(Op::I64Shl);
+      f.Emit(Op::I64Or);
+      f.LocalSet(cr);
+    }
+    const auto replace_bit = [&](u32 emu_bit, bool inverted) {
+      f.LocalGet(cr);
+      f.I64Const(static_cast<s64>(~(u64{1} << emu_bit)));
+      f.Emit(Op::I64And);
+      f.LocalGet(in);
+      if (inverted)
+      {
+        f.I32Const(1);
+        f.Emit(Op::I32Xor);
+      }
+      f.Emit(Op::I64ExtendI32U);
+      f.I64Const(emu_bit);
+      f.Emit(Op::I64Shl);
+      f.Emit(Op::I64Or);
+    };
+    switch (bit & 3)
+    {
+    case 0:  // LT: bit 62
+      replace_bit(PowerPC::CR_EMU_LT_BIT, false);
+      break;
+    case 1:  // GT: bit 63 = !in
+      replace_bit(63, true);
+      break;
+    case 2:  // EQ: low 32 bits = !in
+      f.LocalGet(cr);
+      f.I64Const(static_cast<s64>(0xFFFF'FFFF'0000'0000));
+      f.Emit(Op::I64And);
+      f.LocalGet(in);
+      f.I32Const(1);
+      f.Emit(Op::I32Xor);
+      f.Emit(Op::I64ExtendI32U);
+      f.Emit(Op::I64Or);
+      break;
+    case 3:  // SO: bit 59
+      replace_bit(PowerPC::CR_EMU_SO_BIT, false);
+      break;
+    }
+    // Nonzero, so that GT only depends on bit 63.
+    f.I64Const(s64{1} << 32);
+    f.Emit(Op::I64Or);
+    f.LocalSet(cr);
+    StoreCRField(field, cr);
   }
 
   // Pushes XER[SO] (0 or 1).
@@ -3273,11 +3519,9 @@ public:
       if (speculate)
       {
         f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
-        f.I32Const(type_shift);
-        f.Emit(Op::I32ShrU);
-        f.I32Const(0x3F07);
+        f.I32Const(static_cast<s32>(0x3F07u << type_shift));
         f.Emit(Op::I32And);
-        f.I32Const(gqr_now);
+        f.I32Const(static_cast<s32>(gqr_now << type_shift));
         f.Emit(Op::I32Eq);
         f.IfLikely();
         emit_inline();
@@ -3330,17 +3574,16 @@ public:
       f.Block();
     // HID2[LSQE], a type of 4 or more (the expected type and scale for InlineOnly), and no page
     // crossing.
+    // LSQE is HID2's top bit: HID2 < 0. The GQR is compared in place, without a shift.
     f.LoadAbs32(&ppc.spr[SPR_HID2]);
-    f.I32Const(31);
-    f.Emit(Op::I32ShrU);
+    f.I32Const(0);
+    f.Emit(Op::I32LtS);
     f.LoadAbs32(&ppc.spr[SPR_GQR0 + inst.I]);
     if (inline_only)
     {
-      f.I32Const(type_shift);
-      f.Emit(Op::I32ShrU);
-      f.I32Const(0x3F07);
+      f.I32Const(static_cast<s32>(0x3F07u << type_shift));
       f.Emit(Op::I32And);
-      f.I32Const(gqr_now);
+      f.I32Const(static_cast<s32>(gqr_now << type_shift));
       f.Emit(Op::I32Eq);
     }
     else
@@ -3478,8 +3721,8 @@ public:
   void PushFloatQuantization(u32 gqr, u32 type_shift)
   {
     f.LoadAbs32(&ppc.spr[SPR_HID2]);
-    f.I32Const(31);
-    f.Emit(Op::I32ShrU);
+    f.I32Const(0);
+    f.Emit(Op::I32LtS);
     f.LoadAbs32(&ppc.spr[SPR_GQR0 + gqr]);
     f.I32Const(7 << type_shift);
     f.Emit(Op::I32And);
@@ -5594,6 +5837,8 @@ public:
       {
         f.Loop();
         self_loop_depth = f.Depth();
+        if (UseBulkLoops())
+          EmitBulkCacheLoop(block);
       }
       CompileBlock(*block.code_buffer, block.num_instructions, block.broken, block.start,
                    block.next_pc, index_base, should_check_fp_exceptions);

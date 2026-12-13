@@ -105,10 +105,10 @@ roughly by expected value (estimates from reading code, not measured):
   - Compile-time FPSCR[NI] as a feature flag (FEATURE_FLAG_FPSCR_NI set only for JitWasm,
     updated in RoundingModeUpdated/RecalculateAllFeatureFlags; mtfs* leave the block when the
     flags change): with NI clear, plain arithmetic, frsp and ps_sum drop their tiny checks (a
-    runtime check of NI was 7% slower; check first that MKW runs with NI clear).
+    runtime check of NI was 7% slower). Not for MKW: it runs with NI set (FPSCR a6304004).
   - The link test at each exit, sharing only the outcome (three exit tails: link slot, dynamic,
     exception) instead of five exit locals as phis and run-time tests of them.
-  - Bulk dcbf/dcbi/dcbst and byte/word copy self-loops (one range check, then the whole loop).
+  - Bulk byte/word copy self-loops (lbzu/stbu/bdnz), like the bulk cache loops (done).
   - CTR and downcount in locals inside self-loops.
   - Returns that stay in the function when the return address is a block of the region.
   - Regions with several entries (thunks), for memory and compiles; don't follow calls into
