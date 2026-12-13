@@ -54,6 +54,7 @@ CMakeUserPresets.json
 __pycache__/
 
 # local test-harness artifacts (sandbox rewrites / run logs)
+/Tools/web/test.local.env
 /.ssh/
 /Python/
 /ab3_ctrl.log

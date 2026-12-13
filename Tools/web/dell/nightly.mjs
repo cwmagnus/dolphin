@@ -1,0 +1,195 @@
+// Nightly correctness run on the test machine, on whatever builds are deployed there
+// (Tools/web/web-deploy.sh): the selftest on every CPU core, the JIT verifier, and the FIFO logs
+// on test pages 2 and 3 compared with the software renderer and with the previous night.
+// Writes nightly/YYYY-MM-DD.txt (and nightly/latest.txt) under the web folder.
+//
+//   node nightly.mjs [--web C:\dev\web] [--skip selftest,verify,fifo] [--verify-seconds N]
+//                    [--fifo-limit N]
+//
+// Run by the scheduled task DolphinNightly (in the signed-in session: the pages need a desktop).
+// Expects: the Node build in --node-build, the selftest DOLs, selftest_expected.txt, the game and
+// save states in --tests, FIFO logs in WEB\library, the software renderer's frames in
+// WEB\nightly\sw (web-fifo.sh --backend SW makes them; copy build/wasm-tests/fifo/sw there).
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+
+const opt = (name, value) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i >= 0 ? process.argv[i + 1] : value;
+};
+const WEB = opt('web', 'C:\\dev\\web');
+const NODE_BUILD = opt('node-build', 'C:\\dev\\dolphin\\build\\wasm-node-release\\Binaries');
+const TESTS = opt('tests', 'C:\\dev\\dolphin\\wasm-tests');
+const SKIP = new Set((opt('skip', '') || '').split(',').filter(Boolean));
+const VERIFY_SECONDS = Number(opt('verify-seconds', 1800));
+const NIGHTLY = path.join(WEB, 'nightly');
+const date = new Date().toISOString().slice(0, 10);
+const RUN = path.join(NIGHTLY, date);
+fs.mkdirSync(RUN, { recursive: true });
+
+const report = [];
+const say = (line) => { report.push(line); console.log(line); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Runs the Node build with a time limit; resolves to { code, out, err } (code null on timeout).
+function runNode(args, env, seconds) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ['dolphin-emu-nogui.js', ...args],
+                        { cwd: NODE_BUILD, env: { ...process.env, DOLPHIN_HOST_DIR: TESTS, ...env } });
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), seconds * 1000);
+    child.on('exit', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+  });
+}
+const emu = (image, extra = []) =>
+  ['-p', 'headless', '-v', 'Null', '-e', image, '-C', 'Dolphin.Core.EmulationSpeed=0', ...extra];
+
+async function selftest() {
+  const expected = new Map();
+  for (const line of fs.readFileSync(path.join(TESTS, 'selftest_expected.txt'), 'utf8').split('\n')) {
+    const m = /seed=(\d+) core=(\d+) checksum ([0-9a-f]+)/.exec(line);
+    if (m) expected.set(`${m[1]}/${m[2]}`, m[3]);
+  }
+  // Cores: 0 Interpreter, 5 Cached Interpreter, 6 JitWasm (plus its variants).
+  const variants = [
+    ['interp', 0, {}], ['ci', 5, {}], ['jit', 6, { DOLPHIN_JITWASM_TIER_UP: '0' }],
+    ['noreg', 6, { DOLPHIN_JITWASM_TIER_UP: '0', DOLPHIN_JITWASM_NO_REGIONS: '1' }],
+    ['respec', 6, { DOLPHIN_JITWASM_TIER_UP: '0', DOLPHIN_JITWASM_RESPECULATE_MISSES: '1' }],
+    ['tier', 6, { DOLPHIN_JITWASM_TIER_UP: '3' }],
+    ['verify', 6, { DOLPHIN_JITWASM_TIER_UP: '0', DOLPHIN_JITWASM_VERIFY: '1' }],
+  ];
+  let runs = 0, bad = 0;
+  for (let seed = 1; seed <= 8; seed++) {
+    const jobs = variants.map(([name, core, env]) =>
+      runNode(emu(`/host/selftest_${seed}.dol`, ['-C', `Dolphin.Core.CPUCore=${core}`]), env, 20)
+        .then((r) => ({ name, core, r })));
+    for (const { name, core, r } of await Promise.all(jobs)) {
+      runs++;
+      const got = /checksum ([0-9a-f]+)/.exec(r.out)?.[1];
+      const want = expected.get(`${seed}/${core}`);
+      const difference = /\[verify\] DIFFERENCE/.test(r.err);
+      if (got !== want || difference) {
+        bad++;
+        say(`  selftest ${seed} ${name}: checksum ${got ?? 'none'}, expected ${want}` +
+            (difference ? ', verifier found a difference' : ''));
+      }
+    }
+  }
+  say(`selftest: ${runs} runs, ${bad ? `${bad} FAILED` : 'all checksums match'}`);
+}
+
+async function verify() {
+  const r = await runNode(emu('/host/mkwii-usa.rvz', ['-s', '/host/mkw_race.sav', '-C', 'Dolphin.Core.CPUCore=6']),
+                          { DOLPHIN_JITWASM_VERIFY: '1', DOLPHIN_INPUT_SCRIPT: '3000:X:30000000' },
+                          VERIFY_SECONDS);
+  fs.writeFileSync(path.join(RUN, 'verify.txt'), r.out + '\n' + r.err);
+  const summary = r.out.split('\n').filter((l) => l.startsWith('[verify]')).pop() ?? '(no summary)';
+  say(`verifier, race state, ${VERIFY_SECONDS} s: ${summary.replace('[verify] ', '')}`);
+  const i = r.err.indexOf('[verify] DIFFERENCE');
+  if (i >= 0) say(r.err.slice(i, i + 3000));
+}
+
+// Remote control of a test page through its development server on this machine.
+const PAGES = { 2: { port: 8090, channel: 'two', site: 'site2', task: 'DolphinWeb2' },
+                3: { port: 8092, channel: 'three', site: 'site3', task: 'DolphinWeb3' } };
+function request(port, method, url, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: url,
+                               headers: { 'X-Dolphin-Control': '1', 'Content-Type': 'application/json' } },
+                             (res) => { let d = ''; res.on('data', (c) => { d += c; });
+                                        res.on('end', () => resolve({ status: res.statusCode, body: d })); });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+async function control(page, op, args = {}, seconds = 30) {
+  const p = PAGES[page];
+  const posted = await request(p.port, 'POST', '/control', JSON.stringify({ op, args, channel: p.channel }));
+  const id = posted.body.replace(/[^0-9]/g, '');
+  for (let i = 0; i < seconds * 4; i++) {
+    const r = await request(p.port, 'GET', `/control/result?id=${id}`);
+    if (r.status === 200) return JSON.parse(r.body);
+    await sleep(250);
+  }
+  throw new Error(`page ${page}: timeout waiting for ${op}`);
+}
+
+async function fifo() {
+  const SW = path.join(NIGHTLY, 'sw');
+  const frames = path.join(RUN, 'fifo');
+  fs.mkdirSync(frames, { recursive: true });
+  let logs = fs.readdirSync(path.join(WEB, 'library')).filter((f) => f.endsWith('.dff')).sort();
+  const limit = Number(opt('fifo-limit', 0));  // for testing this script
+  if (limit) logs = logs.slice(0, limit);
+  const settings = ['Dolphin.Movie.DumpFrames=True', 'Graphics.Settings.DumpFramesAsImages=True',
+    'Dolphin.Movie.DumpFramesSilent=True', 'Dolphin.FifoPlayer.LoopReplay=False',
+    'Graphics.Settings.ShaderCompilationMode=0', 'Graphics.Hacks.EFBScaledCopy=False',
+    'Graphics.Hacks.EFBEmulateFormatChanges=True', 'Graphics.Hacks.ImmediateXFBEnable=True']
+    .map((c) => `&config=${c}`).join('');
+  const failed = [];
+  const work = async (page, list) => {
+    const p = PAGES[page];
+    for (const dff of list) {
+      const name = dff.replace(/\.dff$/, '');
+      try {
+        spawnSync('schtasks', ['/Run', '/TN', p.task]);
+        await sleep(8000);
+        await control(page, 'reload', { query: `remote=${p.channel}${settings}` }, 20);
+        await sleep(5000);
+        await control(page, 'uploadDumps', { prefix: 'stale' }, 60);
+        await control(page, 'importGame', { name: dff }, 120);
+        await control(page, 'boot', { game: dff, threading: 'single', backend: 'OGL' }, 60);
+        for (let t = 0; t < 400; t += 2) {
+          if (!(await control(page, 'status', {}, 10)).value.running) break;
+          await sleep(2000);
+        }
+        await control(page, 'uploadDumps', { prefix: `${name}-OGL` }, 300);
+        const captures = path.join(WEB, p.site, 'captures');
+        const mine = fs.readdirSync(captures).filter((f) => f.startsWith(`${name}-OGL-framedump_`));
+        if (!mine.length) failed.push(name);
+        for (const f of mine) fs.copyFileSync(path.join(captures, f), path.join(frames, f));
+      } catch (e) {
+        failed.push(`${name} (${e.message})`);
+      }
+    }
+  };
+  await Promise.all([work(2, logs.filter((_, i) => i % 2 === 0)), work(3, logs.filter((_, i) => i % 2 === 1))]);
+  // The references of the logs that ran.
+  const ran = new Set(fs.readdirSync(frames).map((f) => f.replace(/-OGL-framedump_.*/, '')));
+  for (const f of fs.readdirSync(SW)) {
+    if (ran.has(f.replace(/-SW-framedump_.*/, ''))) fs.copyFileSync(path.join(SW, f), path.join(frames, f));
+  }
+  const table = spawnSync(process.execPath, [path.join(WEB, 'fifo_compare.mjs'), '--dir', frames,
+                                             path.join(RUN, 'fifo-worst')], { encoding: 'utf8' }).stdout;
+  fs.writeFileSync(path.join(RUN, 'fifo-table.txt'), table);
+  say(`FIFO logs: ${logs.length}, ${failed.length ? `no frames from ${failed.join(', ')}` : 'all produced frames'}`);
+  // Against the previous night.
+  const earlier = fs.readdirSync(NIGHTLY).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d < date).sort().pop();
+  const load = (file) => new Map([...fs.readFileSync(file, 'utf8').matchAll(/([\d.]+)%\s+mean\s+[\d.]+\s+frame \S+\s+(\S+)/g)]
+    .map((m) => [m[2], Number(m[1])]));
+  const previous = earlier && path.join(NIGHTLY, earlier, 'fifo-table.txt');
+  if (previous && fs.existsSync(previous)) {
+    const a = load(previous), b = load(path.join(RUN, 'fifo-table.txt'));
+    const changed = [...a].filter(([k, v]) => b.has(k) && Math.abs(b.get(k) - v) >= 0.2);
+    say(`  against ${earlier}: ${changed.length ? '' : 'no log changed by 0.2% or more'}`);
+    for (const [k, v] of changed) say(`    ${k}: ${v.toFixed(2)}% -> ${b.get(k).toFixed(2)}%`);
+  }
+}
+
+say(`nightly ${date}`);
+for (const [name, step] of [['selftest', selftest], ['verify', verify], ['fifo', fifo]]) {
+  if (SKIP.has(name)) continue;
+  try {
+    await step();
+  } catch (e) {
+    say(`${name}: ERROR ${e.stack}`);
+  }
+}
+const text = report.join('\n') + '\n';
+fs.writeFileSync(path.join(NIGHTLY, `${date}.txt`), text);
+fs.writeFileSync(path.join(NIGHTLY, 'latest.txt'), text);
