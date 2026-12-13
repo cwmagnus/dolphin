@@ -36,8 +36,18 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
 
   // If framebuffer fetch is available, we can emulate logic ops in the fragment shader
   // and don't need the below blend approximation
-  if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
-      !g_backend_info.bSupportsFramebufferFetch)
+  if (UsesFramebufferCopyForLogicOp(in))
+  {
+    // Like the framebuffer fetch path below: the shader does the logic op and writes the result.
+    ps->logic_op_enable = true;
+    ps->logic_op_mode = static_cast<u32>(blend.logic_mode.Value());
+    ps->no_dual_src = true;
+    blend.logic_op_enable = false;
+    blend.blend_enable = false;
+    blend.use_dual_src = false;
+  }
+  else if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
+           !g_backend_info.bSupportsFramebufferFetch)
   {
     if (!blend.LogicOpApproximationIsExact())
       WARN_LOG_FMT(VIDEO,
@@ -145,6 +155,17 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
   }
 
   return out;
+}
+
+bool UsesFramebufferCopyForLogicOp(const GXPipelineUid& in)
+{
+#ifdef __EMSCRIPTEN__
+  BlendingState blend = in.blending_state;
+  return blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
+         !g_backend_info.bSupportsFramebufferFetch && !blend.LogicOpApproximationIsExact();
+#else
+  return false;
+#endif
 }
 
 std::size_t PipelineToHash(const GXPipelineUid& in)

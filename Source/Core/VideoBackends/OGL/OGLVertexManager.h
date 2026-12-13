@@ -49,6 +49,9 @@ protected:
                     u32* out_base_index) override;
   void BindCommittedBuffer(u32 vertex_stride) override;
   void UploadUniforms() override;
+#ifdef __EMSCRIPTEN__
+  void CopyFramebufferForFetch() override;
+#endif
 
 private:
 #ifdef __EMSCRIPTEN__
@@ -60,6 +63,11 @@ private:
   u32 m_expand_texture_rows = 0;
   // Palettes for palette conversion (UploadTexelBuffer): an R16UI texture on unit 12.
   GLuint m_palette_texture = 0;
+  // Copy of the framebuffer's colour for logic ops in the pixel shader (CopyFramebufferForFetch):
+  // an RGBA8 texture on unit 13.
+  GLuint m_fb_copy_texture = 0;
+  u32 m_fb_copy_width = 0;
+  u32 m_fb_copy_height = 0;
 #endif
   std::unique_ptr<StreamBuffer> m_vertex_buffer;
   std::unique_ptr<StreamBuffer> m_index_buffer;

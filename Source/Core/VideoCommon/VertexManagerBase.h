@@ -186,6 +186,8 @@ public:
     const AbstractPipeline* pipeline = nullptr;
     // Depth-only pass drawn after `pipeline`, see m_current_zcomploc_depth_object.
     const AbstractPipeline* depth_pass_pipeline = nullptr;
+    // The pixel shader reads the framebuffer from a copy (VideoCommon::UsesFramebufferCopyForLogicOp).
+    bool framebuffer_copy = false;
     AbstractFramebuffer* frame_buffer = nullptr;
     u32 base_index = 0;
     u32 base_vertex = 0;
@@ -220,6 +222,9 @@ protected:
 
   // Issues the draw call for the current batch in the backend.
   virtual void DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_vertex);
+  // Copies the current framebuffer's colour for pixel shaders that read it, where the backend has no
+  // framebuffer fetch (VideoCommon::UsesFramebufferCopyForLogicOp).
+  virtual void CopyFramebufferForFetch() {}
 
   u32 GetRemainingSize() const;
   u32 GetRemainingIndices(OpcodeDecoder::Primitive primitive) const;
@@ -247,6 +252,8 @@ protected:
   // test passes, then this depth-only pass writes depth for the fragments the alpha test rejected,
   // which the hardware writes too, as it tests and writes depth before alpha testing.
   const AbstractPipeline* m_current_zcomploc_depth_object = nullptr;
+  // m_current_pipeline_object reads the framebuffer from a copy.
+  bool m_current_pipeline_framebuffer_copy = false;
   PrimitiveType m_current_primitive_type = PrimitiveType::Points;
   bool m_pipeline_config_changed = true;
   bool m_rasterization_state_changed = true;

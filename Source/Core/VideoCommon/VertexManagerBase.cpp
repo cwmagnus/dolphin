@@ -33,6 +33,7 @@
 #include "VideoCommon/NativeVertexFormat.h"
 #include "VideoCommon/OpcodeDecoding.h"
 #include "VideoCommon/PerfQueryBase.h"
+#include "VideoCommon/PipelineUtils.h"
 #include "VideoCommon/PixelShaderGen.h"
 #include "VideoCommon/PixelShaderManager.h"
 #include "VideoCommon/Statistics.h"
@@ -898,7 +899,11 @@ void VertexManagerBase::UpdatePipelineObject()
 
   m_current_pipeline_object = nullptr;
   m_current_zcomploc_depth_object = nullptr;
+  m_current_pipeline_framebuffer_copy = false;
   m_pipeline_config_changed = false;
+
+  // Specialized pipelines (not ubershaders) may read the framebuffer from a copy.
+  const bool framebuffer_copy = VideoCommon::UsesFramebufferCopyForLogicOp(m_current_pipeline_config);
 
   const auto zcomploc = g_ActiveConfig.iShaderCompilationMode !=
                                 ShaderCompilationMode::SynchronousUberShaders ?
@@ -919,6 +924,7 @@ void VertexManagerBase::UpdatePipelineObject()
     {
       m_current_pipeline_object = g_shader_cache->GetPipelineForUid(m_current_pipeline_config);
     }
+    m_current_pipeline_framebuffer_copy = framebuffer_copy;
   }
   break;
 
@@ -943,6 +949,7 @@ void VertexManagerBase::UpdatePipelineObject()
       {
         m_current_pipeline_object = *color;
         m_current_zcomploc_depth_object = *depth;
+        m_current_pipeline_framebuffer_copy = framebuffer_copy;
         return;
       }
     }
@@ -950,6 +957,7 @@ void VertexManagerBase::UpdatePipelineObject()
     {
       // Specialized shaders are ready, prefer these.
       m_current_pipeline_object = *res;
+      m_current_pipeline_framebuffer_copy = framebuffer_copy;
       return;
     }
 
@@ -1108,7 +1116,10 @@ void VertexManagerBase::ProcessEmulatedMesh(
   SubmittedDrawCallData draw_call_data;
   draw_call_data.pipeline = pipeline;
   if (pipeline == m_current_pipeline_object)
+  {
     draw_call_data.depth_pass_pipeline = m_current_zcomploc_depth_object;
+    draw_call_data.framebuffer_copy = m_current_pipeline_framebuffer_copy;
+  }
   draw_call_data.frame_buffer = g_gfx->GetCurrentFramebuffer();
   draw_call_data.base_index = base_index;
   draw_call_data.base_vertex = base_vertex;
@@ -1147,6 +1158,9 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
     // (The shader adds this after shifting right on D3D, so no need to do this)
     base_vertex <<= 2;
   }
+
+  if (draw_call_data.framebuffer_copy)
+    CopyFramebufferForFetch();
 
   if (PerfQueryBase::ShouldEmulate())
     g_perf_query->EnableQuery(bpmem.zcontrol.early_ztest ? PQG_ZCOMP_ZCOMPLOC : PQG_ZCOMP);

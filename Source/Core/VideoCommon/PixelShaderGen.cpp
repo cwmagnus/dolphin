@@ -842,6 +842,12 @@ ShaderCode GeneratePixelShaderCode(APIType api_type, const ShaderHostConfig& hos
     if (use_framebuffer_fetch)
     {
       out.Write("FRAGMENT_OUTPUT_LOCATION(0) FRAGMENT_INOUT vec4 real_ocol0;\n");
+#ifdef __EMSCRIPTEN__
+      // No framebuffer fetch in WebGL: FB_FETCH_VALUE reads a copy of the EFB made before the
+      // draw (see VideoCommon::UsesFramebufferCopyForLogicOp).
+      if (!host_config.backend_shader_framebuffer_fetch)
+        out.Write("uniform highp sampler2D dolphin_fb_copy;\n");
+#endif
     }
     else
     {

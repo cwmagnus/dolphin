@@ -11,6 +11,12 @@ namespace VideoCommon
 {
 GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in);
 
+// Whether a specialized pipeline does its logic op in the pixel shader, reading the framebuffer from
+// a copy the backend makes before the draw (VertexManagerBase::CopyFramebufferForFetch). WebGL has
+// neither logic ops nor framebuffer fetch, and the blending approximations of most logic ops are
+// far from the bitwise result.
+bool UsesFramebufferCopyForLogicOp(const GXPipelineUid& in);
+
 // Returns a hash of the pipeline, hashing the
 // vertex declarations instead of the native vertex format
 // object

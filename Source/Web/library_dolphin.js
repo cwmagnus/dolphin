@@ -173,6 +173,9 @@ addToLibrary({
     // Palettes for EFB copies used as paletted textures (OGL::VertexManager::UploadTexelBuffer).
     const palette = GLctx.getUniformLocation(p, 'dolphin_palette_texture');
     if (palette) GLctx.uniform1i(palette, 12);
+    // Copy of the EFB for logic ops in the shader (OGL::VertexManager::CopyFramebufferForFetch).
+    const fb = GLctx.getUniformLocation(p, 'dolphin_fb_copy');
+    if (fb) GLctx.uniform1i(fb, 13);
   },
 
   dolphin_webgl_destroy_canvas__deps: ['$GL'],

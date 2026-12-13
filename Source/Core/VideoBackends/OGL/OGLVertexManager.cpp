@@ -14,6 +14,7 @@
 
 #include "VideoBackends/OGL/OGLGfx.h"
 #include "VideoBackends/OGL/OGLStreamBuffer.h"
+#include "VideoBackends/OGL/OGLTexture.h"
 #include "VideoBackends/OGL/ProgramShaderCache.h"
 
 #include "VideoCommon/IndexGenerator.h"
@@ -40,6 +41,8 @@ VertexManager::~VertexManager()
 #ifdef __EMSCRIPTEN__
   if (m_palette_texture)
     glDeleteTextures(1, &m_palette_texture);
+  if (m_fb_copy_texture)
+    glDeleteTextures(1, &m_fb_copy_texture);
   if (m_expand_texture)
     glDeleteTextures(1, &m_expand_texture);
   if (false)
@@ -113,6 +116,36 @@ void VertexManager::UploadUtilityUniforms(const void* uniforms, u32 uniforms_siz
   InvalidateConstants();
   ProgramShaderCache::UploadConstants(uniforms, uniforms_size);
 }
+
+#ifdef __EMSCRIPTEN__
+void VertexManager::CopyFramebufferForFetch()
+{
+  const auto* framebuffer = static_cast<const OGLFramebuffer*>(g_gfx->GetCurrentFramebuffer());
+  const u32 width = framebuffer->GetWidth();
+  const u32 height = framebuffer->GetHeight();
+  glActiveTexture(GL_TEXTURE13);
+  if (!m_fb_copy_texture || m_fb_copy_width != width || m_fb_copy_height != height)
+  {
+    if (m_fb_copy_texture)
+      glDeleteTextures(1, &m_fb_copy_texture);
+    glGenTextures(1, &m_fb_copy_texture);
+    glBindTexture(GL_TEXTURE_2D, m_fb_copy_texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    m_fb_copy_width = width;
+    m_fb_copy_height = height;
+  }
+  else
+  {
+    glBindTexture(GL_TEXTURE_2D, m_fb_copy_texture);
+  }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer->GetFBO());
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+  GetOGLGfx()->RestoreFramebufferBinding();
+  glActiveTexture(GL_MUTABLE_TEXTURE_INDEX);
+}
+#endif
 
 bool VertexManager::UploadTexelBuffer(const void* data, u32 data_size, TexelBufferFormat format,
                                       u32* out_offset)

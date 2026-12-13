@@ -1010,7 +1010,14 @@ void ProgramShaderCache::CreateHeader()
                                "#define FRAGMENT_INOUT out";
     break;
   case EsFbFetchType::FbFetchNone:
+#ifdef __EMSCRIPTEN__
+    // Logic ops read a copy of the EFB instead (VertexManager::CopyFramebufferForFetch).
+    framebuffer_fetch_string =
+        "#define FB_FETCH_VALUE texelFetch(dolphin_fb_copy, ivec2(gl_FragCoord.xy), 0)\n"
+        "#define FRAGMENT_INOUT out";
+#else
     framebuffer_fetch_string = "";
+#endif
     break;
   }
 
