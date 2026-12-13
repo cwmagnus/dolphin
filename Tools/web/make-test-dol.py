@@ -828,6 +828,32 @@ def selftest_program(seed, count):
     a.bdnz(f"cache{unique}")
     fold(10)
 
+    # Byte copy loops (lbzu r12,1(r10); stbu r12,1(r11); addic. r9,r9,-1; bne), which the
+    # WebAssembly JIT also runs at once where it can: (source, destination, count) in the buffer,
+    # with destination = source + 1 (each byte copied again: one at a time only), destination
+    # below an overlapping source, a source across a BAT page, and one longer than a timeslice.
+    copies = [(0x1000, 0x2000, 1), (0x1000, 0x2000, 2), (0x1003, 0x2101, 37), (0x1000, 0x1001, 50),
+              (0x1100, 0x10F0, 64), (0x1FFE0, 0x3000, 100), (0x4000, 0x8000, 30000)]
+    for src, dst, count in copies:
+        unique = len(a.words)
+        a.load32(10, SELFTEST_BUFFER_ADDR + src - 1)
+        a.load32(11, SELFTEST_BUFFER_ADDR + dst - 1)
+        a.load32(9, count)
+        a.label(f"copy{unique}")
+        a.words.append((35 << 26) | (12 << 21) | (10 << 16) | 1)  # lbzu r12, 1(r10)
+        a.words.append((39 << 26) | (12 << 21) | (11 << 16) | 1)  # stbu r12, 1(r11)
+        a.words.append((13 << 26) | (9 << 21) | (9 << 16) | 0xFFFF)  # addic. r9, r9, -1
+        a.fixups.append((len(a.words), f"copy{unique}", "bc"))
+        a.words.append((16 << 26) | (4 << 21) | (2 << 16))  # bne cr0
+        for r in (9, 10, 11, 12):
+            fold(r)
+        fold_cr()
+        fold_spr(1)  # XER (CA)
+        a.load32(24, SELFTEST_BUFFER_ADDR + (dst & ~3))
+        for off in sorted({0, (count // 2) & ~3, max(count - 4, 0) & ~3}):
+            a.lwz(23, off, 24)
+            fold(23)
+
     # Dump registers and special registers, then flag completion.
     for r in range(32):
         a.stw(r, r * 4, 29)
