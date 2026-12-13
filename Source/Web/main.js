@@ -32,11 +32,27 @@ let emulatedTime = null;
 // ---- Logging --------------------------------------------------------------------------------
 
 const MAX_LOG_LINES = 400;
-function log(text, isError = false) {
+// Dolphin writes every log line to stderr, as "12:34:567 File.cpp:89 N[TYPE]: text", so the stream
+// says nothing about severity: the level letter does (Notice, Error, Warning, Info, Debug). Other
+// stderr lines (Emscripten's, the WebGL setup's) count as errors only when they read like one.
+function logLineClass(text, source) {
+  if (source === 'error') return 'err';
+  const level = /^\d+:\d+:\d+ \S+ ([NEWID])\[/.exec(text)?.[1];
+  if (level === 'E') return 'err';
+  if (level === 'W') return 'warn';
+  if (level) return '';
+  if (source === 'stderr' && /fail|error|abort|exception|cannot|could not|invalid|lost/i.test(text))
+    return 'err';
+  return '';
+}
+
+// `source` is 'error' for the page's own error messages, 'stderr' for the program's stderr.
+function log(text, source = '') {
   const line = document.createElement('div');
   // Dolphin's console logger may add ANSI color codes.
   line.textContent = text.replace(/\x1b\[[0-9;]*m/g, '');
-  if (isError) line.className = 'err';
+  const cls = logLineClass(line.textContent, source === true ? 'error' : source);
+  if (cls) line.className = cls;
   ui.log.append(line);
   while (ui.log.childElementCount > MAX_LOG_LINES) ui.log.firstElementChild.remove();
   ui.log.scrollTop = ui.log.scrollHeight;
@@ -381,7 +397,7 @@ var Module = {
     }
   }],
   print: (text) => log(text),
-  printErr: (text) => log(text, true),
+  printErr: (text) => log(text, 'stderr'),
   setStatus: (text) => { if (text) setStatus(text); },
   dolphinStopped: onStopped,
   onAbort: (what) => {
