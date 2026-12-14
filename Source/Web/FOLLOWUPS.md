@@ -572,3 +572,7 @@ entry it looks the page up). The race: 179.4% against 177.8% with $DOLPHIN_JITWA
 (three pairs). The Simpsons Game in single core: 175 - 183% against 175 - 178% (two runs each);
 a first version that took the slow path without an entry was 6% slower there, so that game's
 hot data is in an edge page. Not done yet for indexed, floating-point and lmw/stmw accesses.
+Extended to floating-point, psq and lmw/stmw accesses with a displacement (the reuse entry
+loaded before their checks): correct (selftest, timelines), but the race is the same (179.7%
+against 179.6%, three pairs), so it was left out. Those accesses spend more on their other
+checks, and a pair of accesses gains nothing: only runs of three or more do.
