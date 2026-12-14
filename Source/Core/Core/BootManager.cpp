@@ -17,11 +17,15 @@
 
 #include "Core/BootManager.h"
 
+#include <cstdlib>
+#include <string>
+
 #include <fmt/format.h>
 
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/Logging/Log.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/Boot/Boot.h"
@@ -95,6 +99,28 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
   {
     if (command_line->Exists(Config::MAIN_CPU_THREAD.GetLocation()))
       Config::SetCurrent(Config::MAIN_CPU_THREAD, command_line->Get(Config::MAIN_CPU_THREAD));
+  }
+
+  // A game whose settings ask for single core, with no choice made on the page, runs in
+  // deterministic dual core instead: the CPU thread reads the FIFO itself, so the timing between
+  // CPU and GPU is that of single core, and only the drawing happens on the GPU thread. Played in
+  // Wii Sports (half faster than single core) and The Simpsons Game (an eighth faster, and plain
+  // dual core draws nothing there). DOLPHIN_WEB_NO_SINGLE_CORE_TIMING_DEFAULT=1 keeps single core.
+  {
+    const std::shared_ptr<Config::Layer> command_line =
+        Config::GetLayer(Config::LayerType::CommandLine);
+    const bool chosen = command_line &&
+                        (command_line->Exists(Config::MAIN_CPU_THREAD.GetLocation()) ||
+                         command_line->Exists(Config::MAIN_GPU_DETERMINISM_MODE.GetLocation()));
+    const char* const keep = std::getenv("DOLPHIN_WEB_NO_SINGLE_CORE_TIMING_DEFAULT");
+    if (!chosen && !(keep && keep[0] == '1') && !Config::Get(Config::MAIN_CPU_THREAD) &&
+        Config::GetBase(Config::MAIN_CPU_THREAD))
+    {
+      Config::SetCurrent(Config::MAIN_CPU_THREAD, true);
+      Config::SetCurrent(Config::MAIN_GPU_DETERMINISM_MODE, std::string("fake-completion"));
+      NOTICE_LOG_FMT(BOOT, "This game's settings ask for single core: using dual core with "
+                           "single-core timing");
+    }
   }
 #endif
 

@@ -285,9 +285,9 @@ function boot(state = null) {
     // "deterministic" is Dolphin's deterministic dual core (GPUDeterminismMode fake-completion):
     // the CPU thread reads the FIFO itself and only hands the drawing to the GPU thread, so the
     // timing between the two is that of single core. Meant for the games whose settings ask for
-    // single core: a fifth to a half faster than that at the title screens of four of them. Not
-    // the default for them: not tried in their gameplay, and Mario Kart Wii is 4% slower with it
-    // than with plain dual core.
+    // single core, and their default (BootManager::BootCore picks it when no choice is made here):
+    // an eighth to a half faster than single core in the gameplay of two of them. Not the default
+    // for other games: Mario Kart Wii is 4% slower with it than with plain dual core.
     ...{
       dual: ['--config', 'Dolphin.Core.CPUThread=True'],
       deterministic: ['--config', 'Dolphin.Core.CPUThread=True',

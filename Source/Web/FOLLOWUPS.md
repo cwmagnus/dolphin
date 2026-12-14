@@ -548,10 +548,14 @@ against real time from 25 s to 55 s (Wii Sports 20 s to 45 s), one run each:
 
 All render the same picture in the three modes and log no errors. It is faster than plain dual
 core at these screens because the CPU thread doesn't wait for the GPU thread's finish events.
-The page has it as a threading choice ("Dual core, single-core timing"); no game's default
-changed. Before it can be the default for the forced games: play them with it (needs the Wii
-Remote's pointer and buttons, see 7), above all those whose INI says what dual core breaks
-(Red Steel 2 hangs on New Game; 14 INIs say "FIFO error"), and the GameCube ones (Pokemon XD).
+The page has it as a threading choice ("Dual core, single-core timing"), and since 2026-12-14 it
+is what "Game default" means for the games whose settings ask for single core
+(BootManager::BootCore; `DOLPHIN_WEB_NO_SINGLE_CORE_TIMING_DEFAULT=1` keeps single core, and so
+does choosing "Single core" on the page). With the default: Wii Sports tennis 266% (single core
+175%), The Simpsons Game 166% (143%), Mario Kart Wii unchanged (178%, not a forced game).
+Still to play with it: the games whose INI says what dual core breaks (Red Steel 2 hangs on New
+Game; 14 INIs say "FIFO error"), and the GameCube ones (Pokemon XD). Only two of the 98 forced
+games have been played.
 
 Played with it (2026-12-14, Chrome on the test machine, uncapped from a state saved in play, two
 runs each; single core / single-core timing / plain dual core):
