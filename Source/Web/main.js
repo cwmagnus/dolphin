@@ -274,10 +274,17 @@ function boot(state = null) {
     '--video_backend', ui.backend.value,
     // CPUThread = dual core: GPU emulation on its own thread, which also owns the WebGL context. This
     // overrides the game's default settings on web (see BootManager::BootCore). The two threads can
-    // desync ("Unknown Opcode"): seen in Pokemon XD, also with SyncGPU. GPUDeterminismMode's
-    // fake-completion would avoid that, but draws nothing in web builds so far.
+    // desync ("Unknown Opcode"): seen in Pokemon XD, also with SyncGPU.
+    // "deterministic" is Dolphin's deterministic dual core (GPUDeterminismMode fake-completion):
+    // the CPU thread reads the FIFO itself and only hands the drawing to the GPU thread, so the
+    // timing between the two is that of single core. Meant for the games whose settings ask for
+    // single core: a fifth to a half faster than that at the title screens of four of them. Not
+    // the default for them: not tried in their gameplay, and Mario Kart Wii is 4% slower with it
+    // than with plain dual core.
     ...{
       dual: ['--config', 'Dolphin.Core.CPUThread=True'],
+      deterministic: ['--config', 'Dolphin.Core.CPUThread=True',
+                      '--config', 'Dolphin.Core.GPUDeterminismMode=fake-completion'],
       single: ['--config', 'Dolphin.Core.CPUThread=False'],
     }[ui.threading.value] ?? [],
     ...(ui.speedLimit.checked ? [] : ['--config', 'Dolphin.Core.EmulationSpeed=0']),

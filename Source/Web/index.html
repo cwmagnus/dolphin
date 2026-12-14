@@ -118,9 +118,10 @@
       </div>
       <div class="row" style="margin-top:8px">
         <label for="threading">CPU threads</label>
-        <select id="threading" title="Whether GPU emulation runs on its own thread. Dual core is faster and the default, except for games whose settings ask for single core (Pokemon XD, which crashes with dual core). Forcing dual core overrides the game's settings.">
+        <select id="threading" title="Whether GPU emulation runs on its own thread. Dual core is faster and the default, except for games whose settings ask for single core (Pokemon XD, which crashes with dual core). Forcing dual core overrides the game's settings. &quot;Dual core, single-core timing&quot; is for games that ask for single core: it keeps their timing and moves only the drawing to the other thread, which is faster; experimental.">
           <option value="" selected>Game default</option>
           <option value="dual">Dual core (forced)</option>
+          <option value="deterministic">Dual core, single-core timing</option>
           <option value="single">Single core</option>
         </select>
       </div>

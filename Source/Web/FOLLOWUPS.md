@@ -532,3 +532,20 @@ Direct exits (14, points 1 and 2), measured 2026-12-14 and dropped:
   176.0% against 174.7%, three pairs, ahead in each. So larger modules are worth about 0.7%;
   not made the default, because a longer wait and larger modules also mean later and longer
   installs, and the pauses weren't measured.
+
+Deterministic dual core (14, first measurement), tried on games whose INI forces single core
+(2026-12-14). Chrome on the test machine, uncapped, cold boot to the title screen, emulated
+against real time from 25 s to 55 s (Wii Sports 20 s to 45 s), one run each:
+
+  game                 single core   deterministic   plain dual core
+  Wii Sports             520.9%         643.8%          560.5%
+  Wii Play               594.5%         794.1%          653.4%
+  Wii Music              820.2%        1300.9%          965.6%
+  The Simpsons Game      176.3%         189.4%          187.3%
+
+All render the same picture in the three modes and log no errors. It is faster than plain dual
+core at these screens because the CPU thread doesn't wait for the GPU thread's finish events.
+The page has it as a threading choice ("Dual core, single-core timing"); no game's default
+changed. Before it can be the default for the forced games: play them with it (needs the Wii
+Remote's pointer and buttons, see 7), above all those whose INI says what dual core breaks
+(Red Steel 2 hangs on New Game; 14 INIs say "FIFO error"), and the GameCube ones (Pokemon XD).
