@@ -514,3 +514,21 @@ bulk memcpy loop, +1%); whole-function compilation beyond point 3 (regions alrea
 larger functions measured flat or worse); a flat or masked guest memory layout (see 12.1); lazy
 flags (CR already is); WebGPU (months, and the video thread is idle half the time); a thin WebGL
 glue (measured before); multi-memory, memory64, call_ref, wide arithmetic.
+
+Direct exits (14, points 1 and 2), measured 2026-12-14 and dropped:
+- Counted in the race (Node): 24% of linked exits go to a function of the same module (65M of
+  268M). A direct `return_call` can only be emitted for targets compiled earlier in the module,
+  about half of those, so point 1 is worth well under 1%.
+- Tools/web/dell/wasm-exit-test.mjs (a ring of functions that tail-call each other, Node 24):
+  a typed or fixed-size table changes nothing (16.1 and 15.9 ns a hop against 16.8), so point 2
+  is dead. What the hop costs depends on how many modules the functions are in: 64 functions in
+  1 - 16 modules 1.8 - 2.0 ns, in 32 or 64 modules 14 - 17 ns (sometimes 16 modules too, from
+  run to run), a direct `return_call` in one module 0.2 ns. With 12800 functions it is 19 ns in
+  one module (direct or through the table) and 65 ns in 200 modules. So it is locality, each
+  module bringing its own pages of code and tables, which a ring of tiny functions exaggerates;
+  the JIT's functions are about 7 KB of WebAssembly each.
+- The race by functions per module ($DOLPHIN_JITWASM_BATCH): 1: 171.7%, 8: 174.5%, 64 (the
+  default): 174.6% (one run each). 512 with a 50 ms wait ($DOLPHIN_JITWASM_BATCH_US=50000):
+  176.0% against 174.7%, three pairs, ahead in each. So larger modules are worth about 0.7%;
+  not made the default, because a longer wait and larger modules also mean later and longer
+  installs, and the pauses weren't measured.
