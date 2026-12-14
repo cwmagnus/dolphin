@@ -334,6 +334,11 @@ Research on each (seven read-only agents, 2026-12-13; nothing implemented yet):
    Expected +1-4% (session 14's compile-time translation of r2/r13 accesses measured nothing,
    which points low). First count MEM1 hits in the race (DOLPHIN_JITWASM_COUNT); under ~60%,
    drop it.
+   MEASURED 2026-12-14 and rejected: a range check for 0x80000000 up ahead of the table lookup
+   in integer loads and stores (offset into main memory as the load's index, its host address as
+   the constant offset) is 3.5% slower in the race (148.9% against 154.4%, quick runs, two
+   each; same timeline). Checking MEM2's range first instead: 107.5%, so nearly every access is
+   to MEM1 and a mispredicted hinted branch is that expensive. The table lookup isn't what costs.
 2. Ahead-of-time compilation: the 110-152 ms is total JIT time in all pauses over 100 ms of a
    70 s cold boot, not one pause, and most pause time isn't compiling. AOT moves work to load
    time and does nothing for steady-state speed (compile time doesn't limit code quality).
