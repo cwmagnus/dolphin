@@ -39,6 +39,9 @@
 #include "Core/HW/WiimoteEmu/Extension/UDrawTablet.h"
 
 #include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
+#ifdef __EMSCRIPTEN__
+#include "InputCommon/ControllerInterface/Web/Web.h"
+#endif
 #include "InputCommon/ControllerEmu/ControlGroup/Buttons.h"
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/ControllerEmu/ControlGroup/Cursor.h"
@@ -179,8 +182,17 @@ void Wiimote::Reset()
   {
     // Switch to desired M+ status and extension (if any).
     // M+ and EXT are reset on attachment.
-    HandleExtensionSwap(static_cast<ExtensionNumber>(m_attachments->GetSelectedAttachment()),
-                        m_motion_plus_setting.GetValue());
+    ExtensionNumber extension =
+        static_cast<ExtensionNumber>(m_attachments->GetSelectedAttachment());
+#ifdef __EMSCRIPTEN__
+    // The page's choice (nothing or the Nunchuk; some games refuse to go on with the wrong one).
+    if (const int web_extension = ciface::Web::GetWiimoteExtensionOverride(); web_extension >= 0)
+    {
+      extension = static_cast<ExtensionNumber>(web_extension);
+      m_attachments->SetSelectedAttachment(web_extension);
+    }
+#endif
+    HandleExtensionSwap(extension, m_motion_plus_setting.GetValue());
   }
 
   // Reset sub-devices.

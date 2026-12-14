@@ -126,6 +126,13 @@
         </select>
       </div>
       <div class="row" style="margin-top:8px">
+        <label for="extension">Wii Remote</label>
+        <select id="extension" title="What is plugged into the Wii Remote. Some games ask for the Nunchuk (stick: W A S D, C: Ctrl, Z: Shift), others refuse to start with one (Wii Sports). Remembered per game.">
+          <option value="" selected>With Nunchuk</option>
+          <option value="none">Alone</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:8px">
         <label for="speedLimit" title="Holds the game to its own speed: 60 frames per second, or 50 for PAL games. Without it the game runs as fast as this computer can, for testing. Can be changed while a game runs.">
           <input type="checkbox" id="speedLimit" checked> Cap frame rate
         </label>
@@ -148,7 +155,8 @@
       <div id="controls-wii" class="controls">
         <span>Pointer</span><kbd>Mouse</kbd> <span>A</span><kbd>Left click</kbd> <span>B</span><kbd>Right click</kbd><br>
         <span>Shake</span><kbd>Middle click</kbd> <span>1 / 2</span><kbd>1</kbd> <kbd>2</kbd> <span>&minus; / +</span><kbd>Q</kbd> <kbd>E</kbd><br>
-        <span>D-pad</span><kbd>Arrows</kbd> <span>Home</span><kbd>Enter</kbd>
+        <span>D-pad</span><kbd>Arrows</kbd> <span>Home</span><kbd>Enter</kbd><br>
+        <span>Nunchuk stick</span><kbd>W A S D</kbd> <span>C</span><kbd>Ctrl</kbd> <span>Z</span><kbd>Shift</kbd>
       </div>
     </section>
     <pre id="log"></pre>

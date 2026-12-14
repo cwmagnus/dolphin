@@ -193,6 +193,10 @@ void Nunchuk::LoadDefaults()
 #elif __APPLE__
   m_buttons->SetControlExpression(0, "`Left Control`");  // C
   m_buttons->SetControlExpression(1, "`Left Shift`");    // Z
+#elif defined(__EMSCRIPTEN__)
+  // The Web keyboard device's names.
+  m_buttons->SetControlExpression(0, "Ctrl");   // C
+  m_buttons->SetControlExpression(1, "Shift");  // Z
 #else
   m_buttons->SetControlExpression(0, "Control_L");  // C
   m_buttons->SetControlExpression(1, "Shift_L");    // Z

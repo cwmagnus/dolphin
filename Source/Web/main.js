@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), threading: $('threading'), speedLimit: $('speedLimit'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'),
   backgroundShaders: $('backgroundShaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
@@ -224,7 +224,9 @@ function updateButtons() {
   ui.backend.disabled = running || finished;
   ui.threading.disabled = running || finished;
   ui.backgroundShaders.disabled = running || finished;
+  ui.extension.disabled = running || finished;
   if (!running && !finished) ui.threading.value = localStorage.getItem(threadingKey()) ?? '';
+  if (!running && !finished) ui.extension.value = localStorage.getItem(extensionKey()) ?? '';
 }
 
 // The CPU threading choice is remembered per game.
@@ -232,6 +234,11 @@ function threadingKey() {
   return `dolphin.threading.${selectedGame ?? ''}`;
 }
 $('threading').addEventListener('change', (e) => localStorage.setItem(threadingKey(), e.target.value));
+// So is what is plugged into the Wii Remote.
+function extensionKey() {
+  return `dolphin.extension.${selectedGame ?? ''}`;
+}
+$('extension').addEventListener('change', (e) => localStorage.setItem(extensionKey(), e.target.value));
 
 // "Cap frame rate": the game's own speed, or as fast as it goes. Remembered, and applied at once
 // to a running game.
@@ -300,6 +307,8 @@ function boot(state = null) {
   ];
   log(`Starting ${selectedGame} (${ui.backend.value})`);
   setStatus('Running');
+  // What is plugged into the Wii Remote: -1 as configured (the Nunchuk), 0 nothing, 1 the Nunchuk.
+  Module._dolphin_web_set_wiimote_extension({ none: 0, nunchuk: 1 }[ui.extension.value] ?? -1);
   Module.callMain(args);
 }
 
@@ -735,12 +744,13 @@ const remoteCommands = {
     await copyServerStateToStorage(name);
     return 'copied';
   },
-  async boot({ game, state, threading, backend }) {
+  async boot({ game, state, threading, backend, extension }) {
     while (!runtimeReady) await new Promise((r) => setTimeout(r, 200));
     selectedGame = game;
     await refreshLibrary();
     if (selectedGame !== game) throw new Error(`${game} is not in the library.`);
     if (threading !== undefined) ui.threading.value = threading;
+    if (extension !== undefined) ui.extension.value = extension;
     if (backend !== undefined) ui.backend.value = backend;
     boot(state ?? null);
     return 'started';

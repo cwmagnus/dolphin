@@ -20,4 +20,7 @@ class ControllerInterface;
 namespace ciface::Web
 {
 std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface);
+// The extension the page chose for the emulated Wii Remotes (see
+// dolphin_web_set_wiimote_extension), or -1.
+int GetWiimoteExtensionOverride();
 }

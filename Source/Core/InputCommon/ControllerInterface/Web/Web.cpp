@@ -48,6 +48,9 @@ private:
 std::array<std::atomic<float>, 2> s_cursor{};
 std::array<std::atomic<bool>, 3> s_mouse_buttons{};
 
+// The page's choice of what is plugged into the Wii Remotes; -1: as configured.
+std::atomic<int> s_wiimote_extension{-1};
+
 class MouseButton final : public ciface::Core::Device::Input
 {
 public:
@@ -120,6 +123,11 @@ public:
 
 namespace ciface::Web
 {
+int GetWiimoteExtensionOverride()
+{
+  return s_wiimote_extension.load(std::memory_order_relaxed);
+}
+
 std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface)
 {
   return std::make_unique<WebInputBackend>(controller_interface);
@@ -146,6 +154,13 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_set_cursor(float x, float y)
 {
   s_cursor[0].store(x, std::memory_order_relaxed);
   s_cursor[1].store(y, std::memory_order_relaxed);
+}
+
+// What is plugged into the emulated Wii Remotes from the next boot: 0 nothing, 1 the Nunchuk
+// (WiimoteEmu's ExtensionNumber), -1 as configured.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_set_wiimote_extension(int extension)
+{
+  s_wiimote_extension.store(extension, std::memory_order_relaxed);
 }
 
 // Presses or releases a mouse button: 0 left, 1 right, 2 middle.
