@@ -15,7 +15,7 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
   progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'), volume: $('volume'), soundStatus: $('soundStatus'), soundLevel: $('soundLevel'),
-  backgroundShaders: $('backgroundShaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  shaders: $('shaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -223,7 +223,7 @@ function updateButtons() {
   ui.stop.disabled = !running;
   ui.backend.disabled = running || finished;
   ui.threading.disabled = running || finished;
-  ui.backgroundShaders.disabled = running || finished;
+  ui.shaders.disabled = running || finished;
   ui.extension.disabled = running || finished;
   if (!running && !finished) ui.threading.value = localStorage.getItem(threadingKey()) ?? '';
   if (!running && !finished) ui.extension.value = localStorage.getItem(extensionKey()) ?? '';
@@ -366,17 +366,20 @@ ui.speedLimit.addEventListener('change', () => {
   ui.speedLimit.blur();
 });
 
-// "Compile shaders in the background": Dolphin's "asynchronous (skip drawing)" shader mode, which
-// the browser makes possible by compiling in its GPU process (KHR_parallel_shader_compile).
-// Off unless asked for: a draw whose shader is still compiling is skipped, and a game that draws
-// something once into a texture then keeps it empty (Mario Kart Wii's kart pictures on the vehicle
-// screen). The shader cache is saved, so waiting for a shader happens once per shader. The key
-// isn't the one from when this was on by default, so that nobody keeps that default.
-const BACKGROUND_SHADERS_KEY = 'dolphin.backgroundShaders2';
-ui.backgroundShaders.checked = localStorage.getItem(BACKGROUND_SHADERS_KEY) === 'on';
-ui.backgroundShaders.addEventListener('change', () => {
-  localStorage.setItem(BACKGROUND_SHADERS_KEY, ui.backgroundShaders.checked ? 'on' : 'off');
-});
+// "New shaders": what happens when a game draws with a shader it hasn't used before. The shader
+// cache is saved, so each shader is new once.
+// - "" pauses for the compile (Dolphin's synchronous mode, the default): 0.1 to 0.4 s each time.
+// - "uber" draws with a general shader until the exact one is compiled in the browser's GPU process
+//   (asynchronous ubershaders): no pauses, but the general shaders are compiled when a game
+//   starts (10 s longer on a mini PC with integrated graphics) and Mario Kart Wii's race ran 4%
+//   slower there.
+// - "skip" skips the draw until then (asynchronous, skip drawing): a game that draws something
+//   once into a texture then keeps it empty (Mario Kart Wii's kart pictures).
+const SHADERS_KEY = 'dolphin.shaders';
+const SHADER_MODES = { uber: 2, skip: 3 };  // ShaderCompilationMode
+ui.shaders.value = localStorage.getItem(SHADERS_KEY) ??
+    (localStorage.getItem('dolphin.backgroundShaders2') === 'on' ? 'skip' : '');
+ui.shaders.addEventListener('change', () => localStorage.setItem(SHADERS_KEY, ui.shaders.value));
 
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
 function boot(state = null) {
@@ -411,8 +414,8 @@ function boot(state = null) {
     }[ui.threading.value] ?? [],
     ...(ui.speedLimit.checked ? [] : ['--config', 'Dolphin.Core.EmulationSpeed=0']),
     ...(SOUND ? ['--config', 'Dolphin.DSP.Backend=Web'] : []),
-    // 3 = ShaderCompilationMode::AsynchronousSkipRendering.
-    ...(ui.backgroundShaders.checked ? ['--config', 'Graphics.Settings.ShaderCompilationMode=3'] : []),
+    ...(SHADER_MODES[ui.shaders.value] ?
+        ['--config', `Graphics.Settings.ShaderCompilationMode=${SHADER_MODES[ui.shaders.value]}`] : []),
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
@@ -869,13 +872,14 @@ const remoteCommands = {
     await copyServerStateToStorage(name);
     return 'copied';
   },
-  async boot({ game, state, threading, backend, extension }) {
+  async boot({ game, state, threading, backend, extension, shaders }) {
     while (!runtimeReady) await new Promise((r) => setTimeout(r, 200));
     selectedGame = game;
     await refreshLibrary();
     if (selectedGame !== game) throw new Error(`${game} is not in the library.`);
     if (threading !== undefined) ui.threading.value = threading;
     if (extension !== undefined) ui.extension.value = extension;
+    if (shaders !== undefined) ui.shaders.value = shaders;
     if (backend !== undefined) ui.backend.value = backend;
     boot(state ?? null);
     return 'started';

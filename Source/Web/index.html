@@ -147,9 +147,12 @@
         <span style="display:inline-block;width:80px;height:6px;background:#333;vertical-align:middle"><span id="soundLevel" style="display:block;height:6px;width:0;background:#6c6"></span></span>
       </div>
       <div class="row" style="margin-top:8px">
-        <label for="backgroundShaders" title="Compiles shaders the game hasn't used before in the background instead of pausing for them. Something drawn for the first time is then missing for a frame or two, and pictures a game draws only once (previews in menus) can stay empty. Takes effect at the next start.">
-          <input type="checkbox" id="backgroundShaders"> Compile shaders in the background
-        </label>
+        <label for="shaders">New shaders</label>
+        <select id="shaders" title="What happens when the game draws with a shader for the first time. Each shader is remembered, so this matters the first time something is seen. Pause: the game stops for a moment (0.1 to 0.4 s each) and everything is drawn. General shader meanwhile: no pauses, but starting a game takes several seconds longer and the game runs a few percent slower. Skip drawing meanwhile: no pauses and no longer start, but what is drawn for the first time is missing for a frame or two, and pictures a game draws only once (Mario Kart Wii's kart previews) stay empty.">
+          <option value="" selected>Pause to compile</option>
+          <option value="uber">General shader meanwhile</option>
+          <option value="skip">Skip drawing meanwhile</option>
+        </select>
       </div>
     </section>
     <section>

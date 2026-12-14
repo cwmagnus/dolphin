@@ -621,3 +621,23 @@ or framebuffer operation (every one was timed), and the way frames reach the can
 which had no stall in one race run. The stalls did not happen in three runs under V8's sampling
 profiler, so that hasn't shown where the threads are. Whether this is what a first banana hit
 looks like on other machines is not known.
+
+## 16. Pauses for new shaders
+
+A shader a game uses for the first time is compiled while the game waits (Dolphin's synchronous
+mode): 0.1 to 0.25 s each on the Dell, 0.2 to 0.45 s each in a user's log of a Mario Kart Wii
+race (first hits of items, new effects). The list of shaders is saved per game
+(`User/Cache/<ID>.uidcache`) and compiled when the game starts, so each one pauses once per
+browser profile; clearing the site's data starts over.
+
+The page's "New shaders" setting chooses what happens instead:
+
+- **General shader meanwhile** (asynchronous ubershaders). Measured on the Dell from an empty
+  list, 70 s of a race start: no pause with shader time, against five of 110 to 240 ms. Same
+  picture in the race and on the vehicle screen. Costs: the general shaders are compiled at
+  every start (about 10 s longer on the Dell until the browser had them cached, then no longer
+  measurable) and the race ran 160.4% against 166.9% (two pairs). Not the default for those two.
+- **Skip drawing meanwhile**: what the old checkbox did.
+
+Ideas not tried: compile the general shaders after the game has started instead of before; ship
+a list of shaders per game with the page, so a first run compiles them at the start.
