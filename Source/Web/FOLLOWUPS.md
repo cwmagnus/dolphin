@@ -98,7 +98,15 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
   the emulated memory that a state saves.
 - The cold boot's remaining real pause (about 155 ms, 1650 blocks in one frame when the game
   loads its main code).
-- No audio backend on web.
+- Sound: done (2026-12-14). Dolphin's "Web" backend (AudioCommon/WebAudioStream.cpp) mixes on its
+  own thread into a ring buffer in the WebAssembly memory; the page's AudioWorklet
+  (Source/Web/audio-worklet.js) plays from it; the page has a volume slider. On the test machine at
+  normal speed: 48000 frames a second played and none missing over 30 s in Mario Kart Wii, Wii
+  Sports and The Simpsons Game (the remote `audio` command reports this). Nobody has listened to
+  it yet. Uncapped, the race is 1.6% slower with sound (176.9% against 179.8%, two pairs;
+  `?sound=0` starts without it). About 40 ms are buffered, plus the browser's own output delay
+  (48 ms there). Not done: Dolphin's volume and mute settings, audio stretching, and what happens
+  when the tab is hidden (the worklet keeps playing; the game may not keep up).
 - DONE (2026-12-14): the mouse over the canvas is the pointer, left/right/middle button are
   A/B/shake; checked in Wii Sports with real mouse events (pointer follows, A+B opens the save
   prompt). Still missing: tilt and swing (motion), the Nunchuk, a way to remap. Was:

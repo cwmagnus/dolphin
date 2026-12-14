@@ -12,6 +12,7 @@
 #include "AudioCommon/OpenALStream.h"
 #include "AudioCommon/OpenSLESStream.h"
 #include "AudioCommon/WASAPIStream.h"
+#include "AudioCommon/WebAudioStream.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/TimeUtil.h"
@@ -36,6 +37,8 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
     return std::make_unique<OpenSLESStream>();
   else if (backend == BACKEND_WASAPI && WASAPIStream::IsValid())
     return std::make_unique<WASAPIStream>();
+  else if (backend == BACKEND_WEB && WebAudioStream::IsValid())
+    return std::make_unique<WebAudioStream>();
   return {};
 }
 
@@ -115,6 +118,8 @@ std::vector<std::string> GetSoundBackends()
     backends.emplace_back(BACKEND_OPENSLES);
   if (WASAPIStream::IsValid())
     backends.emplace_back(BACKEND_WASAPI);
+  if (WebAudioStream::IsValid())
+    backends.emplace_back(BACKEND_WEB);
 
   return backends;
 }

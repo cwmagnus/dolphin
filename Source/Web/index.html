@@ -138,6 +138,10 @@
         </label>
       </div>
       <div class="row" style="margin-top:8px">
+        <label for="volume" title="How loud the game's sound is; all the way left is silent. Can be changed while a game runs. A browser only lets a page make sound after a click or a key press in it.">Volume</label>
+        <input type="range" id="volume" min="0" max="100" value="100">
+      </div>
+      <div class="row" style="margin-top:8px">
         <label for="backgroundShaders" title="Compiles shaders the game hasn't used before in the background instead of pausing for them. Something drawn for the first time is then missing for a frame or two, and pictures a game draws only once (previews in menus) can stay empty. Takes effect at the next start.">
           <input type="checkbox" id="backgroundShaders"> Compile shaders in the background
         </label>

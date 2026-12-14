@@ -20,6 +20,7 @@
 #define BACKEND_OPENAL "OpenAL"
 #define BACKEND_OPENSLES "OpenSLES"
 #define BACKEND_WASAPI _trans("WASAPI (Exclusive Mode)")
+#define BACKEND_WEB "Web"
 
 namespace PowerPC
 {

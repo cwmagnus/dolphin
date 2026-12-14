@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'), volume: $('volume'),
   backgroundShaders: $('backgroundShaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
@@ -242,6 +242,43 @@ $('extension').addEventListener('change', (e) => localStorage.setItem(extensionK
 
 // "Cap frame rate": the game's own speed, or as fast as it goes. Remembered, and applied at once
 // to a running game.
+// Sound. Dolphin's "Web" sound backend mixes into a ring buffer in the WebAssembly memory, and
+// audio-worklet.js plays from it. ?sound=0 starts games without the backend, for comparisons.
+const VOLUME_KEY = 'dolphin.volume';
+const SOUND = new URLSearchParams(location.search).get('sound') !== '0';
+let audio = null;
+ui.volume.value = localStorage.getItem(VOLUME_KEY) ?? '100';
+ui.volume.addEventListener('input', () => {
+  localStorage.setItem(VOLUME_KEY, ui.volume.value);
+  if (audio) audio.gain.gain.value = ui.volume.value / 100;
+});
+
+function startAudio() {
+  if (!SOUND || audio) return;
+  // 48000 is the rate Dolphin mixes at.
+  const context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  const gain = context.createGain();
+  gain.gain.value = ui.volume.value / 100;
+  gain.connect(context.destination);
+  audio = { context, gain };
+  context.audioWorklet.addModule('audio-worklet.js').then(() => {
+    const node = new AudioWorkletNode(context, 'dolphin-audio',
+                                      { numberOfInputs: 0, outputChannelCount: [2] });
+    // The memory is shared, so the worklet reads what the emulator's thread writes. The ring is
+    // in static storage: it stays inside this view when the memory grows later.
+    node.port.postMessage({ buffer: Module.HEAPU8.buffer, ring: Module._dolphin_web_audio_ring() });
+    node.connect(gain);
+  }).catch((e) => log(`No sound: ${e}`, 'error'));
+}
+
+// A browser keeps a page silent until the user has clicked or typed in it. Starting a game is
+// normally that click; this covers the cases where it wasn't (a start by remote control).
+for (const type of ['pointerdown', 'keydown']) {
+  document.addEventListener(type, () => {
+    if (audio?.context.state === 'suspended') audio.context.resume();
+  }, true);
+}
+
 const SPEED_LIMIT_KEY = 'dolphin.speedLimit';
 ui.speedLimit.checked = localStorage.getItem(SPEED_LIMIT_KEY) !== 'off';
 ui.speedLimit.addEventListener('change', () => {
@@ -295,6 +332,7 @@ function boot(state = null) {
       single: ['--config', 'Dolphin.Core.CPUThread=False'],
     }[ui.threading.value] ?? [],
     ...(ui.speedLimit.checked ? [] : ['--config', 'Dolphin.Core.EmulationSpeed=0']),
+    ...(SOUND ? ['--config', 'Dolphin.DSP.Backend=Web'] : []),
     // 3 = ShaderCompilationMode::AsynchronousSkipRendering.
     ...(ui.backgroundShaders.checked ? ['--config', 'Graphics.Settings.ShaderCompilationMode=3'] : []),
     // Show Dolphin's log for the main subsystems in the page's log panel.
@@ -309,6 +347,7 @@ function boot(state = null) {
   setStatus('Running');
   // What is plugged into the Wii Remote: 0 nothing, 1 the Nunchuk.
   Module._dolphin_web_set_wiimote_extension(ui.extension.value === 'none' ? 0 : 1);
+  startAudio();
   Module.callMain(args);
 }
 
@@ -323,6 +362,7 @@ function onStopped(code) {
   // Dolphin's global state isn't meant to be initialized twice in one process, so starting
   // another game requires a page reload.
   finished = true;
+  audio?.context.close();
   ui.title.textContent = '';
   ui.stats.textContent = '';
   setStatus(`Stopped (exit code ${code}).`);
@@ -787,6 +827,20 @@ const remoteCommands = {
     return 'reloading';
   },
   // Sets "Cap frame rate", like clicking it.
+  // Whether sound is playing: the audio context's state, how many frames the emulator has
+  // written, the page has played and it played as silence for want of any, and the loudest sample in the ring (0 to 1).
+  async audio() {
+    if (!audio) return { state: 'none' };
+    const ring = Module._dolphin_web_audio_ring();
+    const counters = new Uint32Array(Module.HEAPU8.buffer, ring, 5);
+    const samples = new Int16Array(Module.HEAPU8.buffer, ring + 20, counters[2] * 2);
+    let peak = 0;
+    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+    return { state: audio.context.state, written: Atomics.load(counters, 0),
+             played: Atomics.load(counters, 1), missed: Atomics.load(counters, 4),
+             peak: peak / 32768,
+             latency: audio.context.outputLatency };
+  },
   async speedLimit({ on }) {
     ui.speedLimit.checked = !!on;
     ui.speedLimit.dispatchEvent(new Event('change'));

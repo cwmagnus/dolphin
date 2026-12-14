@@ -15,6 +15,13 @@ add_library(audiocommon
   WaveFile.h
 )
 
+if(EMSCRIPTEN)
+  target_sources(audiocommon PRIVATE
+    WebAudioStream.cpp
+    WebAudioStream.h
+  )
+endif()
+
 if(ENABLE_CUBEB)
   message(STATUS "Cubeb found, enabling Cubeb sound backend")
   target_sources(audiocommon PRIVATE
