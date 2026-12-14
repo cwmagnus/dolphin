@@ -81,9 +81,9 @@
       image-rendering: auto;
     }
     #notice { color: var(--muted); text-align: center; max-width: 460px; }
-    #controls { color: var(--muted); font-size: 12px; line-height: 1.9; }
-    #controls span { margin-left: 4px; }
-    #controls span:first-child { margin-left: 0; }
+    #controls, .controls { color: var(--muted); font-size: 12px; line-height: 1.9; }
+    #controls span, .controls span { margin-left: 4px; }
+    #controls span:first-child, .controls span:first-child { margin-left: 0; }
     kbd {
       font: 11px ui-monospace, Consolas, monospace; color: var(--text);
       border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
@@ -143,6 +143,12 @@
         <span>Y</span><kbd>S</kbd> <span>Z</span><kbd>D</kbd> <span>Start</span><kbd>Enter</kbd><br>
         <span>Stick</span><kbd>Arrows</kbd> (<kbd>Shift</kbd> half) <span>C-stick</span><kbd>I J K L</kbd><br>
         <span>D-pad</span><kbd>T F G H</kbd> <span>L / R</span><kbd>Q</kbd> <kbd>W</kbd>
+      </div>
+      <h2>Controls (Wii Remote)</h2>
+      <div id="controls-wii" class="controls">
+        <span>Pointer</span><kbd>Mouse</kbd> <span>A</span><kbd>Left click</kbd> <span>B</span><kbd>Right click</kbd><br>
+        <span>Shake</span><kbd>Middle click</kbd> <span>1 / 2</span><kbd>1</kbd> <kbd>2</kbd> <span>&minus; / +</span><kbd>Q</kbd> <kbd>E</kbd><br>
+        <span>D-pad</span><kbd>Arrows</kbd> <span>Home</span><kbd>Enter</kbd>
       </div>
     </section>
     <pre id="log"></pre>

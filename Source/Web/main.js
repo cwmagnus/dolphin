@@ -555,7 +555,49 @@ window.addEventListener('keyup', (e) => onKey(e, false));
 window.addEventListener('blur', () => {
   for (const name of pressedKeys) setKey(name, false);
   pressedKeys.clear();
+  for (const button of [...pressedMouseButtons]) setMouseButton(button, false);
 });
+
+// The mouse over the game's picture is the Wii Remote's pointer; left, right and middle button
+// are A, B and shake (the default mapping's "Cursor X/Y", "Click 0/1/2").
+// A pointer event's `buttons` has a bit for each held button: 1 left, 2 right, 4 middle, which
+// is the order of "Click 0/1/2". It is read on every event, moves included: pressing a second
+// button while one is held (A and B together) comes as a move, not as another pointerdown.
+const pressedMouseButtons = new Set();
+
+function setMouseButton(button, pressed) {
+  if (pressed === pressedMouseButtons.has(button)) return;
+  if (pressed) pressedMouseButtons.add(button);
+  else pressedMouseButtons.delete(button);
+  if (runtimeReady) Module._dolphin_web_set_mouse_button(button, pressed ? 1 : 0);
+}
+
+function onPointer(event) {
+  if (!running || !runtimeReady) return;
+  const rect = ui.screen.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const clamp = (v) => Math.max(-1, Math.min(1, v));
+  Module._dolphin_web_set_cursor(clamp((event.clientX - rect.left) / rect.width * 2 - 1),
+                                 clamp((event.clientY - rect.top) / rect.height * 2 - 1));
+  for (let button = 0; button < 3; button++) setMouseButton(button, (event.buttons & (1 << button)) !== 0);
+}
+
+ui.screen.addEventListener('pointermove', onPointer);
+ui.screen.addEventListener('pointerdown', (e) => {
+  if (!running) return;
+  // Keep getting moves and the release while a button is held, also outside the canvas.
+  ui.screen.setPointerCapture(e.pointerId);
+  onPointer(e);
+  e.preventDefault();
+});
+ui.screen.addEventListener('pointerup', onPointer);
+ui.screen.addEventListener('pointercancel', () => {
+  for (const button of [...pressedMouseButtons]) setMouseButton(button, false);
+});
+// The right button is B, not the browser's menu.
+ui.screen.addEventListener('contextmenu', (e) => { if (running) e.preventDefault(); });
+// The middle button is shake, not autoscroll.
+ui.screen.addEventListener('auxclick', (e) => { if (running) e.preventDefault(); });
 
 // For scripting from the console: dolphinPress('Return'), dolphinPress('X', 500).
 window.dolphinPress = (name, ms = 150) => new Promise((resolve) => {
@@ -742,6 +784,17 @@ const remoteCommands = {
   },
   async press({ key, ms = 150 }) {
     await window.dolphinPress(key, ms);
+    return 'ok';
+  },
+  // Moves the pointer to x, y (-1 to 1 over the canvas) and, with `buttons` (0 left, 1 right,
+  // 2 middle), holds them there for `ms`.
+  async mouse({ x, y, buttons = [], ms = 150 }) {
+    Module._dolphin_web_set_cursor(x, y);
+    if (!buttons.length) return 'ok';
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    for (const button of buttons) Module._dolphin_web_set_mouse_button(button, 1);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    for (const button of buttons) Module._dolphin_web_set_mouse_button(button, 0);
     return 'ok';
   },
   async screenshot({ name, canvas }) {

@@ -3,6 +3,7 @@
 
 #include "InputCommon/ControllerInterface/Web/Web.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -41,6 +42,49 @@ private:
   u32 m_index;
 };
 
+// The mouse: its position over the canvas, -1 to 1 on each axis (y down), and three buttons
+// (left, right, middle), named as the default Wii Remote mapping names them ("Cursor X+",
+// "Click 0"...): pointing, A, B and shake.
+std::array<std::atomic<float>, 2> s_cursor{};
+std::array<std::atomic<bool>, 3> s_mouse_buttons{};
+
+class MouseButton final : public ciface::Core::Device::Input
+{
+public:
+  explicit MouseButton(u32 index) : m_index(index) {}
+  std::string GetName() const override { return "Click " + std::to_string(m_index); }
+  ControlState GetState() const override
+  {
+    return s_mouse_buttons[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
+  }
+
+private:
+  u32 m_index;
+};
+
+class Cursor final : public ciface::Core::Device::Input
+{
+public:
+  Cursor(u32 axis, bool positive) : m_axis(axis), m_positive(positive) {}
+  std::string GetName() const override
+  {
+    return std::string("Cursor ") + static_cast<char>('X' + m_axis) + (m_positive ? '+' : '-');
+  }
+  bool IsDetectable() const override { return false; }
+  ControlState GetState() const override
+  {
+    // The picture may not fill the canvas (letterboxing): scale to the picture.
+    const Common::Vec2 scale = g_controller_interface.GetWindowInputScale();
+    const float value =
+        s_cursor[m_axis].load(std::memory_order_relaxed) * (m_axis == 0 ? scale.x : scale.y);
+    return std::max(0.0f, m_positive ? value : -value);
+  }
+
+private:
+  u32 m_axis;
+  bool m_positive;
+};
+
 class KeyboardDevice final : public ciface::Core::Device
 {
 public:
@@ -48,6 +92,13 @@ public:
   {
     for (u32 i = 0; i < KEY_NAMES.size(); i++)
       AddInput(new Key(i));
+    for (u32 i = 0; i < s_mouse_buttons.size(); i++)
+      AddInput(new MouseButton(i));
+    for (u32 axis = 0; axis < 2; axis++)
+    {
+      AddInput(new Cursor(axis, false));
+      AddInput(new Cursor(axis, true));
+    }
   }
 
   std::string GetName() const override { return "Keyboard"; }
@@ -88,5 +139,19 @@ EMSCRIPTEN_KEEPALIVE int dolphin_web_set_key(const char* name, int pressed)
     }
   }
   return 0;
+}
+
+// The mouse's position over the canvas: -1 (left, top) to 1 (right, bottom).
+EMSCRIPTEN_KEEPALIVE void dolphin_web_set_cursor(float x, float y)
+{
+  s_cursor[0].store(x, std::memory_order_relaxed);
+  s_cursor[1].store(y, std::memory_order_relaxed);
+}
+
+// Presses or releases a mouse button: 0 left, 1 right, 2 middle.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_set_mouse_button(int button, int pressed)
+{
+  if (button >= 0 && button < static_cast<int>(s_mouse_buttons.size()))
+    s_mouse_buttons[button].store(pressed != 0, std::memory_order_relaxed);
 }
 }

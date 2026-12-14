@@ -12,6 +12,9 @@ class ControllerInterface;
 // Input for the browser build: a keyboard device ("Web/0/Keyboard") whose keys are set from
 // JavaScript with dolphin_web_set_key(name, pressed). Key names match the ones the default
 // GameCube controller mapping uses on Linux (X, Z, Return, Up, Shift...), so the defaults work.
+// The device also has the mouse, set with dolphin_web_set_cursor(x, y) and
+// dolphin_web_set_mouse_button(button, pressed), under the names the default Wii Remote mapping
+// uses ("Cursor X+", "Click 0"...): pointing, A, B and shake.
 // The page forwards keyboard events (Source/Web/main.js); the Node.js test build can replay a
 // timed input script (Tools/web/node-pre.js).
 namespace ciface::Web

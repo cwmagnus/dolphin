@@ -99,7 +99,10 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
 - The cold boot's remaining real pause (about 155 ms, 1650 blocks in one frame when the game
   loads its main code).
 - No audio backend on web.
-- No mouse input, so Wii games can't be played properly. The only input device is the "Web"
+- DONE (2026-12-14): the mouse over the canvas is the pointer, left/right/middle button are
+  A/B/shake; checked in Wii Sports with real mouse events (pointer follows, A+B opens the save
+  prompt). Still missing: tilt and swing (motion), the Nunchuk, a way to remap. Was:
+  No mouse input, so Wii games can't be played properly. The only input device is the "Web"
   keyboard (InputCommon/ControllerInterface/Web), and the emulated Wii Remote's default mapping
   (WiimoteEmu::LoadDefaults) puts the pointer on `Cursor X-/X+/Y-/Y+`, A and B on `Click 0` and
   `Click 1` and shake on `Click 2`, none of which exist; only 1, 2, - (Q), + (E), Home (Return)
