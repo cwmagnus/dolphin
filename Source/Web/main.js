@@ -297,7 +297,10 @@ function soundRing() {
 // the page play, the game being silent, or everything working here and the sound getting lost
 // after the browser (then the Beep button is silent too).
 let lastPlayed = 0;
+let beepResult = '';
+let beepUntil = 0;
 setInterval(() => {
+  if (performance.now() < beepUntil) return;
   if (!audio || !running) {
     ui.soundStatus.textContent = SOUND ? '' : 'Sound is off (?sound=0)';
     ui.soundLevel.style.width = '0';
@@ -322,9 +325,27 @@ $('soundTest').addEventListener('click', () => {
   const gain = context.createGain();
   gain.gain.value = 0.2 * ui.volume.value / 100;
   tone.frequency.value = 440;
-  tone.connect(gain).connect(context.destination);
+  // The analyser says whether the beep left the page, so that silence can be placed before or
+  // after the browser's output.
+  const meter = context.createAnalyser();
+  tone.connect(gain).connect(meter).connect(context.destination);
   tone.start();
   tone.stop(context.currentTime + 0.4);
+  const started = context.currentTime;
+  setTimeout(() => {
+    const wave = new Float32Array(meter.fftSize);
+    meter.getFloatTimeDomainData(wave);
+    const heard = wave.some((v) => Math.abs(v) > 0.001);
+    beepResult =
+        ui.volume.value === '0' ? 'Beep: the volume slider is at 0' :
+        context.state !== 'running' || context.currentTime === started ?
+            `Beep: the browser is not playing this page's sound (${context.state})` :
+        !heard ? 'Beep: the page produced no sound' :
+        'Beep: sent to the browser\'s output. If you heard nothing, the tab or site is muted ' +
+        'in the browser, or the system plays to another device or has it muted';
+    ui.soundStatus.textContent = beepResult;
+    beepUntil = performance.now() + 8000;
+  }, 200);
   tone.onended = () => { if (context !== audio?.context) context.close(); };
 });
 
