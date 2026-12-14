@@ -131,6 +131,20 @@ u32 HelperConvertToSingle(u64 value)
   return ConvertToSingle(value);
 }
 
+// lfs and psq_l of a NaN.
+u64 HelperConvertToDouble(u32 value)
+{
+  return ConvertToDouble(value);
+}
+
+// psq_st of two floats where one doesn't convert exactly: big-endian to `host`.
+void HelperStorePairFTZ(u64 ps0, u64 ps1, u8* host)
+{
+  const u32 values[2] = {Common::swap32(ConvertToSingleFTZ(ps0)),
+                         Common::swap32(ConvertToSingleFTZ(ps1))};
+  std::memcpy(host, values, sizeof(values));
+}
+
 void HelperWrite32(PowerPC::MMU* mmu, u32 value, u32 address)
 {
   mmu->Write<u32>(value, address);
@@ -481,6 +495,16 @@ bool InlineQuantization()
   return enabled;
 }
 
+// The rare cases of floating-point loads and stores (NaNs, values that don't convert exactly)
+// call helpers instead of having their code in every load and store: a tenth less WebAssembly,
+// of which the engine keeps several times its size. $DOLPHIN_JITWASM_INLINE_FP_RARE: the code
+// inline, as before.
+bool UseFPRareHelpers()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_INLINE_FP_RARE") == nullptr;
+  return enabled;
+}
+
 // $DOLPHIN_JITWASM_NO_SIMD: do paired single arithmetic a lane at a time instead of on v128
 // values (see BlockCompiler::EmitPairedArithmeticSimd), to measure the difference.
 bool UseSimd()
@@ -805,6 +829,7 @@ public:
     block_slow = f.AddLocal(ValType::I32);
     type_i_l = module.AddFunctionType({ValType::I32}, {ValType::I64});
     type_l_i = module.AddFunctionType({ValType::I64}, {ValType::I32});
+    type_lli = module.AddFunctionType({ValType::I64, ValType::I64, ValType::I32}, {});
   }
 
   u32 Import(u32 function_ptr, u32 type)
@@ -3185,6 +3210,16 @@ public:
       f.Emit(Op::I64ReinterpretF64);
     f.LocalSet(result);
     f.Else();
+    if (UseFPRareHelpers())
+    {
+      f.LocalGet(value);
+      f.Call(Import(FunctionPtr(&HelperConvertToDouble), type_i_l));
+      if (as_f64)
+        f.Emit(Op::F64ReinterpretI64);
+      f.LocalSet(result);
+      f.End();
+      return;
+    }
     // NaNs keep their bits, which a conversion would change (it quiets signaling ones):
     // ((x & 0xC0000000) << 32) | (y ? 7 << 59 : 0) | ((x & 0x3FFFFFFF) << 29), where y is the
     // inverted top exponent bit for normal numbers and the top exponent bit for 0, inf and NaN.
@@ -3269,6 +3304,23 @@ public:
       f.Emit(Op::F64Eq);
       f.Emit(Op::I32Eqz);
       f.IfUnlikely();
+      if (UseFPRareHelpers())
+      {
+        // Inexact values and NaNs: the helper does all of what follows.
+        if (double_local)
+        {
+          f.LocalGet(*double_local);
+          f.Emit(Op::I64ReinterpretF64);
+        }
+        else
+        {
+          f.LocalGet(bits);
+        }
+        f.Call(Import(FunctionPtr(&HelperConvertToSingle), type_l_i));
+        f.LocalSet(value);
+        f.End();
+        return;
+      }
     }
     set_bits();
     // exponent > 896 || (x & ~sign) == 0: plain truncation.
@@ -3937,7 +3989,18 @@ public:
         f.EmitU32(0);
         f.Emit(0);
         f.Else();
-        scalar();
+        if (UseFPRareHelpers())
+        {
+          VerifyJournal(a, 0, 8);
+          LoadPSBits(fr, 0);
+          LoadPSBits(fr, 1);
+          f.LocalGet(a);
+          f.Call(Import(FunctionPtr(&HelperStorePairFTZ), type_lli));
+        }
+        else
+        {
+          scalar();
+        }
         f.End();
       }
       else
@@ -6089,7 +6152,7 @@ private:
   // rest of the block runs through the Interpreter (EmitReplay) instead of leaving the block.
   u32 block_slow = 0;
   bool batching = false;
-  u32 type_i_l, type_l_i;
+  u32 type_i_l, type_l_i, type_lli;
 
   // Cached GPRs (see LoadGpr), their locals, and the ones the block may write.
   BitSet32 cached_gprs;

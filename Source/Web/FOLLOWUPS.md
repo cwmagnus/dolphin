@@ -381,6 +381,14 @@ the renderer is at 1.29 - 1.32 GB in the race (1.40 - 1.45 before), speed the sa
 four points took the renderer from about 1.63 to 1.31 GB. Not tried with a GameCube game (none
 on the test machine), where the lower start should save more.
 
+Point 6, first half (2026-12-14): the rare arms of lfs, stfs, psq_l and psq_st call helpers
+($DOLPHIN_JITWASM_INLINE_FP_RARE for the old code). 10.5% less WebAssembly (91.9 to 82.2 MiB
+after 40 s of the race), identical traces in a deterministic run, speed 174.2% against 173.1%.
+But Chrome's renderer is the same within its noise (1.29 - 1.35 GB both ways, two runs each):
+bytes on paths that never run don't cost seven times their size, so the estimate of 60 - 85 MiB
+was wrong, and the gather-pipe half of the point isn't worth doing for memory. What the smaller
+code does give: the cache limit is reached later.
+
 Ranked, cheapest and surest first:
 
 1. Stream buffers on WebGL: 120 MiB reserved, under 17 used (checked). BufferData allocates
