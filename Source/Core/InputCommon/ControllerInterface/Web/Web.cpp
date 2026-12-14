@@ -11,6 +11,8 @@
 
 #include <emscripten/emscripten.h>
 
+#include "Common/Config/Config.h"
+#include "Core/Config/SYSCONFSettings.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/ControllerInterface/CoreDevice.h"
 
@@ -82,8 +84,14 @@ public:
   {
     // The picture may not fill the canvas (letterboxing): scale to the picture.
     const Common::Vec2 scale = g_controller_interface.GetWindowInputScale();
-    const float value =
+    float value =
         s_cursor[m_axis].load(std::memory_order_relaxed) * (m_axis == 0 ? scale.x : scale.y);
+    // The emulated Wii Remote's default turning range reaches the sides of a 4:3 picture. Games
+    // stretch the pointer's range with the picture in widescreen, where the pointer would be
+    // further out sideways than the mouse. By how much differs between games: Mario Kart Wii's
+    // menu pointer is exact with 0.75 and Wii Sports' with 0.82, so this is in between.
+    if (m_axis == 0 && Config::Get(Config::SYSCONF_WIDESCREEN))
+      value *= 0.78f;
     return std::max(0.0f, m_positive ? value : -value);
   }
 

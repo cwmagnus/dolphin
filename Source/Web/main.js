@@ -261,6 +261,9 @@ function startAudio() {
   gain.gain.value = ui.volume.value / 100;
   gain.connect(context.destination);
   audio = { context, gain };
+  // Says in the log whether sound plays: "suspended" means the browser is still waiting for a
+  // click or a key press in the page.
+  context.addEventListener('statechange', () => log(`Sound: ${context.state}`));
   context.audioWorklet.addModule('audio-worklet.js').then(() => {
     const node = new AudioWorkletNode(context, 'dolphin-audio',
                                       { numberOfInputs: 0, outputChannelCount: [2] });
@@ -268,6 +271,7 @@ function startAudio() {
     // in static storage: it stays inside this view when the memory grows later.
     node.port.postMessage({ buffer: Module.HEAPU8.buffer, ring: Module._dolphin_web_audio_ring() });
     node.connect(gain);
+    log(`Sound: ${context.state}, ${context.sampleRate} Hz, volume ${ui.volume.value}%`);
   }).catch((e) => log(`No sound: ${e}`, 'error'));
 }
 
