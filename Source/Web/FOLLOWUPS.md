@@ -466,3 +466,51 @@ MEMORY_REVIEW.md's claims against the code: the 16 MiB valid_block, texture and 
 are right; "code space 8 MiB" is 32 by default; "undo freed on web" is after the load, so it
 still counts in the peak; "decompress in chunks" needs the block change of point 3 first; the
 worker's extra memory is not Cached Interpreter code (about 2 MiB of that is kept).
+
+## 14. Radical ideas, researched (2026-12-14)
+
+Six read-only agents, one direction each; then the experiments that needed no code, on the test
+machine. Quick speed runs read lower than full ones (see Tools/web/TESTING.md).
+
+Measured:
+- Deterministic dual core for games that force single core (Core.GPUDeterminismMode =
+  fake-completion with CPUThread on: the CPU thread only preprocesses the FIFO, vertex loading
+  and drawing go to the video thread; Fifo.cpp). Race, quick runs, two each: single core 111.3%,
+  this mode 147.8%, plain dual core 153.8%. So about a third faster for the 98 games whose INI
+  forces single core, IF they are forced for FIFO timing, which this keeps. Not tested with any
+  of those games (none on the test machine). Next: boot a few of them with it.
+- Tier-up threshold (DOLPHIN_JITWASM_TIER_UP, 32 by default). Race:
+    threshold   wasm MiB   Node rss   Chrome renderer   speed (one full run)
+    32            82.7      1329       1282 - 1335       173.8%
+    500           66.8      1213       1189 - 1236       170.5%
+    5000          44.7      1098       1045 - 1133       160.0%
+  The speed is from 15 - 45 s after a state load, where a higher threshold costs most. Not
+  changed: 500 is 90 MiB for 2%. A threshold that rises as the cache fills could have both.
+- V8 with one compiler tier only (Node, --liftoff-only / --no-liftoff): rss 1318 / 1239 MiB
+  against 1329. Neither tier alone holds the memory; nothing to gain from steering tiers.
+
+Worth an experiment, by expected gain (estimates, not measured):
+1. Direct `return_call` for a linked exit whose target is in the same module, with the indirect
+   call as the fallback (V8 never inlines across instances and pays the table and instance
+   switch on every exit). +3 - 8% if a third of exits stay in their module; count them first
+   (DOLPHIN_JITWASM_COUNT).
+2. A typed, fixed-size table for block exits ((table N N (ref null $v))): V8 then drops the
+   signature compare and the length load. +1 - 2%. Needs typed function references (Chrome 119).
+3. Guest calls and returns as real WebAssembly calls and returns (depth-limited, falling back to
+   today's path): removes the return address stack work and makes returns predictable. +1 - 4%;
+   every "back to the dispatcher" becomes an unwind, and native stack depth needs a cap.
+4. Downcount as a parameter through the tail calls: +0.5 - 1.5%. Probe first with a wider
+   signature that passes values through unused; if that costs over 0.5%, drop it and 5.
+5. Hot GPRs (r1, r3, r4) as parameters: +0.5 - 1.5%, could be negative.
+6. Regions with several entries, so a block isn't compiled into many regions (45% of block
+   copies are duplicates): 100 - 250 MiB by estimate, 1 - 2% slower by estimate.
+7. A vertex loader specialised per format: +4 - 5% single core only.
+8. `f64x2.relaxed_madd` for fmadd where the machine fuses it: +1 - 2% in FP-heavy code.
+9. A compilation-hints section instead of the warm-up worker: only if Chrome has it on (not
+   confirmed for 159).
+
+Not worth it: HLE of SDK functions (all recognizable library code is 4 - 5% of the race; only a
+bulk memcpy loop, +1%); whole-function compilation beyond point 3 (regions already are that, and
+larger functions measured flat or worse); a flat or masked guest memory layout (see 12.1); lazy
+flags (CR already is); WebGPU (months, and the video thread is idle half the time); a thin WebGL
+glue (measured before); multi-memory, memory64, call_ref, wide arithmetic.
