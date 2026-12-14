@@ -129,8 +129,13 @@ not Safari yet. A second build without -sJSPI (readback path only) would cover t
 
 Open findings of the 12-agent correctness review (2026-12-13); the fixed ones are in
 c3240d1ba4 and 4d09e43a19:
-- Missing kart previews on Mario Kart Wii's vehicle screen (reported by the user, not yet
-  reproduced). Lead: in "Compile shaders in the background" mode, draws whose pipeline isn't
+- Missing kart previews on Mario Kart Wii's vehicle screen: FIXED 2026-12-14 by making
+  "Compile shaders in the background" off by default. Reproduced with the shader cache off:
+  empty in that mode, there with synchronous compiles. Cost with a cold cache: none through
+  the menus, about 0.8 s more pauses in all at a first race start (3.1 s against 2.3 s), once,
+  since the cache is saved. To make the mode safe it would have to draw a skipped draw before
+  an EFB copy captures it (or use the ubershaders for those draws). What was written before:
+  (reported by the user, not yet reproduced). Lead: in "Compile shaders in the background" mode, draws whose pipeline isn't
   ready are skipped while EFB copies still run, so a preview rendered once and copied keeps an
   old image; AsyncShaderCompiler retrieves finished programs strictly in order, once a frame,
   so one slow program holds back ready ones. Test with the setting off; fix by retrieving

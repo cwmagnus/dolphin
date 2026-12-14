@@ -246,8 +246,12 @@ ui.speedLimit.addEventListener('change', () => {
 
 // "Compile shaders in the background": Dolphin's "asynchronous (skip drawing)" shader mode, which
 // the browser makes possible by compiling in its GPU process (KHR_parallel_shader_compile).
-const BACKGROUND_SHADERS_KEY = 'dolphin.backgroundShaders';
-ui.backgroundShaders.checked = localStorage.getItem(BACKGROUND_SHADERS_KEY) !== 'off';
+// Off unless asked for: a draw whose shader is still compiling is skipped, and a game that draws
+// something once into a texture then keeps it empty (Mario Kart Wii's kart pictures on the vehicle
+// screen). The shader cache is saved, so waiting for a shader happens once per shader. The key
+// isn't the one from when this was on by default, so that nobody keeps that default.
+const BACKGROUND_SHADERS_KEY = 'dolphin.backgroundShaders2';
+ui.backgroundShaders.checked = localStorage.getItem(BACKGROUND_SHADERS_KEY) === 'on';
 ui.backgroundShaders.addEventListener('change', () => {
   localStorage.setItem(BACKGROUND_SHADERS_KEY, ui.backgroundShaders.checked ? 'on' : 'off');
 });
