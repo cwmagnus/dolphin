@@ -363,3 +363,72 @@ Research on each (seven read-only agents, 2026-12-13; nothing implemented yet):
    executed instructions and already v128); integer code doesn't pack; v128 locals for paired
    registers were measured three times and lost. Ceiling about +5%, realistic +0.5-1.5%. Gate
    first with an offline pairing count over a race profile with operands.
+
+## 13. Memory: where it goes and what to do (five code reviews, 2026-12-14)
+
+Measured (Mario Kart Wii race, Chrome on the test machine): renderer 1.6 - 2.1 GB, GPU process
+about 550 MB. Linear memory 540 MiB (512 at start), of which malloc has 270 - 290 handed out; V8
+keeps about 7 bytes per byte of JIT WebAssembly (86 - 96 MiB after a minute of the race). Sizes
+below are from constants in the code unless marked measured; "checked" means I read the code
+myself after the review.
+
+Ranked, cheapest and surest first:
+
+1. Stream buffers on WebGL: 120 MiB reserved, under 17 used (checked). BufferData allocates
+   `new u8[m_size]` for the vertex (48 MiB), index (8) and uniform (64) buffers and Map always
+   returns offset 0 (OGLStreamBuffer.cpp, VertexManagerBase.h:102-104, ProgramShaderCache.cpp:622),
+   so one upload's worth is all that is used: MAXVBUFFERSIZE, MAXIBUFFERSIZE * 2 and the three
+   constant blocks. Untouched pages cost address space and linear size more than resident memory.
+   Look at Map's callers for larger requests first (utility draws).
+2. State load keeps the undo copy until the load is done: about 100 MiB of a 258 MiB peak
+   (checked: State.cpp:822, freed at :853). Not taking it on the web loses the way back from a
+   failed load; headers are validated before. Linear memory never shrinks, so the peak stays.
+3. States are one LZ4 block: a load reads the whole compressed file (28 MiB) into memory, and
+   through WasmFS's OPFS blob read once more in JS; a save reserves LZ4_compressBound of the whole
+   state (about 100 MiB, State.cpp:340). Blocks of a few MiB fix both, and the reader already
+   loops over blocks.
+4. After 1 - 3, a lower INITIAL_MEMORY (512 MB now; the comment in DolphinNoGUI/CMakeLists.txt
+   says Mario Kart Wii ran in 256): up to 150 MiB less for GameCube games.
+5. Smaller, in linear memory: the Cached Interpreter's code space is 32 MiB, a game needs 5 - 10
+   (16 would do; watch for more cache clears); m_cpu_vertex_buffer and m_cpu_index_buffer, 16.5 MiB
+   zero-filled, are only used for draws that are culled whole; the texture decoding buffer starts
+   at 16 MiB; link_slots are 8 bytes per instruction, most unused (about 4 MiB).
+6. JIT code size (7 times its bytes in the browser), estimates from counting the emitters:
+   - the rare arms of floating-point loads and stores are in every copy: the scalar arm of paired
+     accesses (about 400 of psq_st's 1055 bytes, 240 of psq_l's 568), the NaN arm of lfs (70 of
+     236), the inexact arm of stfs (140 of 356). In helper functions: 9 - 12 MiB of WebAssembly
+     less, 60 - 85 MiB of process memory, nothing on the fast paths.
+   - the gather-pipe copy in stores only where a store has hit the pipe (respeculate): 4 - 5 MiB,
+     partly the same bytes. Measure in dual core.
+7. The helper worker's messages (measured, 64 MiB cache, renderer over 100 s): no helper at all
+   1.5 - 2.3 GB; first calls only 2.4 - 3.9; first calls and warm-up 1.7 - 4.8. Retiring the worker
+   every 32, 64 or 256 modules makes no difference, and sending bytes instead of modules is worse.
+   So the swing is what the messages leave on the page's main thread (a Module per message until
+   that thread collects), and there are many: one per module for first calls and one per hot
+   function for the warm-up, up to 65 per module. To try, in this order: one warm-up message per
+   module instead of per function; a MessagePort from the emulation thread to the worker, handed
+   over through the page once (posting needs no event loop; only the port passes through the
+   main thread).
+8. Cache policy: OnBlockDestroyed subtracts a function's bytes from the total, but V8 frees code
+   per module, when the last of its up to 64 functions is released. So the limit undercounts by
+   the dead functions in live modules, and hot blocks recompile into new modules at once. Count
+   installed bytes since the last clear to see how much. Evicting the oldest modules instead of
+   clearing everything would avoid the recompile storm and the two generations alive at a clear;
+   it needs each function's module number and block address in BlockData.
+9. GPU process: the code accounts for about 20 MiB of render targets at 640x528. The rest is
+   textures (kept 64 frames), GL programs for about 760 pipelines and Chrome itself; it takes a
+   memory-infra trace to split. From the code: the page's 2D canvas is at display size times
+   device pixel ratio (8 MiB a buffer at 1080p, 32 at 4K, two or three of them) and could be at
+   picture size; the 2560x1024 EFB encoding texture (10 MiB) is always made but only EFB copies
+   to RAM use it.
+
+Found fine: imports never tie one JIT module to another (they are all C++ helpers); the function
+table and Emscripten's mirror are nulled on release; ClearCache releases every function; game
+imports and state uploads stream to and from OPFS; the page's log is bounded; ubershaders aren't
+compiled in the default mode; the readback buffers exist only without direct presentation; the
+texel buffer isn't made on the web.
+
+MEMORY_REVIEW.md's claims against the code: the 16 MiB valid_block, texture and vertex buffers
+are right; "code space 8 MiB" is 32 by default; "undo freed on web" is after the load, so it
+still counts in the peak; "decompress in chunks" needs the block change of point 3 first; the
+worker's extra memory is not Cached Interpreter code (about 2 MiB of that is kept).
