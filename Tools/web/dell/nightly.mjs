@@ -64,21 +64,24 @@ async function selftest() {
     ['tier', 6, { DOLPHIN_JITWASM_TIER_UP: '3' }],
     ['verify', 6, { DOLPHIN_JITWASM_TIER_UP: '0', DOLPHIN_JITWASM_VERIFY: '1' }],
   ];
+  // All seeds at once: each run is one busy thread for a few seconds.
   let runs = 0, bad = 0;
+  const jobs = [];
   for (let seed = 1; seed <= 8; seed++) {
-    const jobs = variants.map(([name, core, env]) =>
-      runNode(emu(`/host/selftest_${seed}.dol`, ['-C', `Dolphin.Core.CPUCore=${core}`]), env, 20)
-        .then((r) => ({ name, core, r })));
-    for (const { name, core, r } of await Promise.all(jobs)) {
-      runs++;
-      const got = /checksum ([0-9a-f]+)/.exec(r.out)?.[1];
-      const want = expected.get(`${seed}/${core}`);
-      const difference = /\[verify\] DIFFERENCE/.test(r.err);
-      if (got !== want || difference) {
-        bad++;
-        say(`  selftest ${seed} ${name}: checksum ${got ?? 'none'}, expected ${want}` +
-            (difference ? ', verifier found a difference' : ''));
-      }
+    for (const [name, core, env] of variants) {
+      jobs.push(runNode(emu(`/host/selftest_${seed}.dol`, ['-C', `Dolphin.Core.CPUCore=${core}`]), env, 60)
+        .then((r) => ({ seed, name, core, r })));
+    }
+  }
+  for (const { seed, name, core, r } of await Promise.all(jobs)) {
+    runs++;
+    const got = /checksum ([0-9a-f]+)/.exec(r.out)?.[1];
+    const want = expected.get(`${seed}/${core}`);
+    const difference = /\[verify\] DIFFERENCE/.test(r.err);
+    if (got !== want || difference) {
+      bad++;
+      say(`  selftest ${seed} ${name}: checksum ${got ?? 'none'}, expected ${want}` +
+          (difference ? ', verifier found a difference' : ''));
     }
   }
   say(`selftest: ${runs} runs, ${bad ? `${bad} FAILED` : 'all checksums match'}`);
@@ -223,5 +226,8 @@ for (const [name, step] of [['selftest', selftest], ['verify', verify], ['consis
   }
 }
 const text = report.join('\n') + '\n';
-fs.writeFileSync(path.join(NIGHTLY, `${date}.txt`), text);
-fs.writeFileSync(path.join(NIGHTLY, 'latest.txt'), text);
+// --no-report: a quick check during the day (Tools/web/web-quick.sh) isn't the night's report.
+if (!process.argv.includes('--no-report')) {
+  fs.writeFileSync(path.join(NIGHTLY, `${date}.txt`), text);
+  fs.writeFileSync(path.join(NIGHTLY, 'latest.txt'), text);
+}

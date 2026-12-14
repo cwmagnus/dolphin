@@ -389,6 +389,13 @@ bytes on paths that never run don't cost seven times their size, so the estimate
 was wrong, and the gather-pipe half of the point isn't worth doing for memory. What the smaller
 code does give: the cache limit is reached later.
 
+Point 7 (2026-12-14): not needed any more. Under the stress setting (64 MiB cache, 100 s) the
+renderer swung between 2.4 and 5.3 GB before points 1 - 3 and stays at 1.5 - 2.3 GB since (builds
+compared the same hour, two or three runs each). A direct channel from the emulation thread to the
+helper worker (the page only passing on a MessagePort) worked and made no difference (1.3 - 2.3 GB
+either way), so it isn't in. Why the buffer and state fixes ended the swings isn't known; a guess
+is that the browser collects more eagerly when less is committed.
+
 Ranked, cheapest and surest first:
 
 1. Stream buffers on WebGL: 120 MiB reserved, under 17 used (checked). BufferData allocates

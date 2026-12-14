@@ -25,6 +25,26 @@ all the time, so whether discarded code is given back shows within a minute. Bot
 variant that passes their `--limit`: a few leaking runs at once use up the machine's memory, and
 everything on it then takes ten times as long.
 
+## While iterating: the quick checks
+
+Use these after every change; the longer runs only before a push.
+
+| Question | Command | Time |
+|---|---|---|
+| Does the game still do exactly the same? | `web-quick.sh` (Node build) | 80 s |
+| Is it faster or slower by 3% or more? | `web-speed.sh --quick old new` (web build) | 40 s a variant |
+| Do the pictures of one feature still match? | `web-fifo.sh --feature NAME` | 1 - 10 min |
+
+`web-quick.sh` runs the selftest (56 runs) and three deterministic 5-second pieces of a Mario
+Kart Wii race at the same time, and compares every timeslice of those with the traces kept by the
+last `web-quick.sh --bless`. A change that isn't meant to change what the game does must leave
+them the same; where one differs, `web-bisect.sh` shows the registers. `--env 'NAME=1'` checks a
+switch without a rebuild. A JIT change only needs the Node build for this (`build.ps1 -Node`).
+
+`web-speed.sh --quick` measures while the game is still warming up, so its numbers are lower than
+the full run's (about 150% where that says 174%): compare variants with each other, not with
+earlier results. It showed the return-address stack's 3.5% in one run.
+
 ## Setup
 
 `Tools/web/test.local.env` (not in git) names the test machine: `DOLPHIN_DELL=user@host` and
