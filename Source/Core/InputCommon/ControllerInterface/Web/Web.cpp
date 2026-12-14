@@ -89,9 +89,11 @@ public:
     // The emulated Wii Remote's default turning range reaches the sides of a 4:3 picture. Games
     // stretch the pointer's range with the picture in widescreen, where the pointer would be
     // further out sideways than the mouse. By how much differs between games: Mario Kart Wii's
-    // menu pointer is exact with 0.75 and Wii Sports' with 0.82, so this is in between.
+    // menu pointer is exact with 0.75 and Wii Sports' with 0.82. The larger one, so that the
+    // pointer reaches the sides in both; the page hides the browser's arrow over the picture, so
+    // the game's pointer is the only one.
     if (m_axis == 0 && Config::Get(Config::SYSCONF_WIDESCREEN))
-      value *= 0.78f;
+      value *= 0.82f;
     return std::max(0.0f, m_positive ? value : -value);
   }
 

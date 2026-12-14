@@ -607,3 +607,17 @@ Extended to floating-point, psq and lmw/stmw accesses with a displacement (the r
 loaded before their checks): correct (selftest, timelines), but the race is the same (179.7%
 against 179.6%, three pairs), so it was left out. Those accesses spend more on their other
 checks, and a pair of accesses gains nothing: only runs of three or more do.
+
+## 15. Half-second stalls that nothing in the stutter report explains
+
+On the Dell, Mario Kart Wii stalls for about 400-540 ms a few times in the first minutes after a
+state load, in a still menu as well as in a race. The `[hitch]` line shows no JIT and no shader
+time. A Chrome trace showed one long `CommandBuffer::Flush` task in the GPU process with the
+video thread waiting for it, and no ANGLE shader compile inside it.
+
+Ruled out by measurement: sound (`?sound=0`), input, Dolphin's shader cache, a single slow draw
+or framebuffer operation (every one was timed), and the way frames reach the canvas (a
+`bitmaprenderer` canvas stalled the same). Not tried in the menu: `DOLPHIN_WEB_NO_DIRECT=1`,
+which had no stall in one race run. The stalls did not happen in three runs under V8's sampling
+profiler, so that hasn't shown where the threads are. Whether this is what a first banana hit
+looks like on other machines is not known.

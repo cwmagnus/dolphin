@@ -140,6 +140,11 @@
       <div class="row" style="margin-top:8px">
         <label for="volume" title="How loud the game's sound is; all the way left is silent. Can be changed while a game runs. A browser only lets a page make sound after a click or a key press in it.">Volume</label>
         <input type="range" id="volume" min="0" max="100" value="100">
+        <button id="soundTest" title="Plays a short beep through the browser, without the emulator. If you can't hear it, the browser's or the computer's sound output is the problem (a muted tab or site, another output device).">Beep</button>
+      </div>
+      <div class="row" style="margin-top:4px">
+        <span id="soundStatus" title="Whether the game's sound reaches the browser. The bar is how loud the game is right now."></span>
+        <span style="display:inline-block;width:80px;height:6px;background:#333;vertical-align:middle"><span id="soundLevel" style="display:block;height:6px;width:0;background:#6c6"></span></span>
       </div>
       <div class="row" style="margin-top:8px">
         <label for="backgroundShaders" title="Compiles shaders the game hasn't used before in the background instead of pausing for them. Something drawn for the first time is then missing for a frame or two, and pictures a game draws only once (previews in menus) can stay empty. Takes effect at the next start.">

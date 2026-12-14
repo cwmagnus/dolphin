@@ -14,7 +14,7 @@
 const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
-  progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'), volume: $('volume'),
+  progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'), volume: $('volume'), soundStatus: $('soundStatus'), soundLevel: $('soundLevel'),
   backgroundShaders: $('backgroundShaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
@@ -272,8 +272,61 @@ function startAudio() {
     node.port.postMessage({ buffer: Module.HEAPU8.buffer, ring: Module._dolphin_web_audio_ring() });
     node.connect(gain);
     log(`Sound: ${context.state}, ${context.sampleRate} Hz, volume ${ui.volume.value}%`);
-  }).catch((e) => log(`No sound: ${e}`, 'error'));
+  }).catch((e) => {
+    audio.error = String(e);
+    log(`No sound: ${e}`, 'error');
+  });
 }
+
+// The emulator's sound ring (see audio-worklet.js): frames written, played and played as silence,
+// and the loudest sample among the last tenth of a second written (0 to 1).
+function soundRing() {
+  const ring = Module._dolphin_web_audio_ring();
+  const counters = new Uint32Array(Module.HEAPU8.buffer, ring, 5);
+  const samples = new Int16Array(Module.HEAPU8.buffer, ring + 20, counters[2] * 2);
+  const written = Atomics.load(counters, 0);
+  let peak = 0;
+  for (let i = 1; i <= 4800 * 2; i++) {
+    peak = Math.max(peak, Math.abs(samples[(written * 2 - i) & (samples.length - 1)]));
+  }
+  return { written, played: Atomics.load(counters, 1), missed: Atomics.load(counters, 4),
+           peak: peak / 32768 };
+}
+
+// Shown under the volume slider, so that "no sound" can be told apart: the browser not letting
+// the page play, the game being silent, or everything working here and the sound getting lost
+// after the browser (then the Beep button is silent too).
+let lastPlayed = 0;
+setInterval(() => {
+  if (!audio || !running) {
+    ui.soundStatus.textContent = SOUND ? '' : 'Sound is off (?sound=0)';
+    ui.soundLevel.style.width = '0';
+    return;
+  }
+  const { played, peak } = soundRing();
+  const moving = played !== lastPlayed;
+  lastPlayed = played;
+  ui.soundStatus.textContent =
+      audio.error ? `Sound failed: ${audio.error}` :
+      audio.context.state !== 'running' ? 'Sound is blocked by the browser: click the page' :
+      !moving ? 'Sound: starting…' :
+      peak === 0 ? 'Sound: playing (the game is silent)' : 'Sound: playing';
+  ui.soundLevel.style.width = `${Math.min(100, Math.round(Math.sqrt(peak) * 100))}%`;
+}, 250);
+
+// A beep straight to the browser's output, to check that without the emulator.
+$('soundTest').addEventListener('click', () => {
+  const context = audio?.context ?? new AudioContext();
+  context.resume();
+  const tone = context.createOscillator();
+  const gain = context.createGain();
+  gain.gain.value = 0.2 * ui.volume.value / 100;
+  tone.frequency.value = 440;
+  tone.connect(gain).connect(context.destination);
+  tone.start();
+  tone.stop(context.currentTime + 0.4);
+  tone.onended = () => { if (context !== audio?.context) context.close(); };
+});
 
 // A browser keeps a page silent until the user has clicked or typed in it. Starting a game is
 // normally that click; this covers the cases where it wasn't (a start by remote control).
@@ -366,6 +419,7 @@ function onStopped(code) {
   // Dolphin's global state isn't meant to be initialized twice in one process, so starting
   // another game requires a page reload.
   finished = true;
+  ui.screen.style.cursor = '';
   audio?.context.close();
   ui.title.textContent = '';
   ui.stats.textContent = '';
@@ -630,6 +684,12 @@ function onPointer(event) {
   const rect = ui.screen.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
   const clamp = (v) => Math.max(-1, Math.min(1, v));
+  // In a Wii game the game draws its own pointer, and that is the cursor: the browser's arrow is
+  // hidden over the picture. The two can't be made to coincide exactly, because each game scales
+  // the Wii Remote's pointing to the screen in its own way (see Cursor in Web.cpp). GameCube
+  // games (IDs starting with G, D or P) don't use the mouse and keep the arrow.
+  const id = /\(([A-Z0-9]{4,6})\)\s*$/.exec(ui.title.textContent)?.[1];
+  ui.screen.style.cursor = id && !/^[GDP]/.test(id) ? 'none' : '';
   Module._dolphin_web_set_cursor(clamp((event.clientX - rect.left) / rect.width * 2 - 1),
                                  clamp((event.clientY - rect.top) / rect.height * 2 - 1));
   for (let button = 0; button < 3; button++) setMouseButton(button, (event.buttons & (1 << button)) !== 0);
@@ -832,18 +892,10 @@ const remoteCommands = {
   },
   // Sets "Cap frame rate", like clicking it.
   // Whether sound is playing: the audio context's state, how many frames the emulator has
-  // written, the page has played and it played as silence for want of any, and the loudest sample in the ring (0 to 1).
+  // written, the page has played and it played as silence for want of any, and the loudest sample of the last tenth of a second (0 to 1).
   async audio() {
     if (!audio) return { state: 'none' };
-    const ring = Module._dolphin_web_audio_ring();
-    const counters = new Uint32Array(Module.HEAPU8.buffer, ring, 5);
-    const samples = new Int16Array(Module.HEAPU8.buffer, ring + 20, counters[2] * 2);
-    let peak = 0;
-    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
-    return { state: audio.context.state, written: Atomics.load(counters, 0),
-             played: Atomics.load(counters, 1), missed: Atomics.load(counters, 4),
-             peak: peak / 32768,
-             latency: audio.context.outputLatency };
+    return { state: audio.context.state, ...soundRing(), latency: audio.context.outputLatency };
   },
   async speedLimit({ on }) {
     ui.speedLimit.checked = !!on;
