@@ -375,7 +375,11 @@ myself after the review.
 Done (2026-12-14): points 1 - 3. Chrome's renderer in the race, 1.62 - 1.65 GB before and
 1.39 - 1.44 GB after; linear memory in Node after a state save and a load 451 MiB (540 before);
 race speed the same (174.1% against 173.7%); the 37 FIFO logs that expand lines and points
-render the same. Point 4 (a lower INITIAL_MEMORY) is next to try.
+render the same. Point 4 too: linear memory starts at 256 MB and grows in steps of 16 MB;
+the renderer is at 1.29 - 1.32 GB in the race (1.40 - 1.45 before), speed the same (173.9% against
+174.2%). A state saved in Chrome in the new blocks loads there and renders right. Together the
+four points took the renderer from about 1.63 to 1.31 GB. Not tried with a GameCube game (none
+on the test machine), where the lower start should save more.
 
 Ranked, cheapest and surest first:
 

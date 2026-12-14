@@ -69,14 +69,12 @@ if(EMSCRIPTEN)
   # host's working directory mounted at /host, for testing the core.
   set(DOLPHIN_WASM_ENVIRONMENT "web" CACHE STRING "Emscripten target environment: web or node")
   set_property(CACHE DOLPHIN_WASM_ENVIRONMENT PROPERTY STRINGS web node)
-  # Linear memory is committed up front at INITIAL_MEMORY and grows on demand to MAXIMUM_MEMORY
-  # (wasm32 address space is reserved either way, so growth is cheap). A smaller initial value
-  # matters on commit-constrained machines and in browsers; games rarely need more than a few
-  # hundred MB.
-  # 512MB verified sufficient for game workloads (Mario Kart Wii runs and grows on demand with
-  # 256MB initial); a smaller initial value keeps browser/machine memory commit down, and with
-  # ALLOW_MEMORY_GROWTH the extra is allocated lazily only when a game actually needs it.
-  set(DOLPHIN_WASM_INITIAL_MEMORY "512MB" CACHE STRING "Initial wasm linear memory size")
+  # Linear memory starts at INITIAL_MEMORY and grows on demand to MAXIMUM_MEMORY; it never
+  # shrinks. The start is counted against the process whether used or not, so it is below what
+  # any game needs and growth does the rest, in steps of 16 MB: the default adds a fifth each
+  # time, which would overshoot by up to 90 MB. A Wii game (Mario Kart Wii, with a state loaded
+  # and saved) ends at about 450 MB; GameCube games have 64 MB less emulated memory.
+  set(DOLPHIN_WASM_INITIAL_MEMORY "256MB" CACHE STRING "Initial wasm linear memory size")
   set(DOLPHIN_WASM_MAX_MEMORY "4GB" CACHE STRING "Maximum wasm linear memory size")
 
   target_link_options(dolphin-nogui PRIVATE
@@ -86,6 +84,7 @@ if(EMSCRIPTEN)
     -sPTHREAD_POOL_SIZE=8
     -sINITIAL_MEMORY=${DOLPHIN_WASM_INITIAL_MEMORY}
     -sALLOW_MEMORY_GROWTH
+    -sMEMORY_GROWTH_LINEAR_STEP=16MB
     -sMAXIMUM_MEMORY=${DOLPHIN_WASM_MAX_MEMORY}
     # cpp-optparse uses native WebAssembly exceptions (Externals/cpp-optparse/CMakeLists.txt).
     -fwasm-exceptions
