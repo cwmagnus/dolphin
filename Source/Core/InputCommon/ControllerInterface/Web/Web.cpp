@@ -31,8 +31,11 @@ std::array<std::atomic<bool>, KEY_NAMES.size()> s_keys{};
 class Key final : public ciface::Core::Device::Input
 {
 public:
-  explicit Key(u32 index) : m_index(index) {}
-  std::string GetName() const override { return KEY_NAMES[m_index]; }
+  explicit Key(u32 index, const char* alias = nullptr)
+      : m_index(index), m_name(alias ? alias : KEY_NAMES[index])
+  {
+  }
+  std::string GetName() const override { return m_name; }
   ControlState GetState() const override
   {
     return s_keys[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
@@ -40,6 +43,7 @@ public:
 
 private:
   u32 m_index;
+  const char* m_name;
 };
 
 // The mouse: its position over the canvas, -1 to 1 on each axis (y down), and three buttons
@@ -95,6 +99,14 @@ public:
   {
     for (u32 i = 0; i < KEY_NAMES.size(); i++)
       AddInput(new Key(i));
+    // The names the default Nunchuk mapping uses for C and Z.
+    for (u32 i = 0; i < KEY_NAMES.size(); i++)
+    {
+      if (std::strcmp(KEY_NAMES[i], "Ctrl") == 0)
+        AddInput(new Key(i, "Control_L"));
+      if (std::strcmp(KEY_NAMES[i], "Shift") == 0)
+        AddInput(new Key(i, "Shift_L"));
+    }
     for (u32 i = 0; i < s_mouse_buttons.size(); i++)
       AddInput(new MouseButton(i));
     for (u32 axis = 0; axis < 2; axis++)

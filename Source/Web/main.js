@@ -307,8 +307,8 @@ function boot(state = null) {
   ];
   log(`Starting ${selectedGame} (${ui.backend.value})`);
   setStatus('Running');
-  // What is plugged into the Wii Remote: -1 as configured (the Nunchuk), 0 nothing, 1 the Nunchuk.
-  Module._dolphin_web_set_wiimote_extension({ none: 0, nunchuk: 1 }[ui.extension.value] ?? -1);
+  // What is plugged into the Wii Remote: 0 nothing, 1 the Nunchuk.
+  Module._dolphin_web_set_wiimote_extension(ui.extension.value === 'none' ? 0 : 1);
   Module.callMain(args);
 }
 

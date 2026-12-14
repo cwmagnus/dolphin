@@ -188,6 +188,7 @@ void Wiimote::Reset()
     // The page's choice (nothing or the Nunchuk; some games refuse to go on with the wrong one).
     if (const int web_extension = ciface::Web::GetWiimoteExtensionOverride(); web_extension >= 0)
     {
+      // Selected too: each update takes the wanted extension from the selection.
       extension = static_cast<ExtensionNumber>(web_extension);
       m_attachments->SetSelectedAttachment(web_extension);
     }

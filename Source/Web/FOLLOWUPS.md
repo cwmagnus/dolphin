@@ -553,6 +553,22 @@ changed. Before it can be the default for the forced games: play them with it (n
 Remote's pointer and buttons, see 7), above all those whose INI says what dual core breaks
 (Red Steel 2 hangs on New Game; 14 INIs say "FIFO error"), and the GameCube ones (Pokemon XD).
 
+Played with it (2026-12-14, Chrome on the test machine, uncapped from a state saved in play, two
+runs each; single core / single-core timing / plain dual core):
+
+| Game, where | single | single-core timing | dual |
+|---|---|---|---|
+| Wii Sports, tennis match (serve, rally, replay) | 170 - 172% | 256 - 260% | 274 - 275% |
+| The Simpsons Game, first level, walking | 143 - 144% | 161 - 164% | no picture |
+
+The Simpsons Game from that state in plain dual core runs on but never draws a frame (the page's
+screenshot says "No frame was rendered"), which is what its INI forces single core for; with
+single-core timing it draws and plays the same as single core (new game, name entry, save,
+cutscene, walking with the Nunchuk stick). So in play it is behind plain dual core where that
+works (Wii Sports, as in Mario Kart Wii), ahead of single core in both, and it worked where
+plain dual core did not. Still two games of 98, a few minutes each: no long session, no
+GameCube game, none of the INIs that name a hang or a FIFO error.
+
 Larger modules made the default (2026-12-14): up to 512 functions a module and a 50 ms wait
 (were 64 and 4 ms). The race: 176.3% against 174.7% (three pairs, and ahead in the five pairs
 before with the switches). Chrome's renderer 1283 - 1320 MiB against 1309 - 1346. The quick
