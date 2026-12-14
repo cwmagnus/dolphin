@@ -201,8 +201,11 @@ private:
   s64 m_due_since_us = 0;
   bool m_compiling_pending = false;
   s64 m_pending_since_us = 0;
-  u32 m_batch_functions = 64;
-  s64 m_batch_wait_us = 4000;
+  // Up to 512 functions and a wait of 50 ms: the race of Mario Kart Wii is 0.7 - 0.9% faster than
+  // with 64 and 4 ms (jumps between functions of one module are cheaper than between modules),
+  // with the same pauses after a state load. Either one alone gains nothing.
+  u32 m_batch_functions = 512;
+  s64 m_batch_wait_us = 50000;
   // Blocks of a module the browser rejected: they stay in the Cached Interpreter.
   std::unordered_set<u32> m_failed_blocks;
 };

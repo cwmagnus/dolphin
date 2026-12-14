@@ -549,3 +549,11 @@ The page has it as a threading choice ("Dual core, single-core timing"); no game
 changed. Before it can be the default for the forced games: play them with it (needs the Wii
 Remote's pointer and buttons, see 7), above all those whose INI says what dual core breaks
 (Red Steel 2 hangs on New Game; 14 INIs say "FIFO error"), and the GameCube ones (Pokemon XD).
+
+Larger modules made the default (2026-12-14): up to 512 functions a module and a 50 ms wait
+(were 64 and 4 ms). The race: 176.3% against 174.7% (three pairs, and ahead in the five pairs
+before with the switches). Chrome's renderer 1283 - 1320 MiB against 1309 - 1346. The quick
+check's timelines are the same. Pauses over 45 s after a state load: 2.5 - 3.1 s in all against
+2.4 - 2.6 s, at a cold boot over 60 s 2.4 - 3.0 s against 1.4 - 3.2 s (two runs each; they
+vary more from run to run than between the two). Either setting alone gains nothing (174.1%,
+174.4%), and 512 with 16 ms measured slower (172.5%, two pairs), which isn't explained.
