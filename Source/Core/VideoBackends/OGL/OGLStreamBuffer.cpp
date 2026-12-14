@@ -3,6 +3,8 @@
 
 #include "VideoBackends/OGL/OGLStreamBuffer.h"
 
+#include <cstring>
+
 #include "Common/Align.h"
 #include "Common/MathUtil.h"
 #include "Common/MemoryUtil.h"
@@ -330,17 +332,48 @@ public:
   BufferData(u32 type, u32 size) : StreamBuffer(type, size)
   {
     glBindBuffer(m_buffertype, m_buffer);
+#ifndef __EMSCRIPTEN__
     m_pointer = new u8[m_size];
+    m_capacity = m_size;
+#endif
   }
 
   ~BufferData() override { delete[] m_pointer; }
-  std::pair<u8*, u32> Map(u32 size) override { return std::make_pair(m_pointer, 0); }
+  std::pair<u8*, u32> Map(u32 size) override
+  {
+#ifdef __EMSCRIPTEN__
+    // Every upload starts at offset 0, so the memory only has to hold the largest one, not the
+    // stream's size: 120 MiB for the vertex, index and uniform streams together, of which the
+    // web build (the one user of this class by default) fills 17 at most.
+    if (size > m_capacity)
+    {
+      delete[] m_pointer;
+      m_pointer = new u8[size];
+      m_capacity = size;
+    }
+#endif
+    return std::make_pair(m_pointer, 0);
+  }
   void Unmap(u32 used_size) override
   {
+#ifdef __EMSCRIPTEN__
+    // An upload can be longer than what was mapped (the line and point expansion makes the vertex
+    // buffer as long as its indices reach, see VertexManager::CommitBuffer).
+    if (used_size > m_capacity)
+    {
+      u8* const larger = new u8[used_size]();
+      if (m_capacity != 0)
+        std::memcpy(larger, m_pointer, m_capacity);
+      delete[] m_pointer;
+      m_pointer = larger;
+      m_capacity = used_size;
+    }
+#endif
     glBufferData(m_buffertype, used_size, m_pointer, GL_STREAM_DRAW);
   }
 
-  u8* m_pointer;
+  u8* m_pointer = nullptr;
+  u32 m_capacity = 0;
 };
 
 // Chooses the best streaming method based on the supported extensions and known issues

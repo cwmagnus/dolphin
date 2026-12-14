@@ -372,6 +372,11 @@ keeps about 7 bytes per byte of JIT WebAssembly (86 - 96 MiB after a minute of t
 below are from constants in the code unless marked measured; "checked" means I read the code
 myself after the review.
 
+Done (2026-12-14): points 1 - 3. Chrome's renderer in the race, 1.62 - 1.65 GB before and
+1.39 - 1.44 GB after; linear memory in Node after a state save and a load 451 MiB (540 before);
+race speed the same (174.1% against 173.7%); the 37 FIFO logs that expand lines and points
+render the same. Point 4 (a lower INITIAL_MEMORY) is next to try.
+
 Ranked, cheapest and surest first:
 
 1. Stream buffers on WebGL: 120 MiB reserved, under 17 used (checked). BufferData allocates

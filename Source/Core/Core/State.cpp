@@ -335,8 +335,16 @@ static void CompressBufferToFile(std::span<const u8> raw_buffer, File::IOFile& f
   {
     const u64 bytes_left_to_compress = raw_buffer.size() - total_bytes_compressed;
 
+#ifdef __EMSCRIPTEN__
+    // Blocks of a few megabytes, not the whole state in one: the buffer for a block's worst case
+    // is as large as its input (100 MiB for a Wii game), and a load reads each compressed block
+    // into memory whole. Linear memory never shrinks, so such peaks stay. The format is the same.
+    constexpr u64 MAX_BLOCK_SIZE = 4 * 1024 * 1024;
+#else
+    constexpr u64 MAX_BLOCK_SIZE = LZ4_MAX_INPUT_SIZE;
+#endif
     const int bytes_to_compress =
-        static_cast<int>(std::min(static_cast<u64>(LZ4_MAX_INPUT_SIZE), bytes_left_to_compress));
+        static_cast<int>(std::min(MAX_BLOCK_SIZE, bytes_left_to_compress));
     Common::UniqueBuffer<char> compressed_buffer(LZ4_compressBound(bytes_to_compress));
     const int compressed_len = LZ4_compress_default(
         reinterpret_cast<const char*>(raw_buffer.data()) + total_bytes_compressed,
@@ -819,7 +827,12 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   auto& movie = system.GetMovie();
   if (!movie.IsJustStartingRecordingInputFromSaveState())
   {
+#ifndef __EMSCRIPTEN__
+    // Not on the web: the copy is as large as the emulated memory (about 100 MiB for a Wii game),
+    // it is there for the whole load, and linear memory never shrinks. Nothing there can ask for
+    // the undo; it was only for a load that fails, after which the game is in an unknown state.
     SaveToBuffer(system, s_undo_load_buffer);
+#endif
     const std::string dtmpath = File::GetUserPath(D_STATESAVES_IDX) + "undo.dtm";
     if (movie.IsMovieActive())
       movie.SaveRecording(dtmpath);
@@ -846,12 +859,6 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   {
     if (loaded_successfully)
     {
-#ifdef __EMSCRIPTEN__
-      // The copy for undoing the load is as large as the emulated memory (about 100 MiB for a Wii
-      // game), there's no way to ask for the undo on the web, and memory is scarce there. It was
-      // only needed in case the load failed.
-      s_undo_load_buffer.reset();
-#endif
       const std::filesystem::path temp_filename(StringToPath(filename));
       Core::DisplayMessage(
           fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
@@ -869,8 +876,10 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
     {
       Core::DisplayMessage("The savestate could not be loaded", OSD::Duration::NORMAL);
 
+#ifndef __EMSCRIPTEN__
       // since we could be in an inconsistent state now (and might crash or whatever), undo.
       UndoLoadState(system);
+#endif
     }
   }
 
