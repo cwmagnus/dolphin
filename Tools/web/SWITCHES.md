@@ -24,6 +24,7 @@ Turn a feature off, for comparisons:
 | `NO_SIMD` | Paired singles one lane at a time instead of v128 |
 | `NO_INLINE_QUANT` | Quantized psq_l/psq_st always through helpers |
 | `INLINE_FP_RARE` | The rare cases of FP loads and stores (NaNs, inexact values) inline in every load and store instead of in helpers (10% more WebAssembly) |
+| `NO_PAGE_REUSE` | Every inline load and store looks its page up, instead of reusing the entry of the access before it through the same base register |
 | `NO_GATHER_PIPE` | FIFO writes through the MMU |
 | `NO_WARMUP` | No TurboFan warm-up calls on the helper worker |
 | `NO_FIRST_CALLS` | New functions' first calls on the CPU thread |

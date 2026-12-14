@@ -564,3 +564,11 @@ to the entry instead of masking the offset in the page first (two instructions f
 access). The race: 178.3% against 175.2% with $DOLPHIN_WEB_NO_BIASED_PAGES (three pairs, ahead
 in each). Selftest and the quick check's timelines unchanged; Wii Sports and The Simpsons Game
 boot to their title screens.
+
+Page reuse (2026-12-14, done): an integer load or store with a displacement, through the same
+base register as the one before it in the block, uses that one's page table entry (from a
+second table that is null for pages at the edge of a mapping, so it stays exact; without an
+entry it looks the page up). The race: 179.4% against 177.8% with $DOLPHIN_JITWASM_NO_PAGE_REUSE
+(three pairs). The Simpsons Game in single core: 175 - 183% against 175 - 178% (two runs each);
+a first version that took the slow path without an entry was 6% slower there, so that game's
+hot data is in an edge page. Not done yet for indexed, floating-point and lmw/stmw accesses.

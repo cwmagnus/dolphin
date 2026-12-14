@@ -89,6 +89,16 @@ public:
   // for JitWasm's inline loads and stores, 0.x% of a game's speed. $DOLPHIN_WEB_NO_BIASED_PAGES
   // turns it off. A page whose biased pointer would be null is left unmapped (the slow path).
   static bool PageMappingsAreBiased();
+  // With biased entries, each table is followed by a second one (PAGE_REUSE_TABLE_OFFSET bytes
+  // after its base) with the same entries, except null for a page whose neighbours aren't both
+  // mapped alike (same biased pointer). An access through a non-null entry of it may be followed
+  // by one up to a page away with the same entry, without a lookup (see JitWasm's page reuse).
+#ifdef __EMSCRIPTEN__
+  static constexpr size_t PAGE_MAPPING_TABLES = 2;
+#else
+  static constexpr size_t PAGE_MAPPING_TABLES = 1;
+#endif
+  static constexpr size_t PAGE_REUSE_TABLE_OFFSET = PowerPC::BAT_PAGE_COUNT * sizeof(void*);
   u8* GetPhysicalPageMappingsBase() const { return m_physical_page_mappings_base; }
   u8* GetLogicalPageMappingsBase() const { return m_logical_page_mappings_base; }
 
@@ -280,8 +290,10 @@ private:
   std::map<u32, LogicalMemoryView> m_dbat_mapped_entries;
   std::map<u32, LogicalMemoryView> m_page_table_mapped_entries;
 
-  std::array<void*, PowerPC::BAT_PAGE_COUNT> m_physical_page_mappings{};
-  std::array<void*, PowerPC::BAT_PAGE_COUNT> m_logical_page_mappings{};
+  using PageMappingTable = std::array<void*, PowerPC::BAT_PAGE_COUNT * PAGE_MAPPING_TABLES>;
+  PageMappingTable m_physical_page_mappings{};
+  PageMappingTable m_logical_page_mappings{};
+  static void UpdatePageReuseTable(PageMappingTable& table);
 
   // If the host page size is larger than the guest page size, these two maps are used
   // to keep track of which guest pages can be combined and mapped as one host page.

@@ -811,6 +811,8 @@ public:
     exit_target = f.AddLocal(ValType::I32);
     exit_fn = f.AddLocal(ValType::I32);
     entry = f.AddLocal(ValType::I32);
+    page_entry = f.AddLocal(ValType::I32);
+    page_index = f.AddLocal(ValType::I32);
     a = f.AddLocal(ValType::I32);
     b = f.AddLocal(ValType::I32);
     cr = f.AddLocal(ValType::I64);
@@ -1464,6 +1466,99 @@ public:
       f.Emit(Op::I32And);
     }
     f.Emit(Op::I32Add);
+  }
+
+  // Page reuse: a load or store through the same base register as the one before it in the
+  // block (the register not written in between) uses that one's page table entry instead of
+  // looking its own page up. The entry comes from the page reuse table (see Memmap.h), which is
+  // null for a page at the edge of a run of pages mapped alike: so the second address, less
+  // than a page from the first, is in that run, where entry + address is right. The first
+  // access pays a second load for it, only when an access that reuses it follows.
+  // $DOLPHIN_JITWASM_NO_PAGE_REUSE turns it off.
+  static bool UsePageReuse()
+  {
+    static const bool use = std::getenv("DOLPHIN_JITWASM_NO_PAGE_REUSE") == nullptr &&
+                            Memory::MemoryManager::PageMappingsAreBiased() &&
+                            Memory::MemoryManager::PAGE_MAPPING_TABLES > 1;
+    return use;
+  }
+  static bool IsIntegerDFormAccess(UGeckoInstruction inst)
+  {
+    return (inst.OPCD >= 32 && inst.OPCD <= 45);
+  }
+  // Integer instructions with an immediate: no other paths, no calls.
+  static bool IsPlainImmediateOp(UGeckoInstruction inst)
+  {
+    const u32 opcd = inst.OPCD;
+    return (opcd >= 7 && opcd <= 15 && opcd != 9) || (opcd >= 20 && opcd <= 29 && opcd != 22);
+  }
+  // The instructions being compiled, for looking ahead.
+  const PPCAnalyst::CodeOp* cur_code = nullptr;
+  u32 cur_index = 0;
+  u32 cur_count = 0;
+  // Whether the next access through `ra` reuses this one's page entry (as the loop in
+  // CompileBlock will decide it).
+  bool NextAccessReuses(u32 ra) const
+  {
+    if (!UsePageReuse() || ra == 0 || !cur_code)
+      return false;
+    for (u32 j = cur_index + 1; j < cur_count; j++)
+    {
+      const PPCAnalyst::CodeOp& next = cur_code[j];
+      if (IsIntegerDFormAccess(next.inst))
+        return next.inst.RA == ra;
+      if (!IsPlainImmediateOp(next.inst) || next.regsOut[ra])
+        return false;
+    }
+    return false;
+  }
+  // The base register whose last access's reuse entry is in local page_entry, or -1.
+  int cached_page_ra = -1;
+  // Set by the instructions that leave cached_page_ra as they want it.
+  bool keep_cached_page = false;
+  bool reuse_page = false;
+  bool page_entry_set = false;
+  // entry = page_mappings[ea >> BAT_INDEX_SHIFT] (or the reuse entry of the access before); left
+  // on the stack too. `keep_for` is the base register if a later access may reuse it.
+  void PushPageEntry(std::optional<u32> keep_for = {})
+  {
+    page_entry_set = false;
+    if (reuse_page)
+    {
+      // Without a reuse entry (a page at an edge, or not mapped), look the page up after all.
+      page_entry_set = true;
+      f.LocalGet(page_entry);
+      f.LocalTee(entry);
+      f.Emit(Op::I32Eqz);
+      f.IfUnlikely();
+      f.LocalGet(ea);
+      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+      f.Emit(Op::I32ShrU);
+      f.I32Const(2);
+      f.Emit(Op::I32Shl);
+      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+      f.LocalSet(entry);
+      f.End();
+      f.LocalGet(entry);
+      return;
+    }
+    f.LocalGet(ea);
+    f.I32Const(PowerPC::BAT_INDEX_SHIFT);
+    f.Emit(Op::I32ShrU);
+    f.I32Const(2);
+    f.Emit(Op::I32Shl);
+    if (keep_for && NextAccessReuses(*keep_for))
+    {
+      page_entry_set = true;
+      f.LocalTee(page_index);
+      f.Load(Op::I32Load,
+             Ptr(c.page_mappings) + static_cast<u32>(Memory::MemoryManager::PAGE_REUSE_TABLE_OFFSET),
+             2);
+      f.LocalSet(page_entry);
+      f.LocalGet(page_index);
+    }
+    f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
+    f.LocalTee(entry);
   }
 
   void CountExit(u32 kind)
@@ -2351,14 +2446,7 @@ public:
     f.Block();
     if (c.page_mappings)
     {
-      // entry = page_mappings[ea >> BAT_INDEX_SHIFT]
-      f.LocalGet(ea);
-      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
-      f.Emit(Op::I32ShrU);
-      f.I32Const(2);
-      f.Emit(Op::I32Shl);
-      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
-      f.LocalTee(entry);
+      PushPageEntry(update || ra == rd ? std::nullopt : std::optional<u32>(ra));
       f.IfLikely();
       PushHostAddress();
       f.Load(load_op, 0, 0);
@@ -2430,13 +2518,7 @@ public:
     f.Block();
     if (c.page_mappings)
     {
-      f.LocalGet(ea);
-      f.I32Const(PowerPC::BAT_INDEX_SHIFT);
-      f.Emit(Op::I32ShrU);
-      f.I32Const(2);
-      f.Emit(Op::I32Shl);
-      f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
-      f.LocalTee(entry);
+      PushPageEntry(update ? std::nullopt : std::optional<u32>(ra));
       f.IfLikely();
       PushHostAddress();
       if (VerifyMode())
@@ -5056,7 +5138,12 @@ public:
         return false;  // invalid forms; let the Interpreter decide
       const u32 size = inst.OPCD <= 33 ? 4 : inst.OPCD <= 35 ? 1 : 2;
       ComputeEA(inst.RA, static_cast<s32>(inst.SIMM_16));
+      page_entry_set = false;
+      reuse_page = UsePageReuse() && cached_page_ra == static_cast<int>(inst.RA);
       EmitLoad(inst.RD, size, inst.OPCD >= 42, update, inst.RA);
+      reuse_page = false;
+      cached_page_ra = update || inst.RA == inst.RD || !page_entry_set ? -1 : static_cast<int>(inst.RA);
+      keep_cached_page = true;
       return true;
     }
     case 36:  // stw
@@ -5071,7 +5158,12 @@ public:
         return false;
       const u32 size = inst.OPCD <= 37 ? 4 : inst.OPCD <= 39 ? 1 : 2;
       ComputeEA(inst.RA, static_cast<s32>(inst.SIMM_16));
+      page_entry_set = false;
+      reuse_page = UsePageReuse() && cached_page_ra == static_cast<int>(inst.RA);
       EmitStore(inst.RS, size, update, inst.RA);
+      reuse_page = false;
+      cached_page_ra = update || !page_entry_set ? -1 : static_cast<int>(inst.RA);
+      keep_cached_page = true;
       return true;
     }
     default:
@@ -5728,6 +5820,7 @@ public:
     bool ended = false;
     const PPCAnalyst::CodeOp* last_branch = nullptr;
     ps_single_lanes = {};
+    cached_page_ra = -1;
     for (u32 i = 0; i < num_instructions && !ended; i++)
     {
       const PPCAnalyst::CodeOp& op = code_buffer[i];
@@ -5821,7 +5914,19 @@ public:
       current_address = op.address;
       exceptions_checked = false;
       op_may_go_slow = false;
+      keep_cached_page = false;
+      cur_code = code_buffer.data();
+      cur_index = i;
+      cur_count = num_instructions;
       const bool inlined = EmitInline(op);
+      // Only loads, stores and plain integer instructions with an immediate (which have no
+      // other paths and call nothing) keep the page entry, unless they write the base register.
+      if (!keep_cached_page)
+      {
+        const bool plain = inlined && IsPlainImmediateOp(op.inst);
+        if (!plain || (cached_page_ra >= 0 && op.regsOut[cached_page_ra]))
+          cached_page_ra = -1;
+      }
       if (!inlined)
       {
         if (batching)
@@ -6140,7 +6245,7 @@ private:
   std::vector<u32>& imports;
   u32 type_v, type_i, type_ii, type_ii_i, type_iii, type_iiii, type_iiii_i;
   // Scratch locals.
-  u32 ea, value, entry, a, b, cr;
+  u32 ea, value, entry, page_entry, page_index, a, b, cr;
   // Floating point scratch locals: i64 bit patterns and f64 operands / results.
   u32 bits0, bits1, fa, fb, fc, fr0, fr1;
   u32 va, vb, vc, vr;

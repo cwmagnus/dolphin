@@ -190,6 +190,7 @@ void MemoryManager::Init()
     }
   }
 
+  UpdatePageReuseTable(m_physical_page_mappings);
   m_physical_page_mappings_base = reinterpret_cast<u8*>(m_physical_page_mappings.data());
   m_logical_page_mappings_base = reinterpret_cast<u8*>(m_logical_page_mappings.data());
 
@@ -348,6 +349,20 @@ void MemoryManager::UpdateDBATMappings(const PowerPC::BatTable& dbat_table)
         }
       }
     }
+  }
+  UpdatePageReuseTable(m_logical_page_mappings);
+}
+
+void MemoryManager::UpdatePageReuseTable(PageMappingTable& table)
+{
+  if (PAGE_MAPPING_TABLES < 2)
+    return;
+  const size_t count = PowerPC::BAT_PAGE_COUNT;
+  for (size_t i = 0; i < count; i++)
+  {
+    const bool inner = PageMappingsAreBiased() && i > 0 && i + 1 < count && table[i] != nullptr &&
+                       table[i - 1] == table[i] && table[i + 1] == table[i];
+    table[(count * (PAGE_MAPPING_TABLES - 1)) + i] = inner ? table[i] : nullptr;
   }
 }
 
