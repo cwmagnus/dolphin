@@ -21,20 +21,46 @@ if (!process.env.DOLPHIN_NO_BRANCH_HINTS) {
 }
 
 // $DOLPHIN_MEM_REPORT=<seconds> prints the size of the linear memory and the process's memory
-// at that interval, to tell the emulator's own allocations from the engine's (JIT code).
+// at that interval, to tell the emulator's own allocations from the engine's (JIT code): the
+// linear memory and what malloc has handed out of it, the process's resident memory and its
+// peak so far, and V8's JavaScript heap (Tools/web/web-memory.sh compares these across variants).
 if (process.env.DOLPHIN_MEM_REPORT && !ENVIRONMENT_IS_PTHREAD) {
-  setInterval(() => {
+  let peak = 0;
+  const mb = (bytes) => (bytes / 1048576).toFixed(0);
+  const report = () => {
     const m = process.memoryUsage();
-    const mb = (bytes) => (bytes / 1048576).toFixed(0);
+    peak = Math.max(peak, m.rss);
     console.log(`[mem] linear ${mb(wasmMemory.buffer.byteLength)} MiB  ` +
-                `malloc ${mb(Module['_dolphin_web_malloc_in_use']())} MiB  rss ${mb(m.rss)} MiB`);
-  }, 1000 * Number(process.env.DOLPHIN_MEM_REPORT)).unref();
+                `malloc ${mb(Module['_dolphin_web_malloc_in_use']())} MiB  rss ${mb(m.rss)} MiB  ` +
+                `peak ${mb(peak)} MiB  jsheap ${mb(m.heapTotal)} MiB`);
+  };
+  // Sampled often so that short peaks (a state load) show; printed at the interval. Past
+  // $DOLPHIN_MEM_LIMIT_MB the run stops (exit code 4) rather than push the machine into swapping.
+  const limit = Number(process.env.DOLPHIN_MEM_LIMIT_MB || 0) * 1048576;
+  setInterval(() => {
+    peak = Math.max(peak, process.memoryUsage().rss);
+    if (limit && peak > limit) {
+      report();
+      console.log(`[mem] over the limit of ${mb(limit)} MiB, stopping`);
+      process.exit(4);
+    }
+  }, 100).unref();
+  setInterval(report, 1000 * Number(process.env.DOLPHIN_MEM_REPORT)).unref();
 }
 
 // Optimizes JIT functions off the emulation thread, like the page does with
 // Source/Web/jit-warmup-worker.js (see WarmUpCalls in JitWasm.cpp).
+// Replaced every JIT_WORKER_MODULES messages: only a worker's end frees the modules it was sent
+// (see jit-warmup-worker.js). $DOLPHIN_JITWASM_NO_WORKER_RECYCLE keeps one for the whole run.
 let jitWarmUpWorker;
+let jitWarmUpMessages = 0;
+const JIT_WORKER_MODULES = process.env.DOLPHIN_JITWASM_NO_WORKER_RECYCLE ? Infinity : 256;
 function getJitWarmUpWorker() {
+  if (jitWarmUpWorker && ++jitWarmUpMessages > JIT_WORKER_MODULES) {
+    jitWarmUpWorker.postMessage({ retire: true });
+    jitWarmUpWorker = null;
+    jitWarmUpMessages = 0;
+  }
   if (!jitWarmUpWorker) {
     const { Worker } = require('worker_threads');
     jitWarmUpWorker = new Worker(`
@@ -42,7 +68,8 @@ function getJitWarmUpWorker() {
       const warmUp = new WebAssembly.Global({ value: 'i32', mutable: false }, 1);
       const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
       const unused = () => 0;
-      parentPort.on('message', ({ module, numFuncs, calls, index, memory, count, number, called }) => {
+      parentPort.on('message', ({ module, numFuncs, calls, index, memory, count, number, called, retire }) => {
+        if (retire) process.exit(0);
         const env = { m: memory, t: table, w: warmUp };
         for (let i = 0; i < numFuncs; i++) env['f' + i] = unused;
         if (number) {
@@ -51,7 +78,12 @@ function getJitWarmUpWorker() {
             const exports = new WebAssembly.Instance(module, { e: env }).exports;
             for (let i = 0; i < count; i++) exports['b' + i]();
           } finally {
-            Atomics.store(new Uint32Array(memory.buffer), called >> 2, number);
+            const heap = new Uint32Array(memory.buffer);
+            for (;;) {
+              const old = Atomics.load(heap, called >> 2);
+              if (((number - old) | 0) <= 0 ||
+                  Atomics.compareExchange(heap, called >> 2, old, number) === old) break;
+            }
           }
           return;
         }

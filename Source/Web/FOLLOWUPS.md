@@ -35,6 +35,28 @@ account for it (no JIT, 9 shaders in 7 ms). Not looked at yet.
 
 ## 3. First calls in the worker cost memory
 
+Discarded JIT code and the helper worker (2026-12-13): the worker never freed a module it was
+sent. Its instances are garbage at once, but it allocates too little for V8 to collect it, and
+until then the module's compiled code stays although the JIT dropped it. Nothing showed while the
+JIT's cache (128 MiB of WebAssembly, which a race fills to 96 MiB in a minute) wasn't cleared;
+with a 32 MiB cache Chrome's renderer grew by 50 MiB a second to 9.3 GB in 160 s. So every cache
+clear, state load and invalidation left its code behind for good. Now the page retires the worker
+every 256 modules (it finishes what it has and closes, which frees them): with a 64 MiB cache the
+renderer moves between 2.6 and 4.8 GB over 100 s where it grew to 5.5 GB and on; race speed is the
+same (174.2% against 173.6%).
+- What is left: the modules also pass through the page's main thread on their way to the worker
+  (the emulation thread's postMessage goes there), and stay alive there until the page collects
+  garbage, which is where the peaks of 4.8 GB come from. To try: send the worker the module's
+  bytes (a transferred ArrayBuffer) instead of the module; V8 gives the same compiled module for
+  the same bytes while it is alive. The warm-up message would need the bytes too.
+- Not a way out: a worker started by the emulation thread itself. That thread never returns to
+  its event loop, and its workers are never cleaned up (13 GB in 80 s, then the tab crashed).
+- Forced collections on the emulation thread free nothing: it isn't that thread holding them.
+- Measured in Node 24 (Tools/web/web-memory.sh, 60 s of the race): the process is 1.4 GB, of which
+  linear memory 540 MiB; with the JIT never compiling, 0.8 GB. So V8's code for 86 MiB of
+  WebAssembly is about 0.6 GB, 7 bytes per byte, not the 15 measured under Node 20, whose own
+  leak (modules importing a table were never freed) was in that number.
+
 Having the warm-up worker make each new function's first call costs 100 - 140 MiB in Chrome's
 renderer after 90 s of a race (220 MiB in Node). It is the calls, not the worker's instances:
 instantiating without calling costs nothing. A forced collection in the worker gets about half

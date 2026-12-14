@@ -11,11 +11,19 @@ switches (SWITCHES.md), so one build covers both sides of an A/B.
 | Rendering (FIFO-CI logs) | `web-fifo.sh` | Chrome pages 2 and 3 |
 | Speed | `web-speed.sh` | Chrome page 1, pages 2 and 3 closed |
 | Where two variants first differ | `web-bisect.sh` | Node on the Dell, deterministic |
+| Where memory goes | `web-memory.sh` (Node), `web-page-memory.sh` (Chrome's renderer) | the Dell |
 | Copying builds | `web-deploy.sh` | |
 | Everything, every night | `dell/nightly.mjs` (scheduled task DolphinNightly, 03:00) | the Dell |
 
-Node is for correctness only: Node 20 on the Dell ignores branch hints, so its speed doesn't
-match Chrome's.
+Node is for correctness only: its speed doesn't match Chrome's. The Dell has Node 24 (since
+2026-12-13). Node 20 never freed a WebAssembly module that imported a function table
+(`dell/wasm-release-test.mjs` shows it in 20 s), so its memory numbers for this build meant
+nothing.
+
+Memory tests: a small JIT cache (`DOLPHIN_JITWASM_CACHE_MB=32` or 64) makes the JIT discard code
+all the time, so whether discarded code is given back shows within a minute. Both scripts stop a
+variant that passes their `--limit`: a few leaking runs at once use up the machine's memory, and
+everything on it then takes ten times as long.
 
 ## Setup
 

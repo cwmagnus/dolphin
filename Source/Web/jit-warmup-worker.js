@@ -34,6 +34,18 @@ function step() {
     }
   }
   if (queue.length > 0) setTimeout(step, STEP_MS);
+  else if (retired) close();
+}
+
+// The newest module called so far, never an older one: a retired worker finishing its queue and
+// its replacement store at the same time.
+function storeCalled(memory, called, number) {
+  const heap = new Uint32Array(memory.buffer);
+  for (;;) {
+    const old = Atomics.load(heap, called >> 2);
+    if (((number - old) | 0) <= 0) return;
+    if (Atomics.compareExchange(heap, called >> 2, old, number) === old) return;
+  }
 }
 
 // A new module (see dolphin_jit_wasm_install): the browser compiles a function at its first call,
@@ -47,11 +59,23 @@ function firstCalls({ module, numFuncs, count, number, called, memory }) {
     const exports = new WebAssembly.Instance(module, { e: env }).exports;
     for (let i = 0; i < count; i++) exports['b' + i]();
   } finally {
-    Atomics.store(new Uint32Array(memory.buffer), called >> 2, number);
+    storeCalled(memory, called, number);
   }
 }
 
+// A worker never frees the modules it was sent: its instances of them are garbage, but nothing
+// here allocates enough for the browser to collect it, and until then they keep the modules'
+// compiled code alive after the JIT has dropped it (gigabytes once the JIT's cache has been
+// cleared a few times). So the page retires each worker after some modules (see main.js): it
+// finishes what it has and closes, which frees them all.
+let retired = false;
+
 onmessage = ({ data }) => {
+  if (data.retire) {
+    retired = true;
+    if (queue.length === 0) close();
+    return;
+  }
   if (data.number) {
     firstCalls(data);
     return;

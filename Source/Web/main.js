@@ -310,8 +310,23 @@ function onStopped(code) {
   updateButtons();
 }
 
-// Helper worker for Module.dolphinJitWarmUp.
+// Helper worker for Module.dolphinJitWarmUp and dolphinJitFirstCalls. It is replaced every
+// JIT_WORKER_MODULES messages, because only its end frees the modules it was sent (see
+// jit-warmup-worker.js); the old one finishes what it has first. It has to be this thread's
+// worker: the emulation thread never returns to its event loop, and workers it starts are never
+// cleaned up (13 GB within 80 s of a race with a 32 MiB JIT cache).
 let jitWarmUpWorker;
+let jitWarmUpMessages = 0;
+const JIT_WORKER_MODULES = 256;
+function postToJitWorker(message) {
+  if (jitWarmUpWorker && ++jitWarmUpMessages > JIT_WORKER_MODULES) {
+    jitWarmUpWorker.postMessage({ retire: true });
+    jitWarmUpWorker = null;
+    jitWarmUpMessages = 0;
+  }
+  jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
+  jitWarmUpWorker.postMessage(message);
+}
 
 // The newest frame from the rendering thread that hasn't been shown: { memory, pixels, width,
 // height }, RGBA in linear memory with the bottom row first (see dolphin_webgl_present in
@@ -428,12 +443,10 @@ var Module = {
   // Called from the rendering thread via library_dolphin.js.
   // Optimizes JIT functions off the emulation thread (see WarmUpCalls in JitWasm.cpp).
   dolphinJitFirstCalls: (module, numFuncs, count, number, called, memory) => {
-    jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
-    jitWarmUpWorker.postMessage({ module, numFuncs, count, number, called, memory });
+    postToJitWorker({ module, numFuncs, count, number, called, memory });
   },
   dolphinJitWarmUp: (module, numFuncs, calls, index, memory) => {
-    jitWarmUpWorker ??= new Worker('jit-warmup-worker.js');
-    jitWarmUpWorker.postMessage({ module, numFuncs, calls, index, memory });
+    postToJitWorker({ module, numFuncs, calls, index, memory });
   },
   // The rendering thread asks for the screen canvas to draw into it (see library_dolphin.js).
   // Not once frames have been drawn here, nor with ?env=DOLPHIN_WEB_NO_DIRECT=1.

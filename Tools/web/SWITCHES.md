@@ -88,3 +88,6 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `TRACE=path` | One `ticks pc hash` line per timeslice (compare with Tools/web/dell/trace-diff.mjs) |
 | `TRACE_DUMP=ticks` | Print all registers at the first timeslice at or after that emulated time |
 | `HOST_DIR`, `HOST_DIR2` | Host folders mounted at /host and /host2 |
+| `MEM_REPORT=seconds` | Print linear memory, malloc'd bytes, resident memory, its peak (sampled every 100 ms) and the JS heap at that interval |
+| `MEM_LIMIT_MB=n` | With MEM_REPORT: stop the run (exit code 4) when resident memory passes n MiB |
+| `JITWASM_NO_WORKER_RECYCLE` | Keep one JIT helper worker for the whole run (the page replaces its own every 256 modules, see main.js) |
