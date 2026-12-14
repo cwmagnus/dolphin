@@ -557,3 +557,10 @@ check's timelines are the same. Pauses over 45 s after a state load: 2.5 - 3.1 s
 2.4 - 2.6 s, at a cold boot over 60 s 2.4 - 3.0 s against 1.4 - 3.2 s (two runs each; they
 vary more from run to run than between the two). Either setting alone gains nothing (174.1%,
 174.4%), and 512 with 16 ms measured slower (172.5%, two pairs), which isn't explained.
+
+Biased page table entries (2026-12-14, done): on the web the BAT page tables hold each page's
+host pointer minus the page's guest address, so an inline load or store adds the whole address
+to the entry instead of masking the offset in the page first (two instructions fewer per
+access). The race: 178.3% against 175.2% with $DOLPHIN_WEB_NO_BIASED_PAGES (three pairs, ahead
+in each). Selftest and the quick check's timelines unchanged; Wii Sports and The Simpsons Game
+boot to their title screens.

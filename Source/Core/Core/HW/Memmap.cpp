@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -60,6 +61,24 @@ MemoryManager::HostPageType MemoryManager::GetHostPageTypeForPageSize(u32 page_s
     return HostPageType::Unsupported;
 
   return page_size > PowerPC::HW_PAGE_SIZE ? HostPageType::LargePages : HostPageType::SmallPages;
+}
+
+bool MemoryManager::PageMappingsAreBiased()
+{
+#ifdef __EMSCRIPTEN__
+  static const bool biased = std::getenv("DOLPHIN_WEB_NO_BIASED_PAGES") == nullptr;
+  return biased;
+#else
+  return false;
+#endif
+}
+
+static void* BiasPageMapping(u8* pointer, size_t index)
+{
+  if (!MemoryManager::PageMappingsAreBiased())
+    return pointer;
+  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(pointer) -
+                                 (static_cast<uintptr_t>(index) << PowerPC::BAT_INDEX_SHIFT));
 }
 
 void MemoryManager::InitMMIO(Core::System& system)
@@ -167,7 +186,7 @@ void MemoryManager::Init()
     for (u32 i = 0; i < region.size; i += PowerPC::BAT_PAGE_SIZE)
     {
       const size_t index = (i + region.physical_address) >> PowerPC::BAT_INDEX_SHIFT;
-      m_physical_page_mappings[index] = *region.out_pointer + i;
+      m_physical_page_mappings[index] = BiasPageMapping(*region.out_pointer + i, index);
     }
   }
 
@@ -324,7 +343,8 @@ void MemoryManager::UpdateDBATMappings(const PowerPC::BatTable& dbat_table)
           u32 bat_index = mapped_logical_address / PowerPC::BAT_PAGE_SIZE;
           u8* target_address = *physical_region.out_pointer + intersection_start - mapping_address;
           for (u32 j = 0; j < mapped_size / PowerPC::BAT_PAGE_SIZE; ++j)
-            m_logical_page_mappings[bat_index + j] = target_address + j * PowerPC::BAT_PAGE_SIZE;
+            m_logical_page_mappings[bat_index + j] =
+                BiasPageMapping(target_address + j * PowerPC::BAT_PAGE_SIZE, bat_index + j);
         }
       }
     }

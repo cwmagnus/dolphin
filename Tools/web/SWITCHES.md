@@ -70,6 +70,7 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `NO_DUAL_SOURCE` | No dual-source blending |
 | `NO_BACKGROUND_SHADERS` | No background (parallel) shader compiles |
 | `NO_SHADER_BATCH` | Check each shader compile at once instead of in batches |
+| `NO_BIASED_PAGES` | Page table entries are plain host pointers; inline loads and stores mask the offset in the page (the old code) |
 | `NO_DIRECT` | Present frames by readback instead of drawing into the canvas |
 | `SYNC_READBACK` | Read each frame back at once (readback path) |
 | `READBACK_DEPTH=N` | Swaps before a frame is read back (readback path) |

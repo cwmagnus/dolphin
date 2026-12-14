@@ -84,6 +84,11 @@ public:
   bool IsAddressInFastmemArea(const u8* address) const;
   u8* GetPhysicalBase() const { return m_physical_base; }
   u8* GetLogicalBase() const { return m_logical_base; }
+  // Whether the page mapping tables hold each page's pointer minus the page's guest address, so
+  // that entry + address is the host address (no masking of the offset in the page): on the web,
+  // for JitWasm's inline loads and stores, 0.x% of a game's speed. $DOLPHIN_WEB_NO_BIASED_PAGES
+  // turns it off. A page whose biased pointer would be null is left unmapped (the slow path).
+  static bool PageMappingsAreBiased();
   u8* GetPhysicalPageMappingsBase() const { return m_physical_page_mappings_base; }
   u8* GetLogicalPageMappingsBase() const { return m_logical_page_mappings_base; }
 

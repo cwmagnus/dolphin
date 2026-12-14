@@ -1452,6 +1452,20 @@ public:
   // usual. Like the native JITs, linked blocks don't check the CPU state: a pause or stop takes
   // effect when the timeslice ends.
   // Counts an exit of kind `kind` in s_exit_counts (with $DOLPHIN_JITWASM_COUNT).
+  // The host address of `ea` in the page whose page table entry is in `entry`.
+  const bool biased_pages = Memory::MemoryManager::PageMappingsAreBiased();
+  void PushHostAddress()
+  {
+    f.LocalGet(entry);
+    f.LocalGet(ea);
+    if (!biased_pages)
+    {
+      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
+      f.Emit(Op::I32And);
+    }
+    f.Emit(Op::I32Add);
+  }
+
   void CountExit(u32 kind)
   {
     if (!CountInstructions())
@@ -2235,11 +2249,7 @@ public:
         f.IfLikely();
         {
           // a = host address of the first word
-          f.LocalGet(entry);
-          f.LocalGet(ea);
-          f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
-          f.Emit(Op::I32And);
-          f.Emit(Op::I32Add);
+          PushHostAddress();
           f.LocalSet(a);
           if (store)
             VerifyJournal(a, 0, 4 * count);
@@ -2350,11 +2360,7 @@ public:
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.LocalTee(entry);
       f.IfLikely();
-      f.LocalGet(entry);
-      f.LocalGet(ea);
-      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
-      f.Emit(Op::I32And);
-      f.Emit(Op::I32Add);
+      PushHostAddress();
       f.Load(load_op, 0, 0);
       f.LocalSet(value);
       if (size == 4)
@@ -2432,11 +2438,7 @@ public:
       f.Load(Op::I32Load, Ptr(c.page_mappings), 2);
       f.LocalTee(entry);
       f.IfLikely();
-      f.LocalGet(entry);
-      f.LocalGet(ea);
-      f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
-      f.Emit(Op::I32And);
-      f.Emit(Op::I32Add);
+      PushHostAddress();
       if (VerifyMode())
       {
         f.LocalTee(a);
@@ -3447,11 +3449,7 @@ public:
       f.LocalTee(entry);
       f.IfLikely();
       {
-        f.LocalGet(entry);
-        f.LocalGet(ea);
-        f.I32Const(PowerPC::BAT_PAGE_SIZE - 1);
-        f.Emit(Op::I32And);
-        f.Emit(Op::I32Add);
+        PushHostAddress();
         f.LocalSet(a);
         fast();
         f.Br(2);
@@ -3785,7 +3783,7 @@ public:
         f.IfLikely();
         {
           f.LocalGet(entry);
-          f.LocalGet(b);
+          f.LocalGet(biased_pages ? ea : b);
           f.Emit(Op::I32Add);
           f.LocalSet(a);
           emit_access();
@@ -5310,7 +5308,7 @@ public:
         f.IfLikely();
         f.LocalGet(entry);
         f.LocalGet(ea);
-        f.I32Const((PowerPC::BAT_PAGE_SIZE - 1) & ~31);
+        f.I32Const(biased_pages ? ~31 : (PowerPC::BAT_PAGE_SIZE - 1) & ~31);
         f.Emit(Op::I32And);
         f.Emit(Op::I32Add);
         f.LocalSet(a);
