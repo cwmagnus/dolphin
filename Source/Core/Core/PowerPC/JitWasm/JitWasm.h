@@ -140,7 +140,32 @@ private:
     std::unique_ptr<u32> speculation_misses;
     // Size of the function's module.
     u32 code_size = 0;
+    // The number of the module the function is in (see m_modules).
+    u32 module = 0;
   };
+
+  // The engine frees a module only once all of its functions are released, so what counts
+  // against the cache's limit is the size of every module that still has one.
+  struct ModuleUse
+  {
+    u64 total = 0;
+    u64 live = 0;
+  };
+  std::unordered_map<u32, ModuleUse> m_modules;
+  u64 m_pinned_bytes = 0;
+  void CountFunction(const BlockData& data);
+  void DiscountFunction(const BlockData& data);
+
+  // Instead of clearing a full cache, which has everything hot compiled again at once (a pause
+  // of a second), only the functions that haven't run for a while go. AgeFunctions makes every
+  // function wait for its next call from the dispatcher, like a new one (see RunNewWasmBlock);
+  // EvictUnusedFunctions later destroys the blocks whose functions are still waiting, and the
+  // rest of modules that are mostly gone, to get the pinned bytes down to `target`.
+  void AgeFunctions();
+  void EvictUnusedFunctions(u64 target);
+  // Functions were aged, and are evicted once the pinned bytes pass m_evict_at.
+  bool m_aging = false;
+  u64 m_evict_at = 0;
 
   // Compiles the analyzed block (code_block / m_code_buffer) and returns a function pointer to
   // it, or nullptr. Fills `data` and the block's exits to link.

@@ -641,3 +641,30 @@ The page's "New shaders" setting chooses what happens instead:
 
 Ideas not tried: compile the general shaders after the game has started instead of before; ship
 a list of shaders per game with the page, so a first run compiles them at the start.
+
+## 17. The JIT's cache filling up (2026-12-15)
+
+A full cache (128 MiB of WebAssembly) used to be cleared whole. Everything hot is then compiled
+again at once: in Mario Kart Wii about 55 MiB within five frames, a freeze of about 1.5 s (the
+user's log: 443 + 494 + 221 + 283 + 113 ms). A race alone reaches 96 MiB in four minutes on the
+Dell and levels off just under 100; with the menus before it the limit comes after roughly one
+race.
+
+Now, at three quarters of the limit every function is made to wait for its next call from the
+dispatcher (JitWasm::AgeFunctions, the mechanism new functions already use), and at the limit
+only those still waiting are destroyed (EvictUnusedFunctions). Measured on the Dell with the
+limit at 96 MiB: 3685 of 13396 functions dropped in 11 ms, no stall reported, the race went on
+at full speed. Stress with a 24 MiB limit in Wii Sports and The Simpsons Game: 177 evictions and
+112 clears in three minutes, no errors.
+
+What is left:
+
+- The browser frees a module only when all of its functions are released, so the limit counts
+  whole modules ("pinned"). After the eviction above 88 of 96 MiB were still pinned though about
+  70 were live. Modules less than half live are emptied (their functions are compiled again at
+  their next run); a lower bar frees more and compiles more. Not tuned.
+- When what is in use is itself close to the limit, the cache is still cleared whole. The lasting
+  fix is less WebAssembly per function (about 7 KiB now; regions that overlap are compiled once
+  per entry block).
+- Not exercised by web-quick.sh: its game runs are deterministic, which never ages. Chrome with
+  `env=DOLPHIN_JITWASM_CACHE_MB=24` is the stress test.

@@ -6796,6 +6796,7 @@ void JitWasm::ClearCache()
     m_respeculations.clear();
   }
   CachedInterpreter::ClearCache();
+  m_aging = false;
   // What was compiled for the next module is gone with its blocks (the function pointers were
   // released as they were destroyed).
   m_batch.reset();
@@ -6977,11 +6978,66 @@ void JitWasm::Jit(u32 address)
     const char* const text = std::getenv("DOLPHIN_JITWASM_CACHE_MB");
     return (text ? std::strtoull(text, nullptr, 0) : 128) << 20;
   }();
-  if (m_code_bytes > limit)
+  // Only blocks written for a first call elsewhere have room for RunNewWasmBlock's operands.
+  // $DOLPHIN_JITWASM_NO_EVICT: clear the whole cache at the limit, as before.
+  static const bool evict = std::getenv("DOLPHIN_JITWASM_NO_EVICT") == nullptr;
+  const bool can_age = evict && m_first_calls_elsewhere && !VerifyMode();
+  bool evicted = false;
+  if (m_aging && m_pinned_bytes > m_evict_at)
   {
-    INFO_LOG_FMT(DYNA_REC, "JitWasm: clearing the cache at {} MiB of WebAssembly in {} functions",
-                 m_code_bytes >> 20, m_functions.size());
-    ClearCache();
+    evicted = true;
+    const auto start = std::chrono::steady_clock::now();
+    const u64 before = m_pinned_bytes;
+    const size_t functions = m_functions.size();
+    EvictUnusedFunctions(limit / 4 * 3);
+    m_aging = false;
+    std::fprintf(stdout,
+                 "[jit] cache at %llu MiB: dropped %zu of %zu functions that hadn't run lately, "
+                 "%llu MiB left, %.1f ms\n",
+                 static_cast<unsigned long long>(before >> 20), functions - m_functions.size(),
+                 functions, static_cast<unsigned long long>(m_pinned_bytes >> 20),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                     .count());
+  }
+  if (m_pinned_bytes > limit && !m_aging)
+  {
+    // Nothing was aged (the cache passed the limit in one step): age now, with some room to see
+    // what runs. Or too much is in use even so: start over.
+    if (can_age && !evicted && m_pinned_bytes <= limit / 8 * 9)
+    {
+      AgeFunctions();
+      m_evict_at = m_pinned_bytes + limit / 8;
+    }
+    else
+    {
+      INFO_LOG_FMT(DYNA_REC, "JitWasm: clearing the cache at {} MiB of WebAssembly in {} functions",
+                   m_pinned_bytes >> 20, m_functions.size());
+      // Everything hot is compiled again right after, which the player sees as a pause: say why.
+      std::fprintf(stdout, "[jit] cache full: clearing %llu MiB of WebAssembly in %zu functions\n",
+                   static_cast<unsigned long long>(m_pinned_bytes >> 20), m_functions.size());
+      ClearCache();
+    }
+  }
+  else if (can_age && !m_aging && m_pinned_bytes > limit / 4 * 3)
+  {
+    AgeFunctions();
+    m_evict_at = std::max(limit, m_pinned_bytes + limit / 8);
+  }
+  // $DOLPHIN_JITWASM_STATS: a line for every 8 MiB the code grows or shrinks by.
+  static const bool stats = std::getenv("DOLPHIN_JITWASM_STATS") != nullptr;
+  if (stats)
+  {
+    static u64 s_reported = 0;
+    if (m_pinned_bytes >> 23 != s_reported)
+    {
+      s_reported = m_pinned_bytes >> 23;
+      std::fprintf(stdout,
+                   "[jit] code %llu MiB (%llu MiB with modules partly released) in %zu functions, "
+                   "%zu hot blocks\n",
+                   static_cast<unsigned long long>(m_code_bytes >> 20),
+                   static_cast<unsigned long long>(m_pinned_bytes >> 20), m_functions.size(),
+                   m_hot_blocks.size());
+    }
   }
 
   Common::WebStats::ScopedTimer timer(Common::WebStats::jit_all_us);
@@ -7097,7 +7153,9 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   }
 
   b->linkData = std::move(links);
-  m_code_bytes += data.code_size;
+  // The module this function goes into is the next.
+  data.module = s_installed_modules + 1;
+  CountFunction(data);
   m_functions.emplace(function, std::move(data));
   s_code_bytes = m_code_bytes;
   s_functions = m_functions.size();
@@ -7107,7 +7165,7 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
     // No room for it. The block is not made: its function goes like a destroyed block's.
     m_batch->functions.pop_back();
     const auto it = m_functions.find(function);
-    m_code_bytes -= it->second.code_size;
+    DiscountFunction(it->second);
     m_block_data_to_free.push_back(std::move(it->second));
     m_functions.erase(it);
     dolphin_jit_wasm_release(FunctionPtr(function));
@@ -7248,12 +7306,127 @@ void JitWasm::OnBlockDestroyed(const JitBlock& block)
   // invalidates the block at pc (JitInterface::CompileExceptionCheck), and the function still
   // reads its instructions and writes its exit caches on the way out. Keep all of it until the
   // next DoJit, which the dispatcher calls with no generated code on the stack.
-  m_code_bytes -= it->second.code_size;
+  DiscountFunction(it->second);
   m_block_data_to_free.push_back(std::move(it->second));
   m_functions.erase(it);
   s_code_bytes = m_code_bytes;
   s_functions = m_functions.size();
   dolphin_jit_wasm_release(FunctionPtr(function));
+}
+
+void JitWasm::CountFunction(const BlockData& data)
+{
+  m_code_bytes += data.code_size;
+  m_pinned_bytes += data.code_size;
+  ModuleUse& use = m_modules[data.module];
+  use.total += data.code_size;
+  use.live += data.code_size;
+}
+
+void JitWasm::DiscountFunction(const BlockData& data)
+{
+  m_code_bytes -= data.code_size;
+  const auto it = m_modules.find(data.module);
+  if (it == m_modules.end())
+    return;
+  it->second.live -= data.code_size;
+  if (it->second.live == 0)
+  {
+    m_pinned_bytes -= it->second.total;
+    m_modules.erase(it);
+  }
+}
+
+void JitWasm::AgeFunctions()
+{
+  const AnyCallback run = AnyCallbackCast(RunWasmBlock);
+  const AnyCallback aged = AnyCallbackCast(RunNewWasmBlock);
+  const Core::CPUThreadGuard guard(m_system);
+  GetBlockCache()->RunOnBlocks(guard, [&](const JitBlock& const_block) {
+    JitBlock& block = const_cast<JitBlock&>(const_block);
+    if (GetWasmFunction(block, false) == nullptr)
+      return;
+    // Nothing jumps straight into a function from here on: the next run of each goes through
+    // the dispatcher, where RunNewWasmBlock makes it the block's function again and links it.
+    for (JitBlock::LinkData& exit : block.linkData)
+    {
+      WriteLinkBlock(exit, nullptr);
+      exit.linkStatus = false;
+    }
+    AnyCallback callback;
+    std::memcpy(&callback, block.normalEntry, sizeof(callback));
+    if (callback == run)
+      std::memcpy(block.normalEntry, &aged, sizeof(aged));
+  });
+  // Inline caches and return address stack entries name functions, too.
+  s_link_generation++;
+  m_aging = true;
+}
+
+void JitWasm::EvictUnusedFunctions(u64 target)
+{
+  struct Entry
+  {
+    JitBlock* block;
+    u32 module;
+    u32 code_size;
+  };
+  std::vector<Entry> unused, used;
+  const AnyCallback aged = AnyCallbackCast(RunNewWasmBlock);
+  const u32 called = s_called_modules.load(std::memory_order_relaxed);
+  const Core::CPUThreadGuard guard(m_system);
+  GetBlockCache()->RunOnBlocks(guard, [&](const JitBlock& const_block) {
+    JitBlock& block = const_cast<JitBlock&>(const_block);
+    void (*const function)() = GetWasmFunction(block, false);
+    const auto it = function ? m_functions.find(function) : m_functions.end();
+    if (it == m_functions.end())
+      return;
+    AnyCallback callback;
+    std::memcpy(&callback, block.normalEntry, sizeof(callback));
+    bool waiting = false;
+    if (callback == aged)
+    {
+      // Not one that still waits for its first call elsewhere: that one is new.
+      RunNewWasmBlockOperands operands;
+      std::memcpy(&operands, block.normalEntry + sizeof(callback), sizeof(operands));
+      waiting = static_cast<s32>(called - operands.module) >= 0;
+    }
+    (waiting ? unused : used).push_back({&block, it->second.module, it->second.code_size});
+  });
+
+  for (const Entry& entry : unused)
+  {
+    // Cold again: back to counting runs in the Cached Interpreter.
+    m_hot_blocks.erase(entry.block->effectiveAddress);
+    GetBlockCache()->EraseSingleBlock(*entry.block);
+  }
+
+  // Modules that are mostly gone still take their whole size: their other functions go as well,
+  // and are compiled again at their next run (they stay hot), into a new module. The emptiest
+  // first, as far as it takes.
+  if (m_pinned_bytes <= target)
+    return;
+  std::unordered_map<u32, std::vector<const Entry*>> by_module;
+  for (const Entry& entry : used)
+    by_module[entry.module].push_back(&entry);
+  std::vector<std::pair<double, u32>> sparse;
+  for (const auto& [module, use] : m_modules)
+  {
+    if (use.live * 2 < use.total && by_module.contains(module))
+      sparse.emplace_back(static_cast<double>(use.live) / use.total, module);
+  }
+  std::ranges::sort(sparse);
+  u64 compiled_again = 0;
+  for (const auto& [fraction, module] : sparse)
+  {
+    if (m_pinned_bytes + compiled_again <= target)
+      break;
+    for (const Entry* const entry : by_module[module])
+    {
+      compiled_again += entry->code_size;
+      GetBlockCache()->EraseSingleBlock(*entry->block);
+    }
+  }
 }
 
 void JitWasm::WriteLinkBlock(const JitBlock::LinkData& source, const JitBlock* dest)

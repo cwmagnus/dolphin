@@ -41,7 +41,9 @@ Turn something on or tune it:
 | `DETERMINISTIC` | Blocks compile at the same points every run (one at a time, no batch timer, first calls on the CPU thread) |
 | `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
 | `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
-| `CACHE_MB=N` | Installed WebAssembly before a full cache clear (default 128) |
+| `CACHE_MB=N` | Limit on installed WebAssembly, counting whole modules (default 128): functions that have not run lately are evicted there, and the cache is cleared if that frees too little |
+| `NO_EVICT` | A full cache is cleared whole instead of evicting what has not run lately |
+| `STATS` | Logs the installed WebAssembly at every 8 MiB |
 | `REGION_BLOCKS=N`, `REGION_INSTRUCTIONS=N` | Region size limits |
 | `RESPECULATE_MISSES=N` | GQR speculation misses before a recompile |
 | `FP_BATCH`, `BATCH_REGIONS` | The (unfinished) FP batching replay path |
