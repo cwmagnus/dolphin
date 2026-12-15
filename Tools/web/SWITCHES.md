@@ -43,7 +43,11 @@ Turn something on or tune it:
 | `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
 | `CACHE_MB=N` | Limit on installed WebAssembly, counting whole modules (default 128): functions that have not run lately are evicted there, and the cache is cleared if that frees too little |
 | `NO_EVICT` | A full cache is cleared whole instead of evicting what has not run lately |
-| `STATS` | Logs the installed WebAssembly at every 8 MiB |
+| `STATS` | Logs the installed WebAssembly at every 8 MiB, and every 2000 functions: blocks compiled more than once, bytes per guest instruction and by instruction, entry stubs |
+| `MULTI_ENTRY` | A hot block inside a region compiled earlier gets an entry stub instead of a region of its own: 17% less code per hot block, 2.3% slower |
+| `STUB_RUNS=N` | With `MULTI_ENTRY`: runs of a stub before its block gets a region of its own after all (default 200; 0 never; 1 no stubs, only the regions' entry check) |
+| `ENTRY_CHECK_CALLS` | With `MULTI_ENTRY`: only regions that a call returns into can be entered elsewhere (as fast as without, no smaller) |
+| `FOLLOW_CALLS` | With `MULTI_ENTRY`: regions go on past calls (9% slower, no smaller) |
 | `REGION_BLOCKS=N`, `REGION_INSTRUCTIONS=N` | Region size limits |
 | `RESPECULATE_MISSES=N` | GQR speculation misses before a recompile |
 | `FP_BATCH`, `BATCH_REGIONS` | The (unfinished) FP batching replay path |

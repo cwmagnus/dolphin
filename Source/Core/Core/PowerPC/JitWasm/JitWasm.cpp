@@ -292,6 +292,10 @@ u32 HelperTimeslice(JitWasm* jit, u32 target)
   return jit->ContinueTimeslice(target) ? 1 : 0;
 }
 
+void HelperPromoteStub(JitWasm* jit, u32 address)
+{
+  jit->PromoteStub(address);
+}
 void HelperRespeculate(JitWasm* jit, u32 address)
 {
   jit->Respeculate(address);
@@ -343,6 +347,9 @@ u64 s_functions = 0;
 u32 s_link_generation = 1;
 // s_link_generation when the dispatcher last entered generated code (RunWasmBlock).
 u32 s_entry_generation = 1;
+// The block of a region to start at, plus one, for the region's function called next; 0 for the
+// block the function was compiled for (see JitWasm::RegionEntry).
+u32 s_region_entry = 0;
 // Warm-up: V8 runs new functions with its baseline compiler (Liftoff), and compiles them with its
 // optimizing compiler (TurboFan, about 3x faster code here) once they have used up a tiering
 // budget of about 13M bytes of machine code, charged by the size passed at each return. Blocks
@@ -353,6 +360,42 @@ u32 s_entry_generation = 1;
 // a return after all of its code, and enough calls use up the budget. Warming up every function
 // instead overloads V8's compile threads, which also compile new blocks. Returns how many calls
 // that takes (0 = off).
+// $DOLPHIN_JITWASM_STATS: bytes of WebAssembly by guest instruction (and "(block end)").
+bool StatsMode()
+{
+  static const bool enabled = std::getenv("DOLPHIN_JITWASM_STATS") != nullptr;
+  return enabled;
+}
+std::unordered_map<std::string, std::pair<u64, u64>> s_op_bytes;
+u64 s_entry_stubs = 0, s_promoted_stubs = 0, s_entry_check_functions = 0;
+void CountOpBytes(const char* name, size_t bytes)
+{
+  auto& entry = s_op_bytes[name];
+  entry.first += bytes;
+  entry.second++;
+}
+void ReportOpBytes()
+{
+  std::vector<std::pair<u64, std::string>> sorted;
+  u64 total = 0;
+  for (const auto& [name, use] : s_op_bytes)
+  {
+    sorted.emplace_back(use.first, name);
+    total += use.first;
+  }
+  std::ranges::sort(sorted, std::greater{});
+  std::string line;
+  for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); i++)
+  {
+    const auto& use = s_op_bytes[sorted[i].second];
+    line += fmt::format(" {} {:.1f}% ({} x {})", sorted[i].second, 100.0 * use.first / total,
+                        use.second, use.first / use.second);
+  }
+  std::fprintf(stdout, "[jit] entry stubs made: %llu, promoted %llu; functions with an entry check %llu\n",
+               s_entry_stubs, s_promoted_stubs, s_entry_check_functions);
+  std::fprintf(stdout, "[jit] bytes by instruction, of %llu:%s\n", total, line.c_str());
+}
+
 u32 WarmUpCalls(size_t module_size)
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_WARMUP") == nullptr;
@@ -422,6 +465,28 @@ bool UseBulkLoops()
   static const bool enabled =
       std::getenv("DOLPHIN_JITWASM_NO_BULK_LOOPS") == nullptr && !VerifyMode();
   return enabled;
+}
+// $DOLPHIN_JITWASM_MULTI_ENTRY: a hot block inside a region compiled earlier gets an entry stub
+// instead of a region of its own (see JitWasm::RegionEntry). Off: in the race of Mario Kart Wii
+// the code is 17% smaller per hot block with it, but the race 2.3% slower (stubs up to 200 runs,
+// see StubRuns) or 3.8% (up to 2000). The verifier checks functions against blocks, from their
+// start.
+bool UseMultiEntry()
+{
+  static const bool enabled =
+      std::getenv("DOLPHIN_JITWASM_MULTI_ENTRY") != nullptr && !VerifyMode();
+  return enabled;
+}
+// $DOLPHIN_JITWASM_STUB_RUNS: the runs of an entry stub before its block gets a region of its
+// own after all (0: never; 1: no stubs are made, for measuring what the regions' entry check
+// costs). A stub costs two more indirect calls and the region's br_table.
+u32 StubRuns()
+{
+  static const u32 runs = [] {
+    const char* const text = std::getenv("DOLPHIN_JITWASM_STUB_RUNS");
+    return text ? static_cast<u32>(std::strtoul(text, nullptr, 0)) : 200;
+  }();
+  return runs;
 }
 bool UseExitTails()
 {
@@ -5743,6 +5808,46 @@ public:
 
   // Adds the function Compile made to the batch, and returns the function pointer it gets when
   // the batch's module is installed.
+  // The blocks of the region that only a loop's first block reaches (see FindLoops): the
+  // function can't start at those.
+  const std::vector<bool>& LoopInterior() const { return loop_interior; }
+  // Whether the function reads s_region_entry (see Compile).
+  bool HasEntryCheck() const { return entry_check; }
+
+  // The function of a block inside a region compiled earlier: starts that region's function at
+  // the block (see JitWasm::RegionEntry).
+  void CompileEntryStub(u32 address, u32 region_function, u32 index, u32* runs)
+  {
+    region_entry = address;
+    // Warm-up and first calls elsewhere must not run anything (see Compile).
+    f.Block();
+    f.GlobalGet(0);
+    f.Unlikely();
+    f.BrIf(0);
+    if (StubRuns() != 0)
+    {
+      f.StoreAbs32Begin();
+      f.LoadAbs32(runs);
+      f.I32Const(1);
+      f.Emit(Op::I32Add);
+      f.LocalTee(entry);
+      f.StoreAbs32End(runs);
+      f.LocalGet(entry);
+      f.I32Const(StubRuns());
+      f.Emit(Op::I32Eq);
+      f.IfUnlikely();
+      f.I32Const(Ptr(c.jit));
+      f.I32Const(address);
+      f.Call(Import(FunctionPtr(&HelperPromoteStub), type_ii));
+      f.End();
+    }
+    StoreConst(&s_region_entry, index + 1);
+    f.I32Const(region_function);
+    f.ReturnCallIndirect(type_v);
+    f.End();
+    f.Return();
+  }
+
   u32 Commit()
   {
     const u32 function = dolphin_jit_wasm_reserve();
@@ -5821,9 +5926,17 @@ public:
     const PPCAnalyst::CodeOp* last_branch = nullptr;
     ps_single_lanes = {};
     cached_page_ra = -1;
+    size_t stats_mark = f.GetCode().size();
+    const char* stats_name = "(block start)";
     for (u32 i = 0; i < num_instructions && !ended; i++)
     {
       const PPCAnalyst::CodeOp& op = code_buffer[i];
+      if (StatsMode())
+      {
+        CountOpBytes(stats_name, f.GetCode().size() - stats_mark);
+        stats_mark = f.GetCode().size();
+        stats_name = op.skip ? "(skipped)" : op.opinfo->opname;
+      }
       if (i > 0)
         UpdateSingleLanes(code_buffer[i - 1]);
       if (VerifyMode())
@@ -5993,6 +6106,11 @@ public:
       }
     }
 
+    if (StatsMode())
+    {
+      CountOpBytes(stats_name, f.GetCode().size() - stats_mark);
+      stats_mark = f.GetCode().size();
+    }
     if (!ended)
     {
       // The block runs on into the next instruction: after the last one, or after a branch that
@@ -6004,6 +6122,8 @@ public:
       else
         EndBlockFromNpc();
     }
+    if (StatsMode())
+      CountOpBytes("(block end)", f.GetCode().size() - stats_mark);
     if (counter)
       counter->listing = listing;
   }
@@ -6024,7 +6144,7 @@ public:
               UGeckoInstruction* instruction_storage, u32* link_slot_storage,
               u32* exit_cache_storage, u32 max_caches,
               const std::function<bool(const PPCAnalyst::CodeOp&)>& should_check_fp_exceptions,
-              bool conservative_writes)
+              bool conservative_writes, const std::vector<bool>& return_points)
   {
     instructions = instruction_storage;
     link_slots = link_slot_storage;
@@ -6104,7 +6224,32 @@ public:
     if (region)
     {
       region_index = f.AddLocal(ValType::I32);
-      if (entry_index != 0)
+      // $DOLPHIN_JITWASM_ENTRY_CHECK_CALLS: only regions that a call returns into can start
+      // elsewhere. Then the race is as fast as without, but few blocks get stubs (370 against
+      // 2070) and the code is no smaller.
+      static const bool calls_only = std::getenv("DOLPHIN_JITWASM_ENTRY_CHECK_CALLS") != nullptr;
+      for (u32 k = 0; k < num_blocks; k++)
+      {
+        entry_check = entry_check ||
+                      (UseMultiEntry() && (!calls_only || (k != entry_index && return_points[k])));
+      }
+      if (entry_check)
+      {
+        // An entry stub (CompileEntryStub) says where to start; otherwise at the entry block.
+        f.LoadAbs32(&s_region_entry);
+        f.LocalTee(region_index);
+        f.IfUnlikely();
+        StoreConst(&s_region_entry, 0);
+        f.LocalGet(region_index);
+        f.I32Const(1);
+        f.Emit(Op::I32Sub);
+        f.LocalSet(region_index);
+        f.Else();
+        f.I32Const(entry_index);
+        f.LocalSet(region_index);
+        f.End();
+      }
+      else if (entry_index != 0)
       {
         f.I32Const(entry_index);
         f.LocalSet(region_index);
@@ -6167,6 +6312,32 @@ public:
         {
           f.Block();
           label_depths[b] = f.Depth();
+        }
+        // The loop's other blocks aren't targets of the br_table (it sends them here). The ones
+        // calls return to can still be where the function starts (see JitWasm::RegionEntry):
+        // on from here to those. region_index names one of them only then.
+        bool entered = false;
+        for (u32 b = k + 1; b <= loop_end[k]; b++)
+          entered = entered || return_points[b];
+        if (entry_check && entered)
+        {
+          const u32 count = loop_end[k] - k;
+          f.LocalGet(region_index);
+          f.I32Const(k + 1);
+          f.Emit(Op::I32Sub);
+          f.I32Const(count);
+          f.Emit(Op::I32LtU);
+          f.IfUnlikely();
+          f.LocalGet(region_index);
+          f.I32Const(k + 1);
+          f.Emit(Op::I32Sub);
+          f.I32Const(k);
+          f.LocalSet(region_index);
+          std::vector<u32> labels(count);
+          for (u32 b = k + 1; b <= loop_end[k]; b++)
+            labels[b - k - 1] = f.Depth() - label_depths[b];
+          f.BrTable(labels, 0);
+          f.End();
         }
       }
       const SubBlock& block = blocks[k];
@@ -6306,6 +6477,7 @@ private:
   // Regions (see Compile): the blocks' start addresses, the local with the block to run, and the
   // depth of the dispatch loop.
   bool region = false;
+  bool entry_check = false;
   std::vector<u32> region_starts;
   u32 region_entry = 0;
   u32 region_index = 0;
@@ -6759,6 +6931,8 @@ JitWasm::~JitWasm()
     ReportVerifyStats(true);
   for (const auto& [function, data] : m_functions)
     dolphin_jit_wasm_release(FunctionPtr(function));
+  for (const Orphaned& orphan : m_orphaned)
+    dolphin_jit_wasm_release(FunctionPtr(orphan.function));
 }
 
 u64 JitWasm::GetExecutedInstructions()
@@ -6796,6 +6970,11 @@ void JitWasm::ClearCache()
     m_respeculations.clear();
   }
   CachedInterpreter::ClearCache();
+  // Every stub's block is gone.
+  for (const Orphaned& orphan : m_orphaned)
+    dolphin_jit_wasm_release(FunctionPtr(orphan.function));
+  m_orphaned.clear();
+  m_region_entries.clear();
   m_aging = false;
   // What was compiled for the next module is gone with its blocks (the function pointers were
   // released as they were destroyed).
@@ -7094,6 +7273,7 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   // new link generation, naming its link slots: start another one, or a return predicted later
   // would call whatever the freed memory then holds ("table index is out of bounds" in Twilight
   // Princess's opening).
+  ReleaseOrphaned();
   if (!m_block_data_to_free.empty())
   {
     s_link_generation++;
@@ -7152,6 +7332,12 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
     return false;
   }
 
+  for (auto& [address, entry] : m_new_region_entries)
+  {
+    data.region_entries.push_back(address);
+    m_region_entries.insert_or_assign(address, std::move(entry));
+  }
+  m_new_region_entries.clear();
   b->linkData = std::move(links);
   // The module this function goes into is the next.
   data.module = s_installed_modules + 1;
@@ -7166,6 +7352,12 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
     m_batch->functions.pop_back();
     const auto it = m_functions.find(function);
     DiscountFunction(it->second);
+    for (const u32 address : it->second.region_entries)
+    {
+      const auto entry = m_region_entries.find(address);
+      if (entry != m_region_entries.end() && entry->second.function == function)
+        m_region_entries.erase(entry);
+    }
     m_block_data_to_free.push_back(std::move(it->second));
     m_functions.erase(it);
     dolphin_jit_wasm_release(FunctionPtr(function));
@@ -7307,11 +7499,43 @@ void JitWasm::OnBlockDestroyed(const JitBlock& block)
   // reads its instructions and writes its exit caches on the way out. Keep all of it until the
   // next DoJit, which the dispatcher calls with no generated code on the stack.
   DiscountFunction(it->second);
+  for (const u32 address : it->second.region_entries)
+  {
+    const auto entry = m_region_entries.find(address);
+    if (entry != m_region_entries.end() && entry->second.function == function)
+      m_region_entries.erase(entry);
+  }
+  // Entry stubs call this function through its table slot, and nothing stops them from running
+  // before their blocks are gone: the slot keeps the function until then (ReleaseOrphaned).
+  const bool has_stubs = !it->second.stubs.empty();
+  if (has_stubs)
+    m_orphaned.push_back({function, std::move(it->second.stubs), block.feature_flags});
   m_block_data_to_free.push_back(std::move(it->second));
   m_functions.erase(it);
   s_code_bytes = m_code_bytes;
   s_functions = m_functions.size();
-  dolphin_jit_wasm_release(FunctionPtr(function));
+  if (!has_stubs)
+    dolphin_jit_wasm_release(FunctionPtr(function));
+}
+
+void JitWasm::ReleaseOrphaned()
+{
+  // Called with no generated code on the stack. Destroying a stub's block orphans nothing.
+  const std::vector<Orphaned> orphaned = std::move(m_orphaned);
+  m_orphaned.clear();
+  for (const Orphaned& orphan : orphaned)
+  {
+    for (const u32 address : orphan.stubs)
+    {
+      JitBlock* const block = GetBlockCache()->GetBlockFromStartAddress(address, orphan.feature_flags);
+      void (*const stub)() = block ? GetWasmFunction(*block, false) : nullptr;
+      const auto it = stub ? m_functions.find(stub) : m_functions.end();
+      // The stub stays hot: at its next run it is made again, for a new region or as one.
+      if (it != m_functions.end() && it->second.owner == orphan.function)
+        GetBlockCache()->EraseSingleBlock(*block);
+    }
+    dolphin_jit_wasm_release(FunctionPtr(orphan.function));
+  }
 }
 
 void JitWasm::CountFunction(const BlockData& data)
@@ -7370,8 +7594,11 @@ void JitWasm::EvictUnusedFunctions(u64 target)
     JitBlock* block;
     u32 module;
     u32 code_size;
+    void (*function)();
   };
   std::vector<Entry> unused, used;
+  // Regions entered through their stubs only are in use, too.
+  std::unordered_set<void (*)()> entered;
   const AnyCallback aged = AnyCallbackCast(RunNewWasmBlock);
   const u32 called = s_called_modules.load(std::memory_order_relaxed);
   const Core::CPUThreadGuard guard(m_system);
@@ -7391,11 +7618,18 @@ void JitWasm::EvictUnusedFunctions(u64 target)
       std::memcpy(&operands, block.normalEntry + sizeof(callback), sizeof(operands));
       waiting = static_cast<s32>(called - operands.module) >= 0;
     }
-    (waiting ? unused : used).push_back({&block, it->second.module, it->second.code_size});
+    (waiting ? unused : used).push_back({&block, it->second.module, it->second.code_size, function});
+    if (!waiting && it->second.owner)
+      entered.insert(it->second.owner);
   });
 
   for (const Entry& entry : unused)
   {
+    if (entered.contains(entry.function))
+    {
+      used.push_back(entry);
+      continue;
+    }
     // Cold again: back to counting runs in the Cached Interpreter.
     m_hot_blocks.erase(entry.block->effectiveAddress);
     GetBlockCache()->EraseSingleBlock(*entry.block);
@@ -7447,6 +7681,20 @@ bool JitWasm::MayRespeculate(u32 address) const
   return it == m_respeculations.end() || it->second < MAX_RESPECULATIONS;
 }
 
+void JitWasm::PromoteStub(u32 address)
+{
+  m_promoted_entries.insert(address);
+  s_promoted_stubs++;
+  // The stub is running: like a block that got hot (see CountRun), only this block goes, and it
+  // is compiled at its next run, which it stays hot for.
+  JitBlock* const block =
+      GetBlockCache()->GetBlockFromStartAddress(address, m_ppc_state.feature_flags);
+  void (*const stub)() = block ? GetWasmFunction(*block, false) : nullptr;
+  const auto it = stub ? m_functions.find(stub) : m_functions.end();
+  if (it != m_functions.end() && it->second.owner)
+    GetBlockCache()->EraseSingleBlock(*block);
+}
+
 void JitWasm::Respeculate(u32 address)
 {
   ++m_respeculations[address];
@@ -7469,6 +7717,12 @@ void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
   constexpr u32 MAX_BLOCK_INSTRUCTIONS = 256;
   constexpr u32 WINDOW = 0x2000;
 
+  // $DOLPHIN_JITWASM_FOLLOW_CALLS: where a call returns to belongs to the region as well, and
+  // the function starts there through an entry stub (see RegionEntry). Off: the race of Mario
+  // Kart Wii is 9% slower with it and its code no smaller. Regions then span whole functions,
+  // and every call and return loads and stores all the registers one uses.
+  static const bool follow_calls =
+      UseMultiEntry() && std::getenv("DOLPHIN_JITWASM_FOLLOW_CALLS") != nullptr;
   const u32 entry = blocks[0].start;
   u32 total = blocks[0].num_instructions;
   const auto add = [&](u32 target) {
@@ -7543,7 +7797,8 @@ void JitWasm::GatherRegion(std::vector<RegionBlock>& blocks)
     };
     if (block.broken)
       add(block.next_pc);
-    else if (last && last->opinfo->type == OpType::Branch && !always_taken(last->inst))
+    else if (last && last->opinfo->type == OpType::Branch &&
+             (!always_taken(last->inst) || (last->inst.LK && follow_calls)))
       add(last->address + 4);
     // mtmsr ends its block (OSDisableInterrupts, OSRestoreInterrupts); its fast path goes on at
     // the next instruction (EmitMtmsr), which can then be a branch in this function.
@@ -7601,6 +7856,32 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                            0,
                                        this,
                                        data.speculation_misses.get()};
+  m_new_region_entries.clear();
+  if (UseMultiEntry() && !context.perfmon)
+  {
+    const auto entry = m_region_entries.find(js.blockStart);
+    const auto owner =
+        entry == m_region_entries.end() ? m_functions.end() : m_functions.find(entry->second.function);
+    if (owner != m_functions.end() && entry->second.feature_flags == m_ppc_state.feature_flags &&
+        !m_promoted_entries.contains(js.blockStart) && StubRuns() != 1)
+    {
+      if (!m_batch)
+        m_batch = std::make_unique<ModuleBatch>();
+      BlockCompiler compiler(context, *m_batch);
+      compiler.CompileEntryStub(js.blockStart, FunctionPtr(entry->second.function),
+                                entry->second.index, data.speculation_misses.get());
+      // This block runs the region's code: it goes when any of that changes.
+      for (const auto& [range_start, range_end] : *entry->second.ranges)
+        code_block.m_physical_addresses.insert(range_start, range_end);
+      s_entry_stubs++;
+      data.code_size = compiler.CodeSize();
+      data.owner = entry->second.function;
+      owner->second.stubs.push_back(js.blockStart);
+      links.clear();
+      return reinterpret_cast<void (*)()>(static_cast<uintptr_t>(compiler.Commit()));
+    }
+  }
+
   std::vector<RegionBlock> blocks{{&m_code_buffer, num_instructions, code_block.m_broken,
                                    js.blockStart, next_pc}};
   // Performance monitor counts are per block; keep those blocks alone.
@@ -7647,6 +7928,25 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                    [this](const RegionBlock& block) { return block.start == js.blockStart; }) -
       blocks.begin());
 
+  // The blocks that calls in the region return to.
+  std::vector<bool> return_points(blocks.size(), false);
+  for (const RegionBlock& block : blocks)
+  {
+    const PPCAnalyst::CodeOp* last = nullptr;
+    for (u32 i = 0; i < block.num_instructions; i++)
+    {
+      if (!(*block.code_buffer)[i].skip)
+        last = &(*block.code_buffer)[i];
+    }
+    if (last == nullptr || last->opinfo->type != OpType::Branch || !last->inst.LK)
+      continue;
+    for (size_t k = 0; k < blocks.size(); k++)
+    {
+      if (blocks[k].start == last->address + 4)
+        return_points[k] = true;
+    }
+  }
+
   u32 total_instructions = 0;
   // Dynamic exits: at most one per instruction that can end a block, plus the end of each block.
   u32 max_exit_caches = static_cast<u32>(blocks.size());
@@ -7672,12 +7972,82 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
         blocks, entry_index, data.instructions.get(), data.link_slots.get(),
         data.exit_caches.get(), max_exit_caches,
         [this](const PPCAnalyst::CodeOp& op) { return ShouldHandleFPExceptionForInstruction(&op); },
-        conservative_writes);
+        conservative_writes, return_points);
     if (compiler.NeedsConservativeWrites())
       continue;
     links = compiler.TakeLinks();
     data.code_size = compiler.CodeSize();
     function = compiler.Commit();
+    if (compiler.HasEntryCheck() && !context.perfmon)
+    {
+      s_entry_check_functions++;
+      const auto ranges =
+          std::make_shared<const Common::RangeSet<u32>>(code_block.m_physical_addresses);
+      const std::vector<bool>& interior = compiler.LoopInterior();
+      for (u32 k = 0; k < blocks.size(); k++)
+      {
+        if (k == entry_index || (interior[k] && !return_points[k]))
+          continue;
+        m_new_region_entries.emplace_back(
+            blocks[k].start,
+            RegionEntry{reinterpret_cast<void (*)()>(static_cast<uintptr_t>(function)), k,
+                        m_ppc_state.feature_flags, ranges});
+      }
+    }
+    // $DOLPHIN_JITWASM_STATS: how much of the code is the same block in several regions.
+    static const bool stats = std::getenv("DOLPHIN_JITWASM_STATS") != nullptr;
+    if (stats)
+    {
+      static std::unordered_map<u32, u32> s_copies;
+      static u64 s_functions_made = 0, s_blocks = 0, s_instructions = 0, s_distinct = 0;
+      static u64 s_bytes = 0, s_single = 0, s_single_bytes = 0, s_single_instructions = 0;
+      static u64 s_covered = 0, s_covered_bytes = 0, s_returns = 0, s_return_bytes = 0;
+      if (s_copies.contains(js.blockStart))
+      {
+        s_covered++;
+        s_covered_bytes += data.code_size;
+      }
+      {
+        const auto before = m_system.GetMMU().TryReadInstruction(js.blockStart - 4);
+        const UGeckoInstruction inst{before.valid ? before.hex : 0};
+        if (inst.LK && (inst.OPCD == 18 || inst.OPCD == 16 ||
+                        (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528))))
+        {
+          s_returns++;
+          s_return_bytes += data.code_size;
+        }
+      }
+      s_functions_made++;
+      s_bytes += data.code_size;
+      if (blocks.size() == 1)
+      {
+        s_single++;
+        s_single_bytes += data.code_size;
+        s_single_instructions += total_instructions;
+      }
+      for (const RegionBlock& block : blocks)
+      {
+        s_blocks++;
+        s_instructions += block.num_instructions;
+        if (s_copies[block.start]++ == 0)
+          s_distinct += block.num_instructions;
+      }
+      if (s_functions_made % 2000 == 0)
+      {
+        std::fprintf(stdout,
+                     "[jit] made %llu functions: %llu blocks, %llu instructions (%llu distinct), "
+                     "%llu bytes, %.1f bytes per instruction; one-block functions %llu, "
+                     "%llu instructions, %llu bytes\n",
+                     s_functions_made, s_blocks, s_instructions, s_distinct, s_bytes,
+                     double(s_bytes) / s_instructions, s_single, s_single_instructions,
+                     s_single_bytes);
+        std::fprintf(stdout,
+                     "[jit] entries already inside an earlier region: %llu functions, %llu bytes; "
+                     "entries after a call: %llu functions, %llu bytes\n",
+                     s_covered, s_covered_bytes, s_returns, s_return_bytes);
+        ReportOpBytes();
+      }
+    }
     break;
   }
   if (function == 0)

@@ -668,3 +668,53 @@ What is left:
   per entry block).
 - Not exercised by web-quick.sh: its game runs are deterministic, which never ages. Chrome with
   `env=DOLPHIN_JITWASM_CACHE_MB=24` is the stress test.
+
+## 18. WebAssembly per function: where it goes, and entry stubs (2026-12-15)
+
+Measured in the Mario Kart Wii race with `DOLPHIN_JITWASM_STATS` (12000 functions, 89 MiB):
+
+- 113 bytes of WebAssembly per guest instruction (147 in one-block functions).
+- Every block is compiled 2.2 times on average: 784,000 instructions compiled, 362,000 distinct.
+  7026 of the 12000 functions, with 56% of the bytes, start right after a call. A return lands
+  on such a block from outside, so it gets a region of its own, which gathers most of the
+  function it is in again.
+- By instruction: lwz 12.7% (104 bytes each), stw 9.8% (131), psq_l 9.7% (450), lfs 8.6% (162),
+  psq_st 8.4% (583), stfs 6.8% (221), bc 4.3% (54), block ends 3.8% (35), blr 3.2% (174),
+  b 2.9% (56), cmpi 2.8% (71), lfd 2.6% (174). Loads and stores are about 68% of all bytes.
+
+Tried, behind `DOLPHIN_JITWASM_MULTI_ENTRY` (off): a hot block that is inside a region compiled
+earlier gets a stub that stores the block's index and calls the region's function, which
+starts by reading it (JitWasm::RegionEntry). Speeds are means of three runs on the Dell, the
+variants bracketed by the default (169.3% before and after):
+
+| Variant | Speed | Code per hot block |
+| --- | --- | --- |
+| default (a region per hot block) | 169.3% | 6.9 - 7.0 KiB |
+| stubs, a region of its own after 200 runs | 165.4% | not measured at 200 |
+| stubs, after 2000 runs | 162.9% | 5.7 KiB (-17%) |
+| entry check only in regions a call returns into | 168.7% (169.0% and 168.1% around it) | no smaller, 370 stubs against 2070 |
+| regions go on past calls (`FOLLOW_CALLS`) | 162% against 178% | no smaller |
+
+So the size comes at 2 - 4% of speed: a return through a stub takes two more indirect calls and
+the region's br_table, and every region pays a load and a branch at its start (about 1% alone).
+Regions past calls are worse: a region then spans a whole function, and each call and return
+loads and stores every register the function uses.
+
+Deterministic runs with stubs differ from the kept traces in about 0.1% of timeslices: one ends
+a block earlier or later (forward jumps inside a region don't check downcount), and the next
+slice matches again, register hash included.
+
+About web-speed.sh: the first run after a deploy is slow (151% against 161% and 163% after it),
+and a later variant of a round measures about 1% faster than the first. Bracket variants with
+the baseline and discard a warm-up run.
+
+Not tried, for the size:
+
+- The return address stack and link slots could name the region's function and the block's
+  index instead of a stub: no extra calls on returns, the entry check stays.
+- Loads and stores as calls to functions of the same module (about 10 bytes a site instead of
+  100 - 580), counting on V8 to inline the hot ones. Function indices move with the imports, so
+  the calls need patching when the module is built. Speed is the open question: without inlining
+  every access is a call that spills the cached registers.
+- The slow path of a load is about 30 of its 104 bytes (call, DSI test, assignment); a helper
+  that takes the register's old value and returns it on a DSI would save about 20.

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/RangeSet.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #include "Core/PowerPC/Gekko.h"
 
@@ -67,6 +68,9 @@ public:
   // compiled again, a limited number of times: generated code calls Respeculate.
   bool MayRespeculate(u32 address) const;
   void Respeculate(u32 address);
+  // The entry stub of the block at `address` has run often: the block gets a region of its own
+  // (see RegionEntry).
+  void PromoteStub(u32 address);
 
 private:
   struct RunWasmBlockOperands
@@ -142,7 +146,40 @@ private:
     u32 code_size = 0;
     // The number of the module the function is in (see m_modules).
     u32 module = 0;
+    // Addresses this function is the m_region_entries entry of, and of the entry stubs made
+    // for it. For a stub: the function it enters.
+    std::vector<u32> region_entries;
+    std::vector<u32> stubs;
+    void (*owner)() = nullptr;
   };
+
+  // A block that gets hot inside a region compiled earlier doesn't get a region of its own (most
+  // of the same code again: every return from a call is such a block). The region's function
+  // starts by reading s_region_entry, and the block's function is a stub that sets it and calls
+  // that function. By the block's address.
+  struct RegionEntry
+  {
+    void (*function)();
+    u32 index;
+    CPUEmuFeatureFlags feature_flags;
+    // Code the region was compiled from: a change to any of it invalidates the stub's block too.
+    std::shared_ptr<const Common::RangeSet<u32>> ranges;
+  };
+  std::unordered_map<u32, RegionEntry> m_region_entries;
+  // Blocks whose stubs ran often enough for a region of their own (see PromoteStub).
+  std::unordered_set<u32> m_promoted_entries;
+  // What CompileBlock found for the function it made, entered once the block is made.
+  std::vector<std::pair<u32, RegionEntry>> m_new_region_entries;
+  // Destroyed functions that stubs may still call: released, with the stubs' blocks, at the next
+  // DoJit (see ReleaseOrphaned).
+  struct Orphaned
+  {
+    void (*function)();
+    std::vector<u32> stubs;
+    CPUEmuFeatureFlags feature_flags;
+  };
+  std::vector<Orphaned> m_orphaned;
+  void ReleaseOrphaned();
 
   // The engine frees a module only once all of its functions are released, so what counts
   // against the cache's limit is the size of every module that still has one.
