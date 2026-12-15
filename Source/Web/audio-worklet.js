@@ -6,10 +6,9 @@ class DolphinAudio extends AudioWorkletProcessor {
   constructor() {
     super();
     this.port.onmessage = ({ data: { buffer, ring } }) => {
+      this.buffer = buffer;
+      this.ring = ring;
       this.counters = new Uint32Array(buffer, ring, 5);
-      const frames = this.counters[2];
-      this.mask = frames - 1;
-      this.samples = new Int16Array(buffer, ring + 20, frames * 2);
     };
   }
 
@@ -17,6 +16,14 @@ class DolphinAudio extends AudioWorkletProcessor {
     const left = outputs[0][0];
     const right = outputs[0][1] ?? left;
     if (!this.counters) return true;
+    if (!this.samples) {
+      // The emulator sets the ring's size when its sound starts, which can be after this got the
+      // ring. Reading samples before that would play NaN, and NaN silences the whole page.
+      const frames = Atomics.load(this.counters, 2);
+      if (!frames) return true;
+      this.mask = frames - 1;
+      this.samples = new Int16Array(this.buffer, this.ring + 20, frames * 2);
+    }
     const read = Atomics.load(this.counters, 1);
     // What isn't there yet stays silent.
     const count = Math.min((Atomics.load(this.counters, 0) - read) >>> 0, left.length);
