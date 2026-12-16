@@ -682,9 +682,25 @@ Measured in the Mario Kart Wii race with `DOLPHIN_JITWASM_STATS` (12000 function
   psq_st 8.4% (583), stfs 6.8% (221), bc 4.3% (54), block ends 3.8% (35), blr 3.2% (174),
   b 2.9% (56), cmpi 2.8% (71), lfd 2.6% (174). Loads and stores are about 68% of all bytes.
 
-Tried, behind `DOLPHIN_JITWASM_MULTI_ENTRY` (off): a hot block that is inside a region compiled
-earlier gets a stub that stores the block's index and calls the region's function, which
-starts by reading it (JitWasm::RegionEntry). Speeds are means of three runs on the Dell, the
+**Now the default: entering regions directly** (2026-12-16; `DOLPHIN_JITWASM_NO_MULTI_ENTRY` turns
+it off). Generated functions take a parameter, the value they were called by: the function pointer,
+and in its upper 8 bits the block of the region to start at. Link slots and return address stack
+entries to a block inside an earlier region hold that value, so they go straight there; only the
+dispatcher and inline caches run the block's stub. After 150 s of the race: 79 MiB in 13767
+functions against 93 MiB in 13322 (-15%). Speed: 178.6%
+against 175.9% and 177.9% around it (three runs each; an earlier comparison had 178.4% against
+178.7% and 178.8%), so the same within the noise. The verifier runs with it off: it compares
+functions from their start.
+
+A bug on the way, in the stubs as well: a destroyed region's stubs were looked up by address to
+erase them before its table slot was reused. With translation off (compiling in an exception
+handler) that finds nothing, so a stub stayed and called whatever got the slot (The Simpsons Game
+with `CACHE_MB=24` jumped to a garbage address, in about half of the runs). Regions now keep their
+stubs' functions, and those their blocks. `CACHE_MB=24` is the test for this kind of bug.
+
+The first try, stubs for every entry (measured 2026-12-15; `NO_DIRECT_ENTRY` is close to it): a
+hot block that is inside a region compiled earlier gets a stub that stores the block's index and calls the region's function, which
+started by reading it (JitWasm::RegionEntry). Speeds are means of three runs on the Dell, the
 variants bracketed by the default (169.3% before and after):
 
 | Variant | Speed | Code per hot block |
@@ -710,8 +726,6 @@ the baseline and discard a warm-up run.
 
 Not tried, for the size:
 
-- The return address stack and link slots could name the region's function and the block's
-  index instead of a stub: no extra calls on returns, the entry check stays.
 - Loads and stores as calls to functions of the same module (about 10 bytes a site instead of
   100 - 580), counting on V8 to inline the hot ones. Function indices move with the imports, so
   the calls need patching when the module is built. Speed is the open question: without inlining

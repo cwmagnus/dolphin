@@ -146,17 +146,23 @@ private:
     u32 code_size = 0;
     // The number of the module the function is in (see m_modules).
     u32 module = 0;
-    // Addresses this function is the m_region_entries entry of, and of the entry stubs made
-    // for it. For a stub: the function it enters.
+    // The block it is the function of.
+    JitBlock* block = nullptr;
+    // Addresses this function is the m_region_entries entry of, and the entry stubs (their
+    // functions) that enter it. For a stub: the function it enters, and that with the block to
+    // start at.
     std::vector<u32> region_entries;
-    std::vector<u32> stubs;
+    std::vector<void (*)()> stubs;
     void (*owner)() = nullptr;
+    u32 owner_entry = 0;
   };
 
   // A block that gets hot inside a region compiled earlier doesn't get a region of its own (most
   // of the same code again: every return from a call is such a block). The region's function
-  // starts by reading s_region_entry, and the block's function is a stub that sets it and calls
-  // that function. By the block's address.
+  // takes the block to start at as its parameter (see REGION_ENTRY_SHIFT in JitWasm.cpp), which
+  // links and return address stack entries to the block pass directly. The dispatcher and inline
+  // caches go through the block's own function, a stub that calls the region's with it. By the
+  // block's address.
   struct RegionEntry
   {
     void (*function)();
@@ -175,8 +181,7 @@ private:
   struct Orphaned
   {
     void (*function)();
-    std::vector<u32> stubs;
-    CPUEmuFeatureFlags feature_flags;
+    std::vector<void (*)()> stubs;
   };
   std::vector<Orphaned> m_orphaned;
   void ReleaseOrphaned();
