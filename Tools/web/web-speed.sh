@@ -4,7 +4,8 @@
 #
 #   Tools/web/web-speed.sh [--quick] [--pairs N] [--threading dual|single] [--state NAME] VARIANT...
 #     VARIANT = BUILD[:QUERY]: BUILD is a folder deployed with web-deploy.sh --as BUILD, QUERY
-#     extra page query, e.g.  base  new  new:'&env=DOLPHIN_JITWASM_NO_RAS=1'
+#     extra page query. A BUILD that is no such folder is only a label: the run uses the build that
+#     page 1 has (so then use only labels). E.g.  base  new  new:'&env=DOLPHIN_JITWASM_NO_RAS=1'
 #
 # Each run boots a Mario Kart Wii save state uncapped (default mkw_race; the states are in the
 # library: mkw_menu, mkw_vehicles, mkw_race_start, mkw_race_mid, see TESTING.md) and measures
@@ -36,11 +37,14 @@ dell "copy /y $web\\library\\*.sav $web\\site\\captures\\ >nul" > /dev/null
 status() {
   page_ctl 1 status '{}' 10 | "$PY" -c "import sys,json; v=json.load(sys.stdin)['value']; t=v['emulatedTime']; print(t['emulated'], t['real'])"
 }
+used=$(mktemp)
 declare -A sums counts
 for ((round = 1; round <= pairs; round++)); do
   for v in "${variants[@]}"; do
     build=${v%%:*} query=; [ "$v" != "$build" ] && query=${v#*:}
-    dell "copy /y $web\\builds\\$build\\* $web\\site\\ >nul" > /dev/null || die "no build $build"
+    dell "if exist $web\\builds\\$build\\*.wasm (copy /y $web\\builds\\$build\\* $web\\site\\ >nul && echo copied) else (echo label)" > "$used"
+    grep -q "copied\|label" "$used" || die "could not copy build $build"
+    [ $round = 1 ] && grep -q label "$used" && echo "$build: page 1's current build"
     page_restart 1
     page_ctl 1 reload "{\"query\":\"remote=full&config=Dolphin.Core.EmulationSpeed=0$query\"}" 20 > /dev/null
     sleep 5
