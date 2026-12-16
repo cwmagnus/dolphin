@@ -13,7 +13,7 @@
 # change timing, and whenever the states or the trace format change. --env adds switches to the
 # deterministic runs (to check a switch against the kept traces without a rebuild).
 # This is for correctness while iterating. Speed is web-speed.sh (--quick for one short pair),
-# pictures web-fifo.sh --feature, and the full set runs every night (dell/nightly.mjs).
+# pictures web-fifo.sh --feature, and the full set web-full.sh, before a push.
 . "$(dirname "$0")/testlib.sh"
 deploy=1 bless=0 emulated=5 extra=
 while [ $# -gt 0 ]; do

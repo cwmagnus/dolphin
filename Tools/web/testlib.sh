@@ -51,7 +51,7 @@ page_profile() { case $1 in 1) echo chrome-test-profile;; 2) echo chrome-second;
 ensure_forward() {
   local local_port; local_port=$(page_local "$1")
   curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$local_port/" && return 0
-  ssh -f -N "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
+  ssh -f -N -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "${ssh_opts[@]}" -o ExitOnForwardFailure=yes \
     -L "$local_port:127.0.0.1:$(page_port "$1")" "$DOLPHIN_DELL" < /dev/null || die "forward for page $1 failed"
   sleep 1
 }
@@ -59,14 +59,15 @@ ensure_forward() {
 # page_ctl N OP [JSON_ARGS] [WAIT_SECONDS]: queues a remote-control command on page N and prints
 # its JSON result ({"value": ...}); fails after WAIT_SECONDS.
 page_ctl() {
-  local n=$1 op=$2 args=${3:-\{\}} wait=${4:-30} port id r i
+  local n=$1 op=$2 args=${3:-\{\}} wait=${4:-30} port id r
   port=$(page_local "$n")
-  id=$(curl -s -X POST -H 'X-Dolphin-Control: 1' -H 'Content-Type: application/json' \
+  id=$(curl -s --max-time 20 -X POST -H 'X-Dolphin-Control: 1' -H 'Content-Type: application/json' \
     -d "{\"op\":\"$op\",\"args\":$args,\"channel\":\"$(page_channel "$n")\"}" \
     "http://127.0.0.1:$port/control" | sed 's/[^0-9]//g')
   [ -n "$id" ] || { echo "page $n: no server" >&2; return 1; }
-  for ((i = 0; i < wait * 4; i++)); do
-    r=$(curl -s -w '\n%{http_code}' "http://127.0.0.1:$port/control/result?id=$id")
+  local deadline=$((SECONDS + wait))
+  while ((SECONDS <= deadline)); do
+    r=$(curl -s --max-time 20 -w '\n%{http_code}' "http://127.0.0.1:$port/control/result?id=$id")
     if [ "$(echo "$r" | tail -1)" = 200 ]; then echo "$r" | head -n -1; return 0; fi
     sleep 0.25
   done

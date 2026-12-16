@@ -1,8 +1,9 @@
-// Nightly correctness run on the test machine, on whatever builds are deployed there
+// The full correctness run on the test machine, on whatever builds are deployed there
 // (Tools/web/web-deploy.sh): the selftest on every CPU core, the JIT verifier, deterministic runs
 // with JIT features switched off that must not change anything (traces compared, as
 // Tools/web/web-bisect.sh does), and the FIFO logs on test pages 2 and 3 compared with the
-// software renderer and with the previous night.
+// software renderer and with the previous run
+// on an earlier day. Started by Tools/web/web-full.sh; it ran every night until 2026-12-16.
 // Writes nightly/YYYY-MM-DD.txt (and nightly/latest.txt) under the web folder.
 //
 //   node nightly.mjs [--web C:\dev\web] [--skip selftest,verify,consistency,fifo] [--verify-seconds N]
@@ -80,7 +81,7 @@ async function selftest() {
     const difference = /\[verify\] DIFFERENCE/.test(r.err);
     if (got !== want || difference) {
       bad++;
-      say(`  selftest ${seed} ${name}: checksum ${got ?? 'none'}, expected ${want}` +
+      say(`  selftest ${seed} ${name}: checksum ${got ?? `none (${r.code === null ? 'timed out' : `exit code ${r.code}`})`}, expected ${want}` +
           (difference ? ', verifier found a difference' : ''));
     }
   }
@@ -168,6 +169,8 @@ async function fifo() {
   const failed = [];
   const work = async (page, list) => {
     const p = PAGES[page];
+    // Once more if it fails: the first page load after a while can take longer than the limit.
+    const again = new Set();
     for (const dff of list) {
       const name = dff.replace(/\.dff$/, '');
       try {
@@ -188,7 +191,12 @@ async function fifo() {
         if (!mine.length) failed.push(name);
         for (const f of mine) fs.copyFileSync(path.join(captures, f), path.join(frames, f));
       } catch (e) {
-        failed.push(`${name} (${e.message})`);
+        if (again.has(dff)) {
+          failed.push(`${name} (${e.message})`);
+        } else {
+          again.add(dff);
+          list.push(dff);
+        }
       }
     }
   };
@@ -202,7 +210,7 @@ async function fifo() {
                                              path.join(RUN, 'fifo-worst')], { encoding: 'utf8' }).stdout;
   fs.writeFileSync(path.join(RUN, 'fifo-table.txt'), table);
   say(`FIFO logs: ${logs.length}, ${failed.length ? `no frames from ${failed.join(', ')}` : 'all produced frames'}`);
-  // Against the previous night.
+  // Against the last run before today.
   const earlier = fs.readdirSync(NIGHTLY).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d < date).sort().pop();
   const load = (file) => new Map([...fs.readFileSync(file, 'utf8').matchAll(/([\d.]+)%\s+mean\s+[\d.]+\s+frame \S+\s+(\S+)/g)]
     .map((m) => [m[2], Number(m[1])]));
@@ -215,7 +223,7 @@ async function fifo() {
   }
 }
 
-say(`nightly ${date}`);
+say(`full run ${date}`);
 for (const [name, step] of [['selftest', selftest], ['verify', verify], ['consistency', consistency],
                             ['fifo', fifo]]) {
   if (SKIP.has(name)) continue;
@@ -226,7 +234,7 @@ for (const [name, step] of [['selftest', selftest], ['verify', verify], ['consis
   }
 }
 const text = report.join('\n') + '\n';
-// --no-report: a quick check during the day (Tools/web/web-quick.sh) isn't the night's report.
+// --no-report: a quick check during the day (Tools/web/web-quick.sh) isn't a full run's report.
 if (!process.argv.includes('--no-report')) {
   fs.writeFileSync(path.join(NIGHTLY, `${date}.txt`), text);
   fs.writeFileSync(path.join(NIGHTLY, 'latest.txt'), text);

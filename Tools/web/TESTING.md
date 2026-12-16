@@ -13,7 +13,7 @@ switches (SWITCHES.md), so one build covers both sides of an A/B.
 | Where two variants first differ | `web-bisect.sh` | Node on the Dell, deterministic |
 | Where memory goes | `web-memory.sh` (Node), `web-page-memory.sh` (Chrome's renderer) | the Dell |
 | Copying builds | `web-deploy.sh` | |
-| Everything, every night | `dell/nightly.mjs` (scheduled task DolphinNightly, 03:00) | the Dell |
+| Everything, before a push | `web-full.sh` (runs `dell/nightly.mjs`) | the Dell |
 
 Node is for correctness only: its speed doesn't match Chrome's. The Dell has Node 24 (since
 2026-12-13). Node 20 never freed a WebAssembly module that imported a function table
@@ -27,7 +27,9 @@ everything on it then takes ten times as long.
 
 ## While iterating: the quick checks
 
-Use these after every change; the longer runs only before a push.
+Use these after every change. Before pushing a change to the JIT or to rendering, run
+`web-full.sh` (about an hour, nothing else on the Dell meanwhile). It used to run every night at
+03:00, whether anything had changed or not, and closed the page of whatever test was going.
 
 | Question | Command | Time |
 |---|---|---|
@@ -51,7 +53,7 @@ earlier results. It showed the return-address stack's 3.5% in one run.
 `DOLPHIN_DELL_KEY=path/to/key`; the other variables are in testlib.sh. On the test machine,
 `C:\dev\web` holds `serve.mjs`, `page.cmd`, `run-node.ps1`, `nightly.mjs`, `nightly.cmd` and
 `fifo_compare.mjs` from here, the sites `site`, `site2`, `site3`, the FIFO logs and game images
-in `library`, deployed builds in `builds\NAME`, and the nightly reports in `nightly`. The
+in `library`, deployed builds in `builds\NAME`, and the full runs' reports in `nightly`. The
 scheduled tasks DolphinWeb, DolphinWeb2 and DolphinWeb3 run `dellweb*.cmd`, which call
 `page.cmd 1|2|3`. The Node build lives in `C:\dev\dolphin\build\wasm-node-release\Binaries`, and
 the selftest programs, `selftest_expected.txt`, `mkwii-usa.rvz` and save states in
@@ -94,5 +96,5 @@ the timeslice and both sides' registers there.
     Tools/web/web-bisect.sh --deploy --emulated 20 --a '' --b 'DOLPHIN_JITWASM_NO_LINK=1'
 
 The software renderer's frames (the FIFO references) are in `build/wasm-tests/fifo/sw`
-(`web-fifo.sh --backend SW --all` refreshes them; the nightly run keeps its own copy in
+(`web-fifo.sh --backend SW --all` refreshes them; the full run keeps its own copy in
 `C:\dev\web\nightly\sw`).
