@@ -732,3 +732,22 @@ Not tried, for the size:
   every access is a call that spills the cached registers.
 - The slow path of a load is about 30 of its 104 bytes (call, DSI test, assignment); a helper
   that takes the register's old value and returns it on a DSI would save about 20.
+
+## 19. Cheaper returns and FP byte swaps (2026-12-16)
+
+Both in the Mario Kart Wii race, on and off alternating, eight runs each:
+
+- **Return address stack entries of 8 bytes** (were 16): 182.3% against 177.4% (+2.8%, no overlap;
+  one run of the old code at 147.8% left out of its mean, unexplained, like one at 142.7% the day
+  before). A call stored four words and loaded the link generation and the feature flags; a return
+  loaded and compared all four. Now a call is one constant i64 store: the feature flags are known when
+  the block is compiled and sit in the address's low bits, and a new link generation empties the
+  stack instead of being compared. Predictions are the same, and so are the timelines.
+- **lfs, lfd and stfd swap bytes with i8x16.swizzle** (12.6; `DOLPHIN_JITWASM_NO_SIMD_SWAP`):
+  183.3% against 181.2% (+1.2%). The values end in an XMM register or memory anyway. The mask
+  comes from the constant pool (SimdConst). Not done: stfs, whose value is in an integer register
+  after ConvertToSingle.
+
+Left in the same spirit: an exit's inline cache still loads and compares the link generation and the
+feature flags. The flags can be a constant in its address like here; the generation can't go as
+easily, there are too many caches to empty.

@@ -443,19 +443,27 @@ bool UseRegions()
 // Return address stack: calls (branches with LK) push their return address and a link slot for
 // it, and returns (blr) whose target is the top entry tail call the function in that slot. A
 // function called from several places misses its blr's inline cache most of the time; the stack
-// predicts every return of a call made by compiled code. Entries are only used in the link
-// generation and with the feature flags they were pushed in (a slot belongs to its block's data,
-// which is released when the block is). The index only ever grows; it is masked on use.
+// predicts every return of a call made by compiled code. A slot belongs to its block's data,
+// which is released when the block is: every new link generation empties the stack
+// (NewLinkGeneration). Blocks only run with the feature flags they were compiled for, so those are
+// a constant in the address's two low bits (with the performance monitor, the third flag, the
+// stack isn't used). An empty entry and a wrong prediction have a link slot that is never linked.
 constexpr u32 RAS_SIZE = 32;
 struct RasEntry
 {
   u32 return_address;
   u32 link_slot;
-  u32 generation;
-  u32 feature_flags;
 };
+constexpr u32 RAS_BYTES = RAS_SIZE * sizeof(RasEntry);
 alignas(16) std::array<RasEntry, RAS_SIZE> s_ras{};
+// A byte offset into s_ras.
 u32 s_ras_top = 0;
+u32 s_empty_link_slot = 0;
+void NewLinkGeneration()
+{
+  s_link_generation++;
+  s_ras.fill({0, static_cast<u32>(reinterpret_cast<uintptr_t>(&s_empty_link_slot))});
+}
 // Nonzero v128 constants splatted from a u64, for BlockCompiler::SimdConst. Entries are never
 // removed or moved (generated code has their addresses).
 alignas(16) std::array<std::array<u64, 2>, 64> s_simd_pool{};
@@ -594,6 +602,13 @@ bool UseFPRareHelpers()
 bool UseSimd()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_NO_SIMD") == nullptr;
+  return enabled;
+}
+
+// $DOLPHIN_JITWASM_NO_SIMD_SWAP: lfs, lfd and stfd swap bytes in integer registers, for comparisons.
+bool UseSimdSwap()
+{
+  static const bool enabled = UseSimd() && std::getenv("DOLPHIN_JITWASM_NO_SIMD_SWAP") == nullptr;
   return enabled;
 }
 
@@ -861,6 +876,7 @@ public:
     u32 run_wasm_block_callback;
     // FEATURE_FLAG_PERFMON: call UpdatePerformanceMonitor at the end of the block.
     bool perfmon;
+    u32 feature_flags;
     // Stores to this 4 KiB page (0xCC008000, when the BATs map it to the gather pipe) go straight
     // to the gather pipe, like Jit64's fast FIFO writes; 0 = none.
     GPFifo::GPFifoManager& gpfifo;
@@ -1355,43 +1371,34 @@ public:
   // entry if it is for this address, else like EndBlockToLocal.
   void EndBlockReturn(u32 local)
   {
-    if (!UseReturnStack() || !c.fast_block_map)
+    if (!UseReturnStack() || !c.fast_block_map || c.perfmon)
     {
       EndBlockToLocal(local);
       return;
     }
-    // entry = 16 * (--s_ras_top % RAS_SIZE)
+    // entry = s_ras_top = (s_ras_top - 8) % RAS_BYTES
     f.StoreAbs32Begin();
     f.LoadAbs32(&s_ras_top);
-    f.I32Const(1);
+    f.I32Const(static_cast<u32>(sizeof(RasEntry)));
     f.Emit(Op::I32Sub);
+    f.I32Const(RAS_BYTES - 1);
+    f.Emit(Op::I32And);
     f.LocalTee(entry);
     f.StoreAbs32End(&s_ras_top);
-    f.LocalGet(entry);
-    f.I32Const(RAS_SIZE - 1);
-    f.Emit(Op::I32And);
-    f.I32Const(4);
-    f.Emit(Op::I32Shl);
-    f.LocalSet(entry);
-    // exit_link_slot = the entry matches ? its slot : 0
+    // exit_link_slot = the entry matches ? its slot : one that is never linked
     const u32 base = Ptr(s_ras.data());
     f.LocalGet(entry);
     f.Load(Op::I32Load, base + offsetof(RasEntry, link_slot), 2);
-    f.I32Const(0);
+    f.I32Const(Ptr(&s_empty_link_slot));
     f.LocalGet(entry);
     f.Load(Op::I32Load, base + offsetof(RasEntry, return_address), 2);
     f.LocalGet(local);
+    if (c.feature_flags != 0)
+    {
+      f.I32Const(c.feature_flags);
+      f.Emit(Op::I32Or);
+    }
     f.Emit(Op::I32Eq);
-    f.LocalGet(entry);
-    f.Load(Op::I32Load, base + offsetof(RasEntry, generation), 2);
-    f.LoadAbs32(&s_link_generation);
-    f.Emit(Op::I32Eq);
-    f.Emit(Op::I32And);
-    f.LocalGet(entry);
-    f.Load(Op::I32Load, base + offsetof(RasEntry, feature_flags), 2);
-    f.LoadAbs32(&ppc.feature_flags);
-    f.Emit(Op::I32Eq);
-    f.Emit(Op::I32And);
     f.Emit(Op::Select);
     f.LocalSet(exit_link_slot);
     u32 cycles = downcount;
@@ -1404,20 +1411,17 @@ public:
       f.Emit(Op::I32Sub);
       f.LocalTee(entry);
       f.StoreAbs32End(&ppc.downcount);
-      f.LocalGet(entry);
-      f.I32Const(0);
-      f.Emit(Op::I32GtS);
-      f.LocalGet(exit_link_slot);
-      f.I32Const(0);
-      f.Emit(Op::I32Ne);
-      f.Emit(Op::I32And);
-      f.IfLikely();
       f.LocalGet(exit_link_slot);
       f.Load(Op::I32Load, 0, 2);
       f.LocalTee(exit_fn);
+      f.I32Const(0);
+      f.Emit(Op::I32Ne);
+      f.LocalGet(entry);
+      f.I32Const(0);
+      f.Emit(Op::I32GtS);
+      f.Emit(Op::I32And);
       f.Likely();
       f.BrIf(f.Depth() - call_depth);
-      f.End();
       cycles = 0;
     }
     f.LocalGet(local);
@@ -1427,34 +1431,21 @@ public:
   // A call returning to `return_address`: pushes it with a link slot for it.
   void PushReturn(u32 return_address)
   {
-    if (!UseReturnStack() || !c.fast_block_map)
+    if (!UseReturnStack() || !c.fast_block_map || c.perfmon)
       return;
     const u32 slot = AddLinkSlot(return_address);
-    const u32 base = Ptr(s_ras.data());
+    static_assert(offsetof(RasEntry, return_address) == 0 && offsetof(RasEntry, link_slot) == 4);
     f.LoadAbs32(&s_ras_top);
     f.LocalTee(entry);
-    f.I32Const(RAS_SIZE - 1);
-    f.Emit(Op::I32And);
-    f.I32Const(4);
-    f.Emit(Op::I32Shl);
-    f.LocalSet(a);
+    f.I64Const((static_cast<u64>(slot) << 32) | return_address | c.feature_flags);
+    f.Store(Op::I64Store, Ptr(s_ras.data()), 3);
     f.StoreAbs32Begin();
     f.LocalGet(entry);
-    f.I32Const(1);
+    f.I32Const(static_cast<u32>(sizeof(RasEntry)));
     f.Emit(Op::I32Add);
+    f.I32Const(RAS_BYTES - 1);
+    f.Emit(Op::I32And);
     f.StoreAbs32End(&s_ras_top);
-    f.LocalGet(a);
-    f.I32Const(return_address);
-    f.Store(Op::I32Store, base + offsetof(RasEntry, return_address), 2);
-    f.LocalGet(a);
-    f.I32Const(slot);
-    f.Store(Op::I32Store, base + offsetof(RasEntry, link_slot), 2);
-    f.LocalGet(a);
-    f.LoadAbs32(&s_link_generation);
-    f.Store(Op::I32Store, base + offsetof(RasEntry, generation), 2);
-    f.LocalGet(a);
-    f.LoadAbs32(&ppc.feature_flags);
-    f.Store(Op::I32Store, base + offsetof(RasEntry, feature_flags), 2);
   }
 
   // After an Interpreter instruction that set npc.
@@ -4005,12 +3996,37 @@ public:
     f.End();
   }
 
+  // Byte-swaps the low 8 bytes, or each of the low two 4 bytes, of the v128 on the stack.
+  void SwapLow64() { SwizzleConst(0x0001'0203'0405'0607); }
+  void SwapLow32s() { SwizzleConst(0x0405'0607'0001'0203); }
+  void SwizzleConst(u64 indices)
+  {
+    SimdConst(indices);
+    EmitSimd(I8x16Swizzle);
+  }
+  void SimdMemory(u32 op, u32 address, u32 align)
+  {
+    f.Emit(0xFD);
+    f.EmitU32(op);
+    f.EmitU32(align);
+    f.EmitU32(address);
+  }
+
   // lfs, lfsu, lfd, lfdu and the indexed forms. The effective address is computed already.
   void EmitFPLoad(const PPCAnalyst::CodeOp& op, bool double_precision, bool update)
   {
     const u32 fd = op.inst.FD;
     FPMemoryAccess(op, double_precision ? 8 : 4, nullptr, [&] {
-      if (double_precision)
+      if (double_precision && UseSimdSwap())
+      {
+        f.I32Const(0);
+        f.LocalGet(a);
+        SimdMemory(V128Load64Zero, 0, 0);
+        SwapLow64();
+        SimdMemory(V128Store64Lane, PSAddress(fd, 0), 3);
+        f.Emit(0);
+      }
+      else if (double_precision)
       {
         LoadHost32(0);
         f.LocalGet(value);
@@ -4023,6 +4039,31 @@ public:
         f.Emit(Op::I64Or);
         f.LocalSet(bits0);
         StorePSBits(fd, 0, bits0);
+      }
+      else if (UseSimdSwap())
+      {
+        const auto single = [&] {
+          f.LocalGet(vr);
+          EmitSimd(F32x4ExtractLane);
+          f.Emit(0);
+        };
+        f.LocalGet(a);
+        SimdMemory(V128Load32Zero, 0, 0);
+        SwapLow32s();
+        f.LocalSet(vr);
+        // Anything but a NaN (see ConvertToDouble).
+        single();
+        single();
+        f.Emit(Op::F32Eq);
+        f.IfLikely();
+        single();
+        f.Emit(Op::F64PromoteF32);
+        f.LocalSet(fr0);
+        f.Else();
+        LoadHost32(0);
+        ConvertToDouble(fr0, true);
+        f.End();
+        StorePSBoth(fd, fr0);
       }
       else
       {
@@ -4040,6 +4081,19 @@ public:
   {
     const u32 fs = op.inst.FS;
     FPMemoryAccess(op, double_precision ? 8 : 4, nullptr, [&] {
+      if (double_precision && UseSimdSwap())
+      {
+        VerifyJournal(a, 0, 8);
+        f.LocalGet(a);
+        f.I32Const(0);
+        SimdMemory(V128Load64Zero, PSAddress(fs, 0), 3);
+        SwapLow64();
+        SimdMemory(V128Store64Lane, 0, 0);
+        f.Emit(0);
+        if (update)
+          StoreGprFromLocal(op.inst.RA, ea);
+        return;
+      }
       if (double_precision || integer)
       {
         LoadPSBits(fs, 0);
@@ -4314,6 +4368,8 @@ public:
     F32x4Ne = 0x42,
     V128AnyTrue = 0x53,
     V128Store64Lane = 0x5B,
+    I8x16Swizzle = 0x0E,
+    F32x4ExtractLane = 0x1F,
     V128Load32Zero = 0x5C,
     V128Load64Zero = 0x5D,
     F32x4DemoteF64x2Zero = 0x5E,
@@ -6930,6 +6986,8 @@ void OnHardware()
 
 JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
 {
+  // The return address stack of an earlier game names link slots that are gone.
+  NewLinkGeneration();
   // A block compiled to WebAssembly is one callback there (under 250 KiB for a game). The rest
   // is for blocks left to the Cached Interpreter (debugging, HLE hooks).
   m_code_space_size = 8 * 1024 * 1024;
@@ -6993,7 +7051,7 @@ std::array<u64, 4> JitWasm::GetCompileCounts()
 void JitWasm::ClearCache()
 {
   s_cache_clears++;
-  s_link_generation++;
+  NewLinkGeneration();
   m_pending_blocks.clear();
   m_due_blocks.clear();
   m_new_region_blocks.clear();
@@ -7311,7 +7369,7 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
   ReleaseOrphaned();
   if (!m_block_data_to_free.empty())
   {
-    s_link_generation++;
+    NewLinkGeneration();
     m_block_data_to_free.clear();
   }
 
@@ -7531,7 +7589,7 @@ void JitWasm::OnBlockDestroyed(const JitBlock& block)
     return;
   // Only blocks with a function can be named by inline caches and return address stack entries
   // (Cached Interpreter blocks are destroyed on their way to being compiled, all the time).
-  s_link_generation++;
+  NewLinkGeneration();
 
   // The block cache unlinks the block's exits after this, which writes to its link slots. And the
   // block's function may be the one running: an Interpreter store that fills the gather pipe
@@ -7631,7 +7689,7 @@ void JitWasm::AgeFunctions()
       std::memcpy(block.normalEntry, &aged, sizeof(aged));
   });
   // Inline caches and return address stack entries name functions, too.
-  s_link_generation++;
+  NewLinkGeneration();
   m_aging = true;
 }
 
@@ -7903,6 +7961,7 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
                                                       GetBlockCache()->GetFastBlockMapFallback(),
                                        FunctionPtr(AnyCallbackCast(RunWasmBlock)),
                                        (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) != 0,
+                                       static_cast<u32>(m_ppc_state.feature_flags),
                                        m_system.GetGPFifo(),
                                        inline_memory && inline_gather_pipe &&
                                                m_system.GetMMU().IsOptimizableGatherPipeWrite(

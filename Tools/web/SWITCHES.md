@@ -22,6 +22,7 @@ Turn a feature off, for comparisons:
 | `NO_TIMESLICE_HELPER` | Out of cycles: always back to the dispatcher |
 | `NO_FP` | Floating point left to the Interpreter |
 | `NO_SIMD` | Paired singles one lane at a time instead of v128 |
+| `NO_SIMD_SWAP` | lfs, lfd and stfd swap bytes in integer registers instead of v128 (1% slower) |
 | `NO_INLINE_QUANT` | Quantized psq_l/psq_st always through helpers |
 | `INLINE_FP_RARE` | The rare cases of FP loads and stores (NaNs, inexact values) inline in every load and store instead of in helpers (10% more WebAssembly) |
 | `NO_PAGE_REUSE` | Every inline load and store looks its page up, instead of reusing the entry of the access before it through the same base register |

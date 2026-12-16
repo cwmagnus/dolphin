@@ -136,6 +136,7 @@ enum : u8
   I64ExtendI32U = 0xAD,
   F32ConvertI32S = 0xB2,
   F32DemoteF64 = 0xB6,
+  F32Eq = 0x5B,
   F64PromoteF32 = 0xBB,
   I32ReinterpretF32 = 0xBC,
   I64ReinterpretF64 = 0xBD,
