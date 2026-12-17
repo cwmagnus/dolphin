@@ -3,7 +3,10 @@
 
 #include "Common/Timer.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <thread>
 #include "Common/CommonFuncs.h"
 
@@ -11,6 +14,11 @@
 #include <windows.h>
 #include <ctime>
 #include <timeapi.h>
+#endif
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/em_js.h>
+#include <emscripten/threading.h>
 #endif
 
 #include "Common/CommonTypes.h"
@@ -120,6 +128,83 @@ void Timer::RestoreResolution()
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+namespace
+{
+// clang-format off
+EM_JS(void, dolphin_spin_for, (double ms), {
+  const end = performance.now() + ms;
+  while (performance.now() < end) Atomics.pause?.();
+});
+// clang-format on
+
+// Chrome on Windows rounds every wait up to the system clock's tick, 15.6 ms, so a sleep of 1 ms
+// takes up to 16 (setTimeout too). Frames held to 60 a second then come up to a frame late, several
+// times a second. Now and then something has Windows use a fine clock, for seconds or minutes, and
+// waits are precise; elsewhere they always are.
+//
+// So this learns from each wait which it is. With the coarse clock it only waits if the next tick
+// comes before the target, and spins for the rest. With the fine one it waits until shortly before
+// the target; when the clock changes back, one wait is too long, and shows it.
+// Returns false if $DOLPHIN_WEB_COARSE_SLEEP says to leave it to an ordinary sleep.
+bool SleepBetweenTicks(Clock::time_point target)
+{
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  static const bool ordinary = std::getenv("DOLPHIN_WEB_COARSE_SLEEP") != nullptr;
+  if (ordinary)
+    return false;
+
+  constexpr double TICK = 15.625;
+  // What a precise wait can take longer than asked.
+  constexpr double FINE_MARGIN = 2.0;
+  // As many waits in a row have to be precise before they are relied on.
+  constexpr int ENOUGH_FINE_WAITS = 8;
+  static thread_local auto s_last_tick = Clock::now();
+  static thread_local int s_fine_waits = 0;
+
+  while (true)
+  {
+    const auto now = Clock::now();
+    const double left = Milliseconds(target - now).count();
+    if (left <= 0)
+      return true;
+
+    const double next_tick = TICK - std::fmod(Milliseconds(now - s_last_tick).count(), TICK);
+    const bool fine = s_fine_waits >= ENOUGH_FINE_WAITS;
+    double wait = 0;
+    if (fine && left > FINE_MARGIN + 0.5)
+      wait = left - FINE_MARGIN;
+    else if (!fine && next_tick >= 1.1 && next_tick + 0.7 <= left)
+      wait = 1.0;
+    if (wait == 0)
+    {
+      // Just before a tick, a wait of 1 ms would last until the one after it.
+      dolphin_spin_for(!fine && next_tick < 1.1 ? std::min(left, next_tick + 0.1) : left);
+      continue;
+    }
+
+    alignas(4) u32 never = 0;
+    emscripten_futex_wait(&never, 0, wait);
+    const auto end = Clock::now();
+    const double waited = Milliseconds(end - now).count();
+    if (waited < wait + FINE_MARGIN)
+    {
+      // Precise, unless the tick was about to come anyway.
+      if (fine || next_tick > wait + FINE_MARGIN + 1.0)
+        s_fine_waits++;
+      else
+        s_last_tick = end;
+    }
+    else
+    {
+      s_fine_waits = 0;
+      s_last_tick = end;
+    }
+  }
+}
+}  // namespace
+#endif
+
 PrecisionTimer::PrecisionTimer()
 {
 #if defined(_WIN32)
@@ -172,6 +257,10 @@ void PrecisionTimer::SleepUntil(Clock::time_point target)
     WaitForSingleObject(m_timer_handle, INFINITE);
   }
 #else
+#ifdef __EMSCRIPTEN__
+  if (SleepBetweenTicks(target))
+    return;
+#endif
   // Sleeping on Linux generally isn't as terrible as it is on Windows.
   std::this_thread::sleep_until(target - SPIN_TIME);
 #endif
