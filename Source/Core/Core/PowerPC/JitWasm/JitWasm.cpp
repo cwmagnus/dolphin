@@ -7003,6 +7003,12 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
     m_batch_functions = std::max<u32>(static_cast<u32>(std::strtoul(functions, nullptr, 10)), 1);
   if (const char* const wait = std::getenv("DOLPHIN_JITWASM_BATCH_US"))
     m_batch_wait_us = std::strtoll(wait, nullptr, 10);
+  // $DOLPHIN_JITWASM_URGENT: the runs after which a block doesn't wait for others, 0 for never.
+  if (const char* const urgent = std::getenv("DOLPHIN_JITWASM_URGENT"))
+    m_urgent_runs = static_cast<u32>(std::strtoul(urgent, nullptr, 10));
+  // $DOLPHIN_JITWASM_URGENT_US: in how long it has to have them.
+  if (const char* const time = std::getenv("DOLPHIN_JITWASM_URGENT_US"))
+    m_urgent_us = std::strtoll(time, nullptr, 10);
   // $DOLPHIN_JITWASM_NO_FIRST_CALLS: functions are called here first, for comparisons. Without
   // tier-up as well: then little of a short test would reach generated code.
   m_first_calls_elsewhere =
@@ -7054,6 +7060,7 @@ void JitWasm::ClearCache()
   NewLinkGeneration();
   m_pending_blocks.clear();
   m_due_blocks.clear();
+  m_urgent_block.reset();
   m_new_region_blocks.clear();
   if (m_deterministic)
   {
@@ -7183,9 +7190,32 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
 
   // Hot. It waits here for others to share a module with (see m_batch), and when there are
   // enough or the first has waited long enough, the next of them to run sets it off.
-  const s64 now = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now().time_since_epoch())
-                      .count();
+  // Not steady_clock: this runs at every run of a waiting block, and steady_clock takes about a
+  // microsecond in a browser (see WebStats::ScopedTimer), 40% of the pauses when a game enters a
+  // new scene. Looking at the time less often instead changes which block sets it off, and made
+  // races up to 5% slower.
+  const s64 now = static_cast<s64>(emscripten_get_now() * 1000.0);
+
+  // So hot that waiting for the others costs more than a module of its own: a loop that
+  // decompresses a file when a game enters a new scene would spend the whole wait, 50 ms, in the
+  // Cached Interpreter. The others go on waiting: compiling them early too makes other regions,
+  // and slower races. So does taking blocks that run as often, but over several frames.
+  if (counter.runs == jit.m_tier_up_runs)
+  {
+    counter.since_us = static_cast<u32>(now);
+  }
+  else if (jit.m_urgent_runs != 0 && counter.runs % jit.m_urgent_runs == 0 && !jit.m_deterministic)
+  {
+    if (static_cast<u32>(now) - counter.since_us < jit.m_urgent_us)
+    {
+      jit.m_urgent_block = counter.block->effectiveAddress;
+      jit.m_hot_blocks.insert(counter.block->effectiveAddress);
+      jit.GetBlockCache()->EraseSingleBlock(*counter.block);
+      return sizeof(AnyCallback) + sizeof(operands);
+    }
+    counter.since_us = static_cast<u32>(now);
+  }
+
   if (counter.runs == jit.m_tier_up_runs)
   {
     // Part of a region whose function isn't in use yet (see RunNewWasmBlock)? Then these runs
@@ -7316,7 +7346,15 @@ void JitWasm::Jit(u32 address)
   Common::WebStats::jit_all_blocks++;
   // All that is compiled here goes into one module (see m_batch).
   m_batch_open = true;
-  if (m_due_blocks.erase(address) != 0)
+  if (m_urgent_block == address)
+  {
+    // Its entry in m_pending_blocks is skipped later (see GetPendingBlock).
+    m_urgent_block.reset();
+    m_compiling_pending = true;
+    CachedInterpreter::Jit(address);
+    m_compiling_pending = false;
+  }
+  else if (m_due_blocks.erase(address) != 0)
   {
     m_compiling_pending = true;
     // A block that got hot is due, and with it the others that wait: in the order they got hot,

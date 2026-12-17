@@ -6,6 +6,7 @@
 #include <array>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -105,6 +106,8 @@ private:
     JitWasm* jit;
     const JitBlock* block;
     u32 runs;
+    // When it got hot, or had the last m_urgent_runs runs: microseconds, wrapping around.
+    u32 since_us = 0;
   };
   static s32 CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands);
   // The cold block at an address that has run often enough to be compiled, or nullptr.
@@ -267,6 +270,11 @@ private:
   std::unordered_set<u32> m_due_blocks;
   s64 m_due_since_us = 0;
   bool m_compiling_pending = false;
+  // A block that runs this often in this time while it waits for the batch is compiled at once,
+  // alone (see CountRun), and the one that is due for that.
+  u32 m_urgent_runs = 1000;
+  s64 m_urgent_us = 4000;
+  std::optional<u32> m_urgent_block;
   s64 m_pending_since_us = 0;
   // Up to 512 functions and a wait of 50 ms: the race of Mario Kart Wii is 0.7 - 0.9% faster than
   // with 64 and 4 ms (jumps between functions of one module are cheaper than between modules),
