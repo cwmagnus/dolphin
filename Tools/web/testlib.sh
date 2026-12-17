@@ -41,7 +41,8 @@ lpath() { cygpath -w "$1" 2> /dev/null || echo "$1"; }
 # Page N (1-3): its server port on the Dell, the local forward, remote-control channel, site
 # folder, scheduled task and Chrome profile.
 page_port()    { case $1 in 1) echo 8080;; 2) echo 8090;; 3) echo 8092;; *) die "no page $1";; esac; }
-page_local()   { case $1 in 1) echo 8081;; 2) echo 8091;; 3) echo 8093;; esac; }
+# $DOLPHIN_LOCAL_PORTS moves them, for when something here has the port.
+page_local()   { case $1 in 1) echo $((8081 + ${DOLPHIN_LOCAL_PORTS:-0}));; 2) echo $((8091 + ${DOLPHIN_LOCAL_PORTS:-0}));; 3) echo $((8093 + ${DOLPHIN_LOCAL_PORTS:-0}));; esac; }
 page_channel() { case $1 in 1) echo full;; 2) echo two;; 3) echo three;; esac; }
 page_site()    { case $1 in 1) echo site;; 2) echo site2;; 3) echo site3;; esac; }
 page_task()    { case $1 in 1) echo DolphinWeb;; 2) echo DolphinWeb2;; 3) echo DolphinWeb3;; esac; }

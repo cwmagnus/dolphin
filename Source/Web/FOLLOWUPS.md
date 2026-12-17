@@ -751,3 +751,50 @@ Both in the Mario Kart Wii race, on and off alternating, eight runs each:
 Left in the same spirit: an exit's inline cache still loads and compares the link generation and the
 feature flags. The flags can be a constant in its address like here; the generation can't go as
 easily, there are too many caches to empty.
+
+## 20. Freezes, uneven frames and the slowdown log (2026-12-16)
+
+The page has a log of slow stretches ("Slowdowns", `Source/Web/slowlog.js`): once a second, what each
+thread did, with the likely cause, and "Copy report" for all of it as text. The counters are in
+`Common/WebStats.h`; `dolphin_web_perf` hands them over in the order slowlog.js has them.
+
+Fixed, all seen in such reports and measured on the Dell:
+
+- **Freezes while a game starts.** All saved shaders went to the browser at once, a thousand for
+  Mario Kart Wii, and its GPU process draws only after the shaders sent before. With the browser's own
+  shader cache empty, 5.7 - 10.5 s of the first 18 were frozen. Now 8 are under way at a time
+  (`SHADERS_AHEAD`): 1.1 - 2 s.
+- **Uneven frames at normal speed.** Chrome on Windows rounds waits up to the clock's tick of
+  15.6 ms, except while something has Windows use a fine clock, which changes within a session.
+  `SleepBetweenTicks` (Timer.cpp) learns from each wait which it is, and spins where a wait would be
+  too long (`COARSE_SLEEP` turns it off). The race had 7.1 - 7.7 frames a second over 25 ms apart, now
+  0.1 - 1.1. It costs a quarter of a core on average.
+- **A freeze of 310 - 330 ms ten seconds into Mario Kart Wii.** The game maps its locked cache with a
+  DBAT then, and every DBAT change dropped all compiled code. JitWasm's code depends on only one entry
+  of the table, the gather pipe's, and on memory breakpoints, so it is kept unless those change
+  (`DBAT_CLEAR`). Now about 100 ms or nothing.
+
+- **100 - 150 ms when a game enters a new scene.** Hot blocks wait up to 50 ms for others to share a
+  module with, in the Cached Interpreter, and a loop that decompresses a file spent all of that there.
+  A block that runs 1000 times in 4 ms while it waits is now compiled at once, alone
+  (`DOLPHIN_JITWASM_URGENT`, `_URGENT_US`): in cold starts of Mario Kart Wii no freeze over 103 ms, from
+  two of 116 - 149 ms a run. 4000 runs bring them back. Without the time limit it
+  also takes blocks that run often over several frames, and The Simpsons Game lost 1% of its speed.
+  Part of those freezes was `steady_clock` in `CountRun`: about a microsecond a call in Emscripten (a
+  system call through JavaScript with a BigInt). `emscripten_get_now` is what hot code should use.
+
+  What not to do: reading the clock only every 32 runs, and a shorter wait for all blocks (5 ms) while
+  many are hot. Some races then ran at 174% instead of 181% from start to end: which blocks are
+  compiled together, and when, decides the regions.
+
+Still there:
+
+- **0.3 - 0.46 s now and then**, about one in ten cold starts of 48 s. The video thread waits for the
+  link result of a program the browser had reported as done (`[shader]` lines, also in the report). The same
+  length without any shader is in section 15, so probably the GPU process stops for that long and
+  whatever asks it something next waits. Not shown yet.
+- **Start to the game's first picture: 1.05 - 1.35 s** (2.1 s with cold shader caches), spread over nine
+  steps with no large one; the report lists them.
+
+Tried without gain: inline caches for exits that jump through a tail shared by a block's exits
+(section 19's last paragraph).
