@@ -593,6 +593,11 @@ void CoreTimingManager::AdjustEventQueueTimes(u32 new_ppc_clock, u32 old_ppc_clo
 
 void CoreTimingManager::Idle()
 {
+  IdleFor(m_system.GetPPCState().downcount);
+}
+
+void CoreTimingManager::IdleFor(int downcount)
+{
   if (m_config_sync_on_skip_idle)
   {
     // When the FIFO is processing data we must not advance because in this way
@@ -602,9 +607,9 @@ void CoreTimingManager::Idle()
   }
 
   auto& ppc_state = m_system.GetPPCState();
-  PowerPC::UpdatePerformanceMonitor(ppc_state.downcount, 0, 0, ppc_state);
-  m_idled_cycles += DowncountToCycles(ppc_state.downcount);
-  ppc_state.downcount = 0;
+  PowerPC::UpdatePerformanceMonitor(downcount, 0, 0, ppc_state);
+  m_idled_cycles += DowncountToCycles(downcount);
+  ppc_state.downcount -= downcount;
 }
 
 std::string CoreTimingManager::GetScheduledEventsSummary() const

@@ -869,3 +869,42 @@ Left: the first seconds after a state is loaded (about 30 gaps in a race: the ga
 while its code is compiled), and stalls over 100 ms, of which Dolphin only catches up 100
 (`MaxFallback`). The sound is about 65 ms later than before. If that is felt, less could be kept while
 nothing is being loaded.
+
+## 22. Skipping the rounds of waiting loops (2026-12-17)
+
+A profile of the three games (Dell, Chrome, speed limit off) put 91% of Mario Kart Wii's CPU thread
+and 84% of Wii Sports' in game code spread over thousands of functions. The Simpsons Game spent
+59 - 65% in one place: a job thread that locks, finds nothing to do, unlocks and calls OSYieldThread,
+and the thread it yields to does the same. That is about a million context switches per emulated
+second until an interrupt changes something.
+
+`JitWasmWaitRounds` (`DOLPHIN_JITWASM_NO_WAIT_SKIP` turns it off; off under VERIFY too) replaces the
+guessing YIELD_SKIP, which was off by default. At the start of a timeslice, if the state looks like
+it is going round in circles, it runs one round in the Interpreter and records everything it reads
+and writes. Only plain instructions are allowed, and hardware, MMIO, the gather pipe, the page table
+and the time base end the try before they happen. If the round ends where it started, with the same
+registers it read and the same bytes, every further round must do the same until the timeslice
+ends. So it skips the whole rounds that fit (`CoreTiming::IdleFor`) and applies what one round
+writes. Known rounds are kept by pc and r1 with what must match: the general registers a round reads
+before it writes them, the bytes it reads first, its code, and the other registers by group. A later
+match is then a few comparisons. Tries back off when they fail, from 4 timeslices to 2048.
+
+Exactness: deterministic traces of every timeslice with the skip on and off are identical in The
+Simpsons Game while playing (4.1 million timeslices, 555,000 skips in 20 s) and a Mario Kart Wii race
+(3.7 million). The full run (nightly.mjs) checks The Simpsons Game each time. Wii Sports tennis
+skips nothing while playing.
+
+Speed (Chrome, Dell, speed limit off):
+
+| | Before | After |
+|---|---|---|
+| The Simpsons Game, playing | 163.6% | 315.1% |
+| Wii Sports tennis | 267.6% | 265.2% |
+| Mario Kart Wii race | 174.0% | 173.8% |
+
+In Node The Simpsons Game skips about 90% of its cycles, with about 2,300 proofs for 710,000 skips.
+
+Left: the check itself still costs a little in The Simpsons Game. Loops that read the time base or a
+hardware register while waiting (the usual VI or DSP polling) aren't skipped: their rounds aren't
+the same. Mario Kart Wii and Wii Sports don't wait like this, so they need the general ideas of
+sections 10, 12 and 14.

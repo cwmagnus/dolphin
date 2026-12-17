@@ -607,6 +607,8 @@ if(EMSCRIPTEN)
     PowerPC/JitWasm/JitWasm.cpp
     PowerPC/JitWasm/JitWasm.h
     PowerPC/JitWasm/JitWasmVerify.h
+    PowerPC/JitWasm/JitWasmWaitRounds.cpp
+    PowerPC/JitWasm/JitWasmWaitRounds.h
     PowerPC/JitWasm/WasmModuleBuilder.cpp
     PowerPC/JitWasm/WasmModuleBuilder.h
   )

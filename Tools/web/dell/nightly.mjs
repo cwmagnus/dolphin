@@ -126,6 +126,28 @@ async function consistency() {
   say(`consistency (deterministic race, 20 s, ${variants.length - 1} switches): ` +
       (bad.length ? `${bad.length} DIFFER` : 'all traces match'));
   for (const line of bad) say(`  ${line}`);
+
+  // Skipping the rounds of waiting loops (JitWasmWaitRounds) must not change a single timeslice.
+  // Mario Kart Wii and Wii Sports hardly have any; The Simpsons Game does (the game is in the
+  // library, its state among the page's captures; the state is copied to the tests folder).
+  const library = path.join(WEB, 'library');
+  for (const [game, state] of [['simpsons.rvz', 'simpsons_play']]) {
+    const sav = path.join(WEB, 'site', 'captures', `${state}.sav`);
+    if (!fs.existsSync(path.join(library, game)) || !fs.existsSync(sav)) {
+      say(`waiting loops, ${state}: FAILED: ${game} or ${state}.sav missing`);
+      continue;
+    }
+    fs.copyFileSync(sav, path.join(TESTS, `nightly_${state}.sav`));
+    const waitArgs = emu(`/host2/${game}`, ['-s', `/host/nightly_${state}.sav`, ...args.slice(args.indexOf('-s') + 2)]);
+    const waitBase = { ...base, DOLPHIN_HOST_DIR2: library, DOLPHIN_INPUT_SCRIPT: '20000:@exit' };
+    const runs = await Promise.all([{}, { DOLPHIN_JITWASM_NO_WAIT_SKIP: '1' }].map((env, i) =>
+      runNode(waitArgs, { ...waitBase, DOLPHIN_TRACE: `/host/nightly_trace_wait${i}.txt`, ...env }, 900)));
+    const r = spawnSync(process.execPath, [path.join(WEB, 'trace-diff.mjs'), trace('wait0'), trace('wait1')], { encoding: 'utf8' });
+    const skipped = [...runs[0].out.matchAll(/^\[wait\].*skipped (\d+) times/gm)].pop()?.[1] ?? 0;
+    say(`waiting loops, ${state}: ${skipped} skips, ` +
+        (r.status !== 0 ? `DIFFER: ${r.stdout.split('\n')[0]}` :
+         skipped == 0 ? 'FAILED: nothing skipped' : `trace matches (${r.stdout.trim()})`));
+  }
 }
 
 // Remote control of a test page through its development server on this machine.

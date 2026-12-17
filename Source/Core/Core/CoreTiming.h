@@ -142,6 +142,8 @@ public:
 
   // Pretend that the main CPU has executed enough cycles to reach the next event.
   void Idle();
+  // The same for a part of the timeslice, less than downcount.
+  void IdleFor(int downcount);
 
   // Clear all pending events. This should ONLY be done on exit or state load.
   void ClearPendingEvents();

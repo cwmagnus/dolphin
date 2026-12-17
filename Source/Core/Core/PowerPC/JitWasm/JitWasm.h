@@ -15,6 +15,7 @@
 #include "Common/RangeSet.h"
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
 #include "Core/PowerPC/Gekko.h"
+#include "Core/PowerPC/JitWasm/JitWasmWaitRounds.h"
 
 // PowerPC -> WebAssembly JIT for the browser build.
 //
@@ -34,6 +35,7 @@ public:
 
   [[nodiscard]] bool Init() override;
 
+  void Run() override;
   void Jit(u32 address) override;
   bool DoJit(u32 address, JitBlock* b, u32 nextPC) override;
   void OnBlockDestroyed(const JitBlock& block) override;
@@ -59,8 +61,6 @@ public:
   // Debug: blocks compiled and full cache clears so far, and the bytes of WebAssembly and the
   // number of functions installed now.
   static std::array<u64, 4> GetCompileCounts();
-  // Debug: returns from OSYieldThread, and how many skipped to the next event.
-  static std::array<u64, 2> GetYieldCounts();
   // Debug: writes the most run blocks to $DOLPHIN_JITWASM_PROFILE, if set.
   static void WriteBlockProfile();
 
@@ -250,6 +250,8 @@ private:
   std::vector<BlockData> m_block_data_to_free;
   // Times blocks were compiled again for the instruction at an address (see Respeculate).
   std::unordered_map<u32, u32> m_respeculations;
+  JitWasmWaitRounds m_wait_rounds;
+
   // Addresses of blocks that have run m_tier_up_runs times. Kept when the cache is cleared.
   std::unordered_set<u32> m_hot_blocks;
   u32 m_tier_up_runs = 32;

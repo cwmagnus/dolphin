@@ -19,4 +19,11 @@ extern bool g_failed;
 void OnWrite(const void* host, u32 size);
 // An access to hardware (MMIO, the EFB, the gather pipe), which can't be undone and run again.
 void OnHardware();
+
+// The same for a round of a loop that JitWasmWaitRounds tries. It is always undone, so accesses to
+// hardware do nothing but end it.
+extern bool g_recording;
+// `size` bytes of guest memory at `host` are about to be read, or written.
+void OnTouch(const void* host, u32 size, bool write);
+void OnRecordedHardware();
 }  // namespace JitWasmVerify

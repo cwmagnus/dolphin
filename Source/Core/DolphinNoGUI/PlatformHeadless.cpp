@@ -270,16 +270,21 @@ void PlatformHeadless::MainLoop()
       const auto compiles = JitWasm::GetCompileCounts();
       std::fprintf(stdout,
                    "[jit] compiled %llu  cache clears %llu  installed %llu (%.1f MiB)  "
-                   "yields %llu  skips %llu  time %.0f ms (%u blocks), compiling %.0f ms, "
+                   "time %.0f ms (%u blocks), compiling %.0f ms, "
                    "installing %.0f ms\n",
                    static_cast<unsigned long long>(compiles[0]),
                    static_cast<unsigned long long>(compiles[1]),
                    static_cast<unsigned long long>(compiles[3]), compiles[2] / 1048576.0,
-                   static_cast<unsigned long long>(JitWasm::GetYieldCounts()[0]),
-                   static_cast<unsigned long long>(JitWasm::GetYieldCounts()[1]),
                    Common::WebStats::jit_all_us / 1000.0, Common::WebStats::jit_all_blocks.load(),
                    Common::WebStats::jit_compile_us / 1000.0,
                    Common::WebStats::jit_install_us / 1000.0);
+      const JitWasmWaitRounds::Stats& waits = JitWasmWaitRounds::GetStats();
+      std::fprintf(stdout,
+                   "[wait] tried %llu  proved %llu  skipped %llu times, %llu rounds, %.1fM cycles\n",
+                   static_cast<unsigned long long>(waits.tries),
+                   static_cast<unsigned long long>(waits.proofs),
+                   static_cast<unsigned long long>(waits.skips),
+                   static_cast<unsigned long long>(waits.rounds), waits.cycles / 1e6);
       JitWasm::WriteBlockProfile();
       std::fflush(stdout);
     }

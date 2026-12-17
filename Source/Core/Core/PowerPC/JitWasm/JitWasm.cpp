@@ -22,6 +22,7 @@
 #include <fmt/format.h>
 
 #include "Common/BitSet.h"
+#include "Common/GekkoDisassembler.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Common/WebStats.h"
@@ -35,6 +36,7 @@
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/JitWasm/JitWasmVerify.h"
+#include "Core/PowerPC/JitWasm/JitWasmWaitRounds.h"
 #include "Core/PowerPC/JitWasm/WasmModuleBuilder.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
@@ -240,50 +242,6 @@ void HelperDequantizeLoad(const u8* host, double* ps, u32 gqr, u32 single)
   default:  // QUANTIZE_S16
     return DequantizeLoad<s16>(host, ps, scale, single);
   }
-}
-
-// Idle skipping for threads that poll with OSYieldThread ("while (!done) OSYieldThread();"), which
-// the analyzer's idle loop detection can't see. With no other thread ready, each round saves and
-// restores the thread's context just to run it again, which can take a large part of a frame.
-// Called when OSYieldThread returns: if the same thread yielded from the same place moments ago,
-// with the same stack and nonvolatile registers, and nothing but that round ran in between, then it
-// is waiting for something only an event can change. Skip to the next one, like an idle loop.
-u64 s_yield_skips = 0;
-u64 s_yield_returns = 0;
-void HelperYieldReturn(CoreTiming::CoreTimingManager* core_timing, PowerPC::PowerPCState* ppc_state,
-                       u32 return_address)
-{
-  // A round takes a few hundred cycles. Another thread (or an interrupt handler) doing real work
-  // in between takes it over this.
-  constexpr u64 MAX_ROUND_CYCLES = 1500;
-  // Rounds that must look the same before skipping.
-  constexpr u32 MIN_ROUNDS = 2;
-  struct Round
-  {
-    u32 return_address;
-    u32 stack_pointer;
-    std::array<u32, 18> nonvolatile;  // r14-r31
-    bool operator==(const Round&) const = default;
-  };
-  static Round s_last{};
-  static u64 s_last_ticks = 0;
-  static u32 s_rounds = 0;
-
-  s_yield_returns++;
-  Round round{return_address, ppc_state->gpr[1], {}};
-  std::copy_n(&ppc_state->gpr[14], round.nonvolatile.size(), round.nonvolatile.begin());
-  const u64 ticks = core_timing->GetTicks();
-  const bool same = round == s_last && ticks - s_last_ticks <= MAX_ROUND_CYCLES;
-  s_rounds = same ? s_rounds + 1 : 0;
-  s_last = round;
-  s_last_ticks = ticks;
-  if (s_rounds < MIN_ROUNDS || ppc_state->downcount <= 0)
-    return;
-
-  s_yield_skips++;
-  // The next round is measured from the event that the skip goes to.
-  s_last_ticks += static_cast<u64>(ppc_state->downcount);
-  core_timing->Idle();
 }
 
 // Out of cycles at an exit to `target`: starts the next timeslice, see JitWasm::ContinueTimeslice.
@@ -575,6 +533,15 @@ bool ProfileBlocks()
 {
   static const bool enabled = std::getenv("DOLPHIN_JITWASM_PROFILE") != nullptr;
   return enabled;
+}
+// $DOLPHIN_JITWASM_DISASSEMBLE: with the address and operands of each instruction.
+std::string ListInstruction(UGeckoInstruction inst, u32 address)
+{
+  static const bool disassemble = std::getenv("DOLPHIN_JITWASM_DISASSEMBLE") != nullptr;
+  if (!disassemble)
+    return PPCTables::GetInstructionName(inst, address);
+  return fmt::format("{:08x} {}\n", address,
+                     Common::GekkoDisassembler::Disassemble(inst.hex, address));
 }
 bool WantListing()
 {
@@ -2935,44 +2902,6 @@ public:
     f.End();
   }
 
-  // Whether `address` is the final blr of the SDK's OSYieldThread (see HelperYieldReturn):
-  //   enabled = OSDisableInterrupts(); SelectThread(TRUE); OSRestoreInterrupts(enabled);
-  bool IsYieldThreadReturn(u32 address) const
-  {
-    // Off by default: it skips emulated time on a guess (the same registers twice in a short
-    // while), which can be wrong when another thread or a handler does short rounds of real work
-    // in between. $DOLPHIN_JITWASM_YIELD_SKIP turns it on.
-    static const bool enabled = std::getenv("DOLPHIN_JITWASM_YIELD_SKIP") != nullptr;
-    if (!enabled)
-      return false;
-    // Word by word; 0 stands for any bl.
-    static constexpr std::array<u32, 15> CODE{
-        0x7C0802A6,  // mflr r0
-        0x90010004,  // stw r0, 4(r1)
-        0x9421FFF0,  // stwu r1, -16(r1)
-        0x93E1000C,  // stw r31, 12(r1)
-        0,           // bl OSDisableInterrupts
-        0x3BE30000,  // addi r31, r3, 0
-        0x38600001,  // li r3, 1
-        0,           // bl SelectThread
-        0x7FE3FB78,  // mr r3, r31
-        0,           // bl OSRestoreInterrupts
-        0x80010014,  // lwz r0, 20(r1)
-        0x83E1000C,  // lwz r31, 12(r1)
-        0x38210010,  // addi r1, r1, 16
-        0x7C0803A6,  // mtlr r0
-        0x4E800020,  // blr
-    };
-    const u32 start = address - 4 * (static_cast<u32>(CODE.size()) - 1);
-    for (u32 i = static_cast<u32>(CODE.size()); i-- > 0;)
-    {
-      const auto word = c.mmu.TryReadInstruction(start + 4 * i);
-      if (!word.valid || (CODE[i] ? word.hex != CODE[i] : (word.hex & 0xFC000003) != 0x48000001))
-        return false;
-    }
-    return true;
-  }
-
   // b, bc, bclr and bcctr: leave the block directly if the branch is taken (with the target in a
   // local, without going through pc and npc). Returns false for other instructions.
   // `unconditional` is set for b, after which nothing in the block runs. `next_address` is the
@@ -3029,14 +2958,6 @@ public:
       f.I32Const(~3);
       f.Emit(Op::I32And);
       f.LocalSet(value);
-      if (is_lr && inst.hex == 0x4E800020 && IsYieldThreadReturn(op.address))
-      {
-        FlushGprs(written_gprs);
-        f.I32Const(Ptr(&c.core_timing));
-        f.I32Const(Ptr(&ppc));
-        f.LocalGet(value);
-        f.Call(Import(FunctionPtr(&HelperYieldReturn), type_iii));
-      }
       BranchCondition(inst.BO_2, inst.BI_2, is_lr);
       f.If();
       if (inst.LK_3)
@@ -6098,7 +6019,7 @@ public:
           if (WantListing())
           {
             listing += ' ';
-            listing += PPCTables::GetInstructionName(op.inst, op.address);
+            listing += ListInstruction(op.inst, op.address);
           }
           last_branch = &op;
           if (unconditional)
@@ -6164,7 +6085,7 @@ public:
       if (WantListing())
       {
         listing += inlined ? " " : " *";
-        listing += PPCTables::GetInstructionName(op.inst, op.address);
+        listing += ListInstruction(op.inst, op.address);
       }
 
       // Instruction may cause a DSI or program exception (unless the inline code checked already).
@@ -6997,7 +6918,7 @@ void OnHardware()
 }
 }  // namespace JitWasmVerify
 
-JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
+JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system), m_wait_rounds(system)
 {
   // The return address stack of an earlier game names link slots that are gone.
   NewLinkGeneration();
@@ -7061,11 +6982,6 @@ u64 JitWasm::GetExecutedInstructions()
 u64 JitWasm::GetExecutedBlocks()
 {
   return s_executed_blocks;
-}
-
-std::array<u64, 2> JitWasm::GetYieldCounts()
-{
-  return {s_yield_returns, s_yield_skips};
 }
 
 std::array<u64, 4> JitWasm::GetCompileCounts()
@@ -7638,6 +7554,21 @@ void (*JitWasm::GetWasmFunction(const JitBlock& block, bool callable))()
   return operands.function;
 }
 
+void JitWasm::Run()
+{
+  // CachedInterpreter::Run, skipping rounds of waiting.
+  const CPU::State* const state = m_system.GetCPU().GetStatePtr();
+  while (*state == CPU::State::Running)
+  {
+    m_system.GetCoreTiming().Advance();
+    m_wait_rounds.Skip();
+    do
+    {
+      ExecuteOneBlock();
+    } while (m_ppc_state.downcount > 0 && *state == CPU::State::Running);
+  }
+}
+
 bool JitWasm::ContinueTimeslice(u32 target)
 {
   // What CachedInterpreter::Run does between two blocks when downcount runs out, without
@@ -7651,6 +7582,7 @@ bool JitWasm::ContinueTimeslice(u32 target)
   const u32 generation = s_link_generation;
   const u64 cache_clears = s_cache_clears;
   m_system.GetCoreTiming().Advance();
+  m_wait_rounds.Skip();
   // Code destroyed since the dispatcher entered generated code may be the function asking to go
   // on (an icbi, a respeculation...): only the dispatcher can tell, so go back to it.
   return *state == CPU::State::Running && m_ppc_state.pc == target &&

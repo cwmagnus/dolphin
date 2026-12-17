@@ -60,12 +60,30 @@
 
 #ifdef __EMSCRIPTEN__
 #include "Core/PowerPC/JitWasm/JitWasmVerify.h"
-// JitWasm's verifier journals guest memory writes and notes hardware accesses (see JitWasmVerify).
+// JitWasm's verifier journals guest memory writes and notes hardware accesses (see JitWasmVerify),
+// and JitWasmWaitRounds records all a round touches. There, RECORD_STOP returns from an access that
+// can't be undone before it happens.
+#define RECORD_TOUCH(host, size, write)                                                            \
+  do                                                                                               \
+  {                                                                                                \
+    if (JitWasmVerify::g_recording) [[unlikely]]                                                   \
+      JitWasmVerify::OnTouch(host, size, write);                                                   \
+  } while (0)
+#define RECORD_STOP(...)                                                                           \
+  do                                                                                               \
+  {                                                                                                \
+    if (JitWasmVerify::g_recording) [[unlikely]]                                                   \
+    {                                                                                              \
+      JitWasmVerify::OnRecordedHardware();                                                         \
+      return __VA_ARGS__;                                                                          \
+    }                                                                                              \
+  } while (0)
 #define VERIFY_WRITE(host, size)                                                                   \
   do                                                                                               \
   {                                                                                                \
     if (JitWasmVerify::g_journaling)                                                               \
       JitWasmVerify::OnWrite(host, size);                                                          \
+    RECORD_TOUCH(host, size, true);                                                                \
   } while (0)
 #define VERIFY_HARDWARE()                                                                          \
   do                                                                                               \
@@ -74,6 +92,14 @@
       JitWasmVerify::OnHardware();                                                                 \
   } while (0)
 #else
+#define RECORD_TOUCH(host, size, write)                                                            \
+  do                                                                                               \
+  {                                                                                                \
+  } while (0)
+#define RECORD_STOP(...)                                                                           \
+  do                                                                                               \
+  {                                                                                                \
+  } while (0)
 #define VERIFY_WRITE(host, size)                                                                   \
   do                                                                                               \
   {                                                                                                \
@@ -265,6 +291,7 @@ T MMU::ReadFromHardware(u32 em_address)
   if (flag == XCheckTLBFlag::Read && (em_address & 0xF8000000) == 0x08000000)
   {
     VERIFY_HARDWARE();
+    RECORD_STOP(0);
     if (em_address < 0x0c000000)
     {
       return EFB_Read(em_address);
@@ -281,6 +308,7 @@ T MMU::ReadFromHardware(u32 em_address)
       (em_address < (0xE0000000 + m_memory.GetL1CacheSize())))
   {
     T value;
+    RECORD_TOUCH(&m_memory.GetL1Cache()[em_address & 0x0FFFFFFF], sizeof(T), false);
     std::memcpy(&value, &m_memory.GetL1Cache()[em_address & 0x0FFFFFFF], sizeof(T));
     return bswap(value);
   }
@@ -294,6 +322,7 @@ T MMU::ReadFromHardware(u32 em_address)
 
     if (!m_ppc_state.m_enable_dcache || wi)
     {
+      RECORD_TOUCH(&m_memory.GetRAM()[em_address], sizeof(T), false);
       std::memcpy(&value, &m_memory.GetRAM()[em_address], sizeof(T));
     }
     else
@@ -313,6 +342,7 @@ T MMU::ReadFromHardware(u32 em_address)
 
     if (!m_ppc_state.m_enable_dcache || wi)
     {
+      RECORD_TOUCH(&m_memory.GetEXRAM()[em_address], sizeof(T), false);
       std::memcpy(&value, &m_memory.GetEXRAM()[em_address], sizeof(T));
     }
     else
@@ -330,10 +360,13 @@ T MMU::ReadFromHardware(u32 em_address)
   if (m_memory.GetFakeVMEM() && ((em_address & 0xFE000000) == 0x7E000000))
   {
     T value;
+    RECORD_TOUCH(&m_memory.GetFakeVMEM()[em_address & m_memory.GetFakeVMemMask()], sizeof(T), false);
     std::memcpy(&value, &m_memory.GetFakeVMEM()[em_address & m_memory.GetFakeVMemMask()],
                 sizeof(T));
     return bswap(value);
   }
+
+  RECORD_STOP(0);
 
   // Memory access error. Game Boy Interface relies on this to confirm that MEM2 isn't present.
   // TODO: This interrupt is supposed to have associated cause and address registers.
@@ -405,6 +438,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
       (em_address & 0xFFFFF000) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
   {
     VERIFY_HARDWARE();
+    RECORD_STOP();
     switch (size)
     {
     case 1:
@@ -431,6 +465,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
   if (flag == XCheckTLBFlag::Write && (em_address & 0xF8000000) == 0x08000000)
   {
     VERIFY_HARDWARE();
+    RECORD_STOP();
     if (em_address < 0x0c000000)
     {
       EFB_Write(data, em_address);
@@ -482,6 +517,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     // TODO: This should trigger the hwtest's interrupt handling, but it does not seem to
     //       (https://github.com/dolphin-emu/hwtests/pull/42)
     VERIFY_HARDWARE();
+    RECORD_STOP();
     m_system.GetProcessorInterface().SetInterrupt(ProcessorInterface::INT_CAUSE_PI);
 
     // Use the original effective address rather than the translated address to issue the underlying
@@ -549,6 +585,8 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
                 size);
     return;
   }
+
+  RECORD_STOP();
 
   // Memory access error.
   // TODO: This interrupt is supposed to have associated cause and address registers.
@@ -1824,6 +1862,9 @@ void MMU::PageTableUpdatedFromJit(MMU* mmu)
 template <const XCheckTLBFlag flag>
 MMU::TranslateAddressResult MMU::TranslatePageAddress(const EffectiveAddress address, bool* wi)
 {
+  // Changes the TLB and the page table.
+  RECORD_STOP(TranslateAddressResult{TranslateAddressResultEnum::PAGE_FAULT, 0});
+
   const auto sr = UReg_SR{m_ppc_state.sr[address.SR]};
   const u32 VSID = sr.VSID;  // 24 bit
 

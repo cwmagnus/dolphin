@@ -28,6 +28,7 @@ Turn a feature off, for comparisons:
 | `NO_PAGE_REUSE` | Every inline load and store looks its page up, instead of reusing the entry of the access before it through the same base register |
 | `NO_GATHER_PIPE` | FIFO writes through the MMU |
 | `NO_WARMUP` | No TurboFan warm-up calls on the helper worker |
+| `NO_WAIT_SKIP` | Loops in which a game waits for an event run round by round, instead of being skipped once one round is proved to change nothing (JitWasmWaitRounds; The Simpsons Game is less than half as fast) |
 | `NO_FIRST_CALLS` | New functions' first calls on the CPU thread |
 
 Turn something on or tune it:
@@ -38,7 +39,6 @@ Turn something on or tune it:
 | `VERIFY_ALL` | With VERIFY: check every call instead of sampling |
 | `VERIFY_CONTINUE` | With VERIFY: report up to 100 differences instead of stopping at the first |
 | `VERIFY_PLANT` | A deliberate bug (every addi adds one more), to check that VERIFY catches it |
-| `YIELD_SKIP` | The OSYieldThread idle skip (off by default: it skips time on a guess) |
 | `DETERMINISTIC` | Blocks compile at the same points every run (one at a time, no batch timer, first calls on the CPU thread) |
 | `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
 | `BUSY_TIER_UP=N`, `BUSY_FACTOR=N` | The same (default 1000; 0: no difference) while a lot is being compiled, which is for that many times (default 10) as long as the compiling took |
@@ -57,6 +57,8 @@ Turn something on or tune it:
 | `FP_BATCH`, `BATCH_REGIONS` | The (unfinished) FP batching replay path |
 | `COUNT` | Counts instructions, blocks and exits |
 | `PROFILE` | Per-block execution counts |
+| `DISASSEMBLE` | With DUMP: addresses and operands in the listings |
+| `WAIT_LOG` | The first 400 loops tried for `NO_WAIT_SKIP`'s feature, and why one isn't skipped |
 | `DUMP`, `DUMP_DIR=path` | Block listings; each module as a .wasm file |
 
 `VERIFY`: compiled functions the dispatcher runs are undone and run again by the Interpreter, and
