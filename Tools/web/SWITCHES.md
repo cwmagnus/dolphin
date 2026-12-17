@@ -41,6 +41,7 @@ Turn something on or tune it:
 | `YIELD_SKIP` | The OSYieldThread idle skip (off by default: it skips time on a guess) |
 | `DETERMINISTIC` | Blocks compile at the same points every run (one at a time, no batch timer, first calls on the CPU thread) |
 | `TIER_UP=N` | Runs before a block is compiled (0 = at its first run) |
+| `BUSY_TIER_UP=N`, `BUSY_FACTOR=N` | The same (default 1000; 0: no difference) while a lot is being compiled, which is for that many times (default 10) as long as the compiling took |
 | `BATCH=N`, `BATCH_US=N` | Blocks per module, and how long the first waits for more |
 | `URGENT=N`, `URGENT_US=N` | A waiting block that runs N times (default 1000; 0: never) within that many microseconds (4000) is compiled at once, alone |
 | `CACHE_MB=N` | Limit on installed WebAssembly, counting whole modules (default 128): functions that have not run lately are evicted there, and the cache is cleared if that frees too little |

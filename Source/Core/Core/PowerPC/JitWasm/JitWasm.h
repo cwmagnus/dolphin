@@ -108,8 +108,13 @@ private:
     u32 runs;
     // When it got hot, or had the last m_urgent_runs runs: microseconds, wrapping around.
     u32 since_us = 0;
+    // The runs that make it hot: m_tier_up_runs, or more when it got there while JitWasm was busy
+    // compiling (see IsBusyCompiling).
+    u32 hot_runs = 0;
   };
   static s32 CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands);
+  // Whether so much was compiled lately, or is due, that only the hottest blocks should be now.
+  bool IsBusyCompiling(s64 now_us) const;
   // The cold block at an address that has run often enough to be compiled, or nullptr.
   JitBlock* GetPendingBlock(u32 address);
 
@@ -248,6 +253,16 @@ private:
   // Addresses of blocks that have run m_tier_up_runs times. Kept when the cache is cleared.
   std::unordered_set<u32> m_hot_blocks;
   u32 m_tier_up_runs = 32;
+  // When a game enters a new scene, thousands of blocks get hot within a second, most of them only
+  // used to set it up. While that goes on, a block needs up to this many runs, and the rest is
+  // compiled afterwards if it still runs (see CountRun). 0: always m_tier_up_runs.
+  u32 m_busy_tier_up_runs = 1000;
+  // JitWasm is busy for this many times as long as the compiling took, and with this many blocks
+  // waiting. Loading a course in Mario Kart Wii loses 0.3 - 0.4 s instead of 1 s; the race is 0.5%
+  // slower a minute later (1.2% with a factor of 4).
+  u32 m_busy_factor = 10;
+  u32 m_busy_pending_blocks = 64;
+  s64 m_busy_until_us = 0;
 
   // The browser's cost of a module is mostly per module, not per function or byte (45
   // microseconds for a module of one function, 5 per function in a module of 64). So blocks that

@@ -307,10 +307,23 @@ void HelperUpdateGatherPipe(GPFifo::GPFifoManager* gpfifo)
   gpfifo->UpdateGatherPipe();
 }
 
-// Modules are numbered as they are installed, and a helper thread stores here the number of the
-// last whose functions it has called (see JitWasm::RunNewWasmBlock).
+// Modules are numbered as they are installed, and a helper thread stores a module's number in its
+// slot here once it has called the module's functions (see JitWasm::RunNewWasmBlock). Not only the
+// last module's number: when the page replaces its helper (see main.js), the new one gets ahead of
+// what the old one still has to do, and the emulation thread would compile that itself.
 u32 s_installed_modules = 0;
-std::atomic<u32> s_called_modules{0};
+std::array<std::atomic<u32>, 0x10000> s_called_modules{};
+
+std::atomic<u32>& CalledSlot(u32 module)
+{
+  return s_called_modules[module % s_called_modules.size()];
+}
+
+// Module 0 needs no helper. A newer module in the slot: this one is long done.
+bool IsCalled(u32 module)
+{
+  return static_cast<s32>(CalledSlot(module).load(std::memory_order_relaxed) - module) >= 0;
+}
 
 template <typename T>
 u32 Ptr(T* pointer)
@@ -6997,6 +7010,12 @@ JitWasm::JitWasm(Core::System& system) : CachedInterpreter(system)
   // Every block starts in the Cached Interpreter then.
   if (m_tier_up_runs != 0)
     m_code_space_size = 32 * 1024 * 1024;
+  // $DOLPHIN_JITWASM_BUSY_TIER_UP: the same while a lot is being compiled, 0 for no difference.
+  // $DOLPHIN_JITWASM_BUSY_FACTOR: how long that lasts, in times the compiling took.
+  if (const char* const runs = std::getenv("DOLPHIN_JITWASM_BUSY_TIER_UP"))
+    m_busy_tier_up_runs = static_cast<u32>(std::strtoul(runs, nullptr, 10));
+  if (const char* const factor = std::getenv("DOLPHIN_JITWASM_BUSY_FACTOR"))
+    m_busy_factor = static_cast<u32>(std::strtoul(factor, nullptr, 10));
   // $DOLPHIN_JITWASM_BATCH: the most blocks that got hot to compile into one module, 1 for a
   // module each. $DOLPHIN_JITWASM_BATCH_US: how long the first of them waits for more.
   if (const char* const functions = std::getenv("DOLPHIN_JITWASM_BATCH"))
@@ -7162,7 +7181,7 @@ s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
                              const RunNewWasmBlockOperands& operands)
 {
   // Not called elsewhere yet: on to the Cached Interpreter code.
-  if (static_cast<s32>(s_called_modules.load(std::memory_order_relaxed) - operands.module) < 0)
+  if (!IsCalled(operands.module))
     return sizeof(AnyCallback) + sizeof(operands);
 
   // From now on the block is its function: for the dispatcher, for the blocks that exit to it,
@@ -7180,12 +7199,18 @@ s32 JitWasm::RunNewWasmBlock(PowerPC::PowerPCState& ppc_state,
   return 0;
 }
 
+bool JitWasm::IsBusyCompiling(s64 now_us) const
+{
+  return !m_deterministic &&
+         (now_us < m_busy_until_us || m_pending_blocks.size() >= m_busy_pending_blocks);
+}
+
 s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& operands)
 {
   // The operands live in the block's code, which is ordinary memory.
   CountRunOperands& counter = const_cast<CountRunOperands&>(operands);
   JitWasm& jit = *counter.jit;
-  if (++counter.runs < jit.m_tier_up_runs) [[likely]]
+  if (++counter.runs < counter.hot_runs) [[likely]]
     return sizeof(AnyCallback) + sizeof(operands);
 
   // Hot. It waits here for others to share a module with (see m_batch), and when there are
@@ -7196,11 +7221,19 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
   // races up to 5% slower.
   const s64 now = static_cast<s64>(emscripten_get_now() * 1000.0);
 
+  // Not now: look again after as many runs as it had.
+  if (counter.runs == counter.hot_runs && counter.hot_runs < jit.m_busy_tier_up_runs &&
+      jit.IsBusyCompiling(now))
+  {
+    counter.hot_runs = std::min(counter.hot_runs * 2, jit.m_busy_tier_up_runs);
+    return sizeof(AnyCallback) + sizeof(operands);
+  }
+
   // So hot that waiting for the others costs more than a module of its own: a loop that
   // decompresses a file when a game enters a new scene would spend the whole wait, 50 ms, in the
   // Cached Interpreter. The others go on waiting: compiling them early too makes other regions,
   // and slower races. So does taking blocks that run as often, but over several frames.
-  if (counter.runs == jit.m_tier_up_runs)
+  if (counter.runs == counter.hot_runs)
   {
     counter.since_us = static_cast<u32>(now);
   }
@@ -7216,16 +7249,14 @@ s32 JitWasm::CountRun(PowerPC::PowerPCState& ppc_state, const CountRunOperands& 
     counter.since_us = static_cast<u32>(now);
   }
 
-  if (counter.runs == jit.m_tier_up_runs)
+  if (counter.runs == counter.hot_runs)
   {
     // Part of a region whose function isn't in use yet (see RunNewWasmBlock)? Then these runs
     // came from the region's entry block running as Cached Interpreter code.
     if (const auto it = jit.m_new_region_blocks.find(counter.block->effectiveAddress);
         it != jit.m_new_region_blocks.end())
     {
-      const bool in_use =
-          static_cast<s32>(s_called_modules.load(std::memory_order_relaxed) - it->second) >= 0;
-      if (!in_use)
+      if (!IsCalled(it->second))
       {
         counter.runs = 0;
         return sizeof(AnyCallback) + sizeof(operands);
@@ -7344,6 +7375,8 @@ void JitWasm::Jit(u32 address)
 
   Common::WebStats::ScopedTimer timer(Common::WebStats::jit_all_us);
   Common::WebStats::jit_all_blocks++;
+  const u64 compiled_blocks = s_compiled_blocks;
+  const double compile_start = emscripten_get_now();
   // All that is compiled here goes into one module (see m_batch).
   m_batch_open = true;
   if (m_urgent_block == address)
@@ -7394,6 +7427,12 @@ void JitWasm::Jit(u32 address)
   }
   m_batch_open = false;
   InstallBatch();
+  if (s_compiled_blocks != compiled_blocks)
+  {
+    const double now = emscripten_get_now();
+    m_busy_until_us = std::max(m_busy_until_us, static_cast<s64>(now * 1000.0)) +
+                      static_cast<s64>((now - compile_start) * 1000.0 * m_busy_factor);
+  }
 }
 
 bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
@@ -7429,7 +7468,7 @@ bool JitWasm::DoJit(u32 em_address, JitBlock* b, u32 next_pc)
     const bool hot = m_hot_blocks.contains(em_address);
     if (!hot || m_batch_functions > 1)
     {
-      Write(CountRun, {this, b, hot ? m_tier_up_runs - 1 : 0});
+      Write(CountRun, {this, b, hot ? m_tier_up_runs - 1 : 0, 0, m_tier_up_runs});
       return CachedInterpreter::DoJit(em_address, b, next_pc);
     }
   }
@@ -7541,7 +7580,7 @@ void JitWasm::InstallBatch()
                                   functions.data(), warm_up_calls.data(),
                                   static_cast<u32>(functions.size()),
                                   batch.first_calls_elsewhere ? s_installed_modules : 0,
-                                  &s_called_modules))
+                                  &CalledSlot(s_installed_modules)))
     {
       // A bug in the code generator. The function pointers don't work: the blocks go, and are
       // left to the Cached Interpreter from now on.
@@ -7578,7 +7617,7 @@ JitBlock* JitWasm::GetPendingBlock(u32 address)
     return nullptr;
   CountRunOperands operands;
   std::memcpy(&operands, block->normalEntry + sizeof(callback), sizeof(operands));
-  return operands.runs >= m_tier_up_runs ? block : nullptr;
+  return operands.runs >= operands.hot_runs ? block : nullptr;
 }
 
 void (*JitWasm::GetWasmFunction(const JitBlock& block, bool callable))()
@@ -7744,7 +7783,6 @@ void JitWasm::EvictUnusedFunctions(u64 target)
   // Regions entered through their stubs only are in use, too.
   std::unordered_set<void (*)()> entered;
   const AnyCallback aged = AnyCallbackCast(RunNewWasmBlock);
-  const u32 called = s_called_modules.load(std::memory_order_relaxed);
   const Core::CPUThreadGuard guard(m_system);
   GetBlockCache()->RunOnBlocks(guard, [&](const JitBlock& const_block) {
     JitBlock& block = const_cast<JitBlock&>(const_block);
@@ -7760,7 +7798,7 @@ void JitWasm::EvictUnusedFunctions(u64 target)
       // Not one that still waits for its first call elsewhere: that one is new.
       RunNewWasmBlockOperands operands;
       std::memcpy(&operands, block.normalEntry + sizeof(callback), sizeof(operands));
-      waiting = static_cast<s32>(called - operands.module) >= 0;
+      waiting = IsCalled(operands.module);
     }
     (waiting ? unused : used).push_back({&block, it->second.module, it->second.code_size, function});
     if (!waiting && it->second.owner)
@@ -8072,6 +8110,7 @@ void (*JitWasm::CompileBlock(u32 next_pc, BlockData& data,
       CountRunOperands operands;
       std::memcpy(&operands, cold->normalEntry + sizeof(callback), sizeof(operands));
       operands.runs = 0;
+      operands.hot_runs = m_tier_up_runs;
       std::memcpy(cold->normalEntry + sizeof(callback), &operands, sizeof(operands));
     }
   }

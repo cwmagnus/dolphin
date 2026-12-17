@@ -618,6 +618,18 @@ which had no stall in one race run. The stalls did not happen in three runs unde
 profiler, so that hasn't shown where the threads are. Whether this is what a first banana hit
 looks like on other machines is not known.
 
+Looked into again on 2026-12-17: one of 330 - 500 ms in about half of the Mario Kart Wii runs that
+go from the menus into a race. Chrome's GPU process is stuck in one call without using the CPU, in
+`Present` of Chrome's own window or in a WebGL command. In three of five stalls no thread of that
+process ran, the Intel driver's included. Of four stalls recorded together with the GPU's running
+time (the "GPU Engine" counters), the GPU was idle for about half a second in three. In the fourth no
+blocked call was recorded, and the GPU was idle for 0.2 s about then. So probably nothing drawn is too
+slow, and the "link result" waits in the log are the game waiting behind the stuck process.
+Windows logs no driver reset. It isn't how the picture is shown either; runs with a stall, of 8 each:
+4 as it is, 5 with `DOLPHIN_WEB_NO_DIRECT=1`, 6 with a window that fits the screen, 8 with
+`--disable-direct-composition`. Left: the driver, or the GPU's power saving (a smaller window, less
+work, had more). Only seen on the Dell so far.
+
 ## 16. Pauses for new shaders
 
 A shader a game uses for the first time used to be compiled while the game waited (Dolphin's
@@ -803,9 +815,26 @@ Fixed, all seen in such reports and measured on the Dell:
   many are hot. Some races then ran at 174% instead of 181% from start to end: which blocks are
   compiled together, and when, decides the regions.
 
+- **A second lost when a course loads in Mario Kart Wii** (2026-12-17): from the menus into a race, a
+  freeze of 380 ms, one of 230 ms and broken sound as the fly-in starts. 10,000 blocks run for the
+  first time then, and thousands got hot (32 runs) within a second, most of them used only to set the
+  scene up. While a lot is being compiled, a block now needs up to 1000 runs (`BUSY_TIER_UP`,
+  `BUSY_FACTOR`). Time lost 0.28 - 0.39 s instead of 0.95 - 1.7, sound gaps 4 - 6 instead of 15 - 21,
+  longest freeze 275 - 300 ms. The race is 0.5% slower a minute later (198.4% against 199.4%, six runs each,
+  behind in every round), 1.5% in the first 45 s. Setting a postponed block straight to 1000 instead of
+  doubling is the same.
+
+  No gain there: three helper workers for the first calls instead of one; asking V8 to optimize every
+  new function at once (0.5 s worse); waiting 150 ms for a batch. Once the race runs there is no
+  freeze: those of 100 - 200 ms seen after loading a state come from everything being new at once.
+
+  Found on the way: a new helper worker reported its modules as called while the one it replaced
+  still had older ones to do, so the CPU thread compiled those itself (66 ms once). Each module has
+  its own slot now.
+
 Still there:
 
-- **0.3 - 0.46 s now and then**, about one in ten cold starts of 48 s. The video thread waits for the
+- **0.3 - 0.5 s now and then**, in about half of the runs into a race (section 15 has more). The video thread waits for the
   link result of a program the browser had reported as done (`[shader]` lines, also in the report). The same
   length without any shader is in section 15, so probably the GPU process stops for that long and
   whatever asks it something next waits. Not shown yet.

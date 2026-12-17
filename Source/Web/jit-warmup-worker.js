@@ -37,8 +37,7 @@ function step() {
   else if (retired) close();
 }
 
-// The newest module called so far, never an older one: a retired worker finishing its queue and
-// its replacement store at the same time.
+// Each module has a slot, which a much newer module takes over: never store an older number.
 function storeCalled(memory, called, number) {
   const heap = new Uint32Array(memory.buffer);
   for (;;) {

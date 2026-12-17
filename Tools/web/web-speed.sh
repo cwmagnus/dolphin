@@ -2,7 +2,7 @@
 # Race speed A/B on the test machine's page 1 (see testlib.sh), the one place speed is measured:
 # pages 2 and 3 are closed first, the variants run alternately, and each run starts a fresh Chrome.
 #
-#   Tools/web/web-speed.sh [--quick] [--pairs N] [--threading dual|single] [--game FILE --state NAME] VARIANT...
+#   Tools/web/web-speed.sh [--quick] [--pairs N] [--warm S] [--threading dual|single] [--game FILE --state NAME] VARIANT...
 #     VARIANT = BUILD[:QUERY]: BUILD is a folder deployed with web-deploy.sh --as BUILD, QUERY
 #     extra page query. A BUILD that is no such folder is only a label: the run uses the build that
 #     page 1 has (so then use only labels). E.g.  base  new  new:'&env=DOLPHIN_JITWASM_NO_RAS=1'
@@ -13,12 +13,15 @@
 # runs; the first run after a restart of the machine's Chrome is often low.
 # --quick: one run each, measured from 8 s to 20 s (about 40 s a variant). Enough to see a change
 # of 3% or more while iterating; confirm with the full run before trusting a smaller one.
+# --warm S: start measuring S seconds after the load (default 15), to leave out what is still
+# being compiled then.
 . "$(dirname "$0")/testlib.sh"
 pairs=3 threading=dual variants=() state=mkw_race warm=15 window=30 game=mkwii-usa.rvz
 while [ $# -gt 0 ]; do
   case $1 in
     --pairs) pairs=$2; shift ;;
     --quick) pairs=1 warm=8 window=12 ;;
+    --warm) warm=$2; shift ;;
     --threading) threading=$2; shift ;;
     --state) state=$2; shift ;;
     --game) game=$2; shift ;;
