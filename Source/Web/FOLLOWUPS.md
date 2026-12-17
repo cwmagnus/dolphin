@@ -104,7 +104,7 @@ being filled (every boot has them). Needs a GPU-side tool (PIX or GPUView) on th
   normal speed: 48000 frames a second played and none missing over 30 s in Mario Kart Wii, Wii
   Sports and The Simpsons Game (the remote `audio` command reports this). Nobody has listened to
   it yet. Uncapped, the race is 1.6% slower with sound (176.9% against 179.8%, two pairs;
-  `?sound=0` starts without it). About 40 ms are buffered, plus the browser's own output delay
+  `?sound=0` starts without it). About 40 ms are buffered (more since section 21), plus the browser's own output delay
   (48 ms there). Not done: Dolphin's volume and mute settings, audio stretching, and what happens
   when the tab is hidden (the worklet keeps playing; the game may not keep up).
 - DONE (2026-12-14): the mouse over the canvas is the pointer, left/right/middle button are
@@ -798,3 +798,29 @@ Still there:
 
 Tried without gain: inline caches for exits that jump through a tail shared by a block's exits
 (section 19's last paragraph).
+
+## 21. Sound that breaks up (2026-12-17)
+
+Sound has two buffers in a row: the mixer's queue (Mixer::MixerFifo), and the ring the page's worklet
+plays from. Only the ring's dropouts were counted, and there were none. The breaks are in the
+mixer: as on the desktop it kept 40 - 80 ms, repeated the last 40 ms when a stall was longer, and
+dropped sound when the game caught up after it. In a cold start of Mario Kart Wii (48 s) that was 7 - 9 gaps
+and 5 - 7 skips, with stalls that hardly show in the picture. Races, Wii Sports and The Simpsons Game
+had none once they were running, with either mixer.
+
+Now, for the game's own sound (`Mixer::MixerFifo::SteadyRate`; `DOLPHIN_WEB_OLD_MIXER` turns it off):
+
+- 120 ms are kept. If a stall empties a full queue, 30 ms more, up to 200, and 30 less after every
+  30 s without a gap. A game that is too slow for longer doesn't raise it.
+- The queue gets back to that by playing up to 1% faster or slower, not by skipping or repeating. If
+  it stays under half, because the game runs too slowly, the sound plays slower with it.
+- The worklet wakes the mixing thread (Atomics.notify) instead of a 4 ms sleep, which Windows makes
+  15.6, so the ring keeps 24 ms instead of 40, more only if that was too little.
+
+The slowdown report has the gaps and skips, the longest wait for new sound, and the queue's length and
+target, and lists seconds with a break as slow ones.
+
+Left: the first seconds after a state is loaded (about 30 gaps in a race: the game really is too slow
+while its code is compiled), and stalls over 100 ms, of which Dolphin only catches up 100
+(`MaxFallback`). The sound is about 65 ms later than before. If that is felt, less could be kept while
+nothing is being loaded.

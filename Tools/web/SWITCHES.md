@@ -86,6 +86,7 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `NO_DIRECT` | Present frames by readback instead of drawing into the canvas |
 | `DBAT_CLEAR` | Drop all compiled code whenever a game changes its data mapping (a freeze in Mario Kart Wii ten seconds in) |
 | `COARSE_SLEEP` | Ordinary sleeps for frame timing: late frames where the browser rounds them up to 15.6 ms (Chrome on Windows) |
+| `OLD_MIXER` | Dolphin's own sound buffer: short, and it repeats or skips sound when the game stalls |
 | `SYNC_READBACK` | Read each frame back at once (readback path) |
 | `READBACK_DEPTH=N` | Swaps before a frame is read back (readback path) |
 | `FULL_BACKBUFFER` | Backbuffer at the canvas's full size |

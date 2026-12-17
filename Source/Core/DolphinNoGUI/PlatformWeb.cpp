@@ -158,7 +158,7 @@ EMSCRIPTEN_KEEPALIVE int dolphin_web_perf(double* values, int count)
 {
   namespace Stats = Common::WebStats;
   const std::array<u64, 4> compiles = JitWasm::GetCompileCounts();
-  const std::array<double, 27> counters{
+  const std::array<double, 34> counters{
       static_cast<double>(Stats::emulated_us),      static_cast<double>(Stats::frames),
       static_cast<double>(Stats::longest_frame_us.exchange(0)),
       static_cast<double>(Stats::throttle_us),      static_cast<double>(Stats::video_wait_us),
@@ -173,7 +173,12 @@ EMSCRIPTEN_KEEPALIVE int dolphin_web_perf(double* values, int count)
       Core::System::GetInstance().IsDualCoreMode() ? 1.0 : 0.0,
       static_cast<double>(Stats::late_frames),      static_cast<double>(Stats::disc_wait_us),
       static_cast<double>(Stats::disc_read_us),     static_cast<double>(Stats::disc_bytes),
-      static_cast<double>(Stats::ios_us)};
+      static_cast<double>(Stats::ios_us),           static_cast<double>(Stats::sound_gaps),
+      static_cast<double>(Stats::sound_gap_us),     static_cast<double>(Stats::sound_skips),
+      static_cast<double>(Stats::sound_skip_us),
+      static_cast<double>(Stats::sound_longest_wait_us.exchange(0)),
+      static_cast<double>(Stats::sound_buffered_us),
+      static_cast<double>(Stats::sound_target_us)};
   const int written = std::min<int>(count, static_cast<int>(counters.size()));
   std::copy_n(counters.begin(), written, values);
   return written;

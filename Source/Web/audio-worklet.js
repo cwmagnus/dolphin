@@ -5,10 +5,12 @@
 class DolphinAudio extends AudioWorkletProcessor {
   constructor() {
     super();
+    this.silent = true;
+    this.lastLeft = this.lastRight = 0;
     this.port.onmessage = ({ data: { buffer, ring } }) => {
       this.buffer = buffer;
       this.ring = ring;
-      this.counters = new Uint32Array(buffer, ring, 5);
+      this.counters = new Int32Array(buffer, ring, 5);
     };
   }
 
@@ -25,15 +27,36 @@ class DolphinAudio extends AudioWorkletProcessor {
       this.samples = new Int16Array(this.buffer, this.ring + 20, frames * 2);
     }
     const read = Atomics.load(this.counters, 1);
-    // What isn't there yet stays silent.
     const count = Math.min((Atomics.load(this.counters, 0) - read) >>> 0, left.length);
     for (let i = 0; i < count; i++) {
       const at = ((read + i) & this.mask) * 2;
       left[i] = this.samples[at] / 32768;
       right[i] = this.samples[at + 1] / 32768;
     }
-    Atomics.store(this.counters, 1, (read + count) >>> 0);
-    if (count < left.length) Atomics.add(this.counters, 4, left.length - count);
+    // What isn't there yet is silent: the last sample fades out, and the sound fades in after it,
+    // so that neither end clicks.
+    if (this.silent && count > 0) {
+      for (let i = 0; i < count; i++) {
+        left[i] *= i / count;
+        right[i] *= i / count;
+      }
+      this.silent = false;
+    }
+    if (count > 0) {
+      this.lastLeft = left[count - 1];
+      this.lastRight = right[count - 1];
+    }
+    if (count < left.length) {
+      for (let i = count; i < left.length; i++) {
+        left[i] = this.lastLeft *= 0.95;
+        right[i] = this.lastRight *= 0.95;
+      }
+      this.silent = true;
+      Atomics.add(this.counters, 4, left.length - count);
+    }
+    Atomics.store(this.counters, 1, read + count);
+    // The thread that mixes waits for this, also when there was nothing to play.
+    Atomics.notify(this.counters, 1);
     return true;
   }
 }

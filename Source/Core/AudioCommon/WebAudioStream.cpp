@@ -7,10 +7,10 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstring>
 
 #include <emscripten.h>
+#include <emscripten/threading.h>
 
 #include "Common/CommonTypes.h"
 #include "Common/Thread.h"
@@ -19,9 +19,13 @@ namespace
 {
 // Frames the ring holds; a power of two, so positions can run on and wrap with a mask.
 constexpr u32 RING_FRAMES = 8192;
-// Frames kept ready for the worklet: 40 ms at 48 kHz. The thread below wakes every few
-// milliseconds, but a busy machine can hold it up for longer.
-constexpr u32 TARGET_FRAMES = 1920;
+// Frames kept ready for the worklet: 24 ms at 48 kHz, and 8 ms more each time that was too little,
+// up to 64. The worklet wakes the thread below whenever it has played some, but a busy machine can
+// hold it up, and some sound devices ask for a lot at once. Pauses of the game are the mixer's
+// to cover (Mixer::MixerFifo::SteadyRate).
+constexpr u32 MIN_TARGET_FRAMES = 1152;
+constexpr u32 MORE_FRAMES = 384;
+constexpr u32 MAX_TARGET_FRAMES = 3072;
 
 // Read by audio-worklet.js: keep the layout in step with it.
 struct Ring
@@ -71,20 +75,35 @@ bool WebAudioStream::SetRunning(bool running)
 void WebAudioStream::Run()
 {
   Common::SetCurrentThreadName("Web audio");
-  std::array<s16, TARGET_FRAMES * 2> mixed;
+  std::array<s16, MAX_TARGET_FRAMES * 2> mixed;
+  u32 target = MIN_TARGET_FRAMES;
+  u32 seen = s_ring.read.load(std::memory_order_acquire);
+  u32 missed = s_ring.missed.load(std::memory_order_relaxed);
   while (!m_stop.load())
   {
-    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    // Until the worklet has played some more. Not a sleep: browsers on Windows round those up to
+    // 15.6 ms. The time limit is for noticing m_stop.
+    emscripten_futex_wait(&s_ring.read, seen, 50.0);
+    seen = s_ring.read.load(std::memory_order_acquire);
     if (!m_running.load())
+    {
+      // Silence while the game is paused.
+      missed = s_ring.missed.load(std::memory_order_relaxed);
       continue;
+    }
 
     const u32 write = s_ring.write.load(std::memory_order_relaxed);
-    const u32 filled = write - s_ring.read.load(std::memory_order_acquire);
+    const u32 filled = write - seen;
+    // Nothing was ready yet the first times, which says nothing about the target.
+    const u32 now_missed = s_ring.missed.load(std::memory_order_relaxed);
+    if (now_missed != missed && write != 0)
+      target = std::min(target + MORE_FRAMES, MAX_TARGET_FRAMES);
+    missed = now_missed;
     // Nothing is mixed while nothing is played (no page, or sound not yet allowed there).
-    if (filled >= TARGET_FRAMES)
+    if (filled >= target)
       continue;
 
-    const u32 count = TARGET_FRAMES - filled;
+    const u32 count = target - filled;
     m_mixer->Mix(mixed.data(), count);
     const u32 start = write & (RING_FRAMES - 1);
     const u32 first = std::min(count, RING_FRAMES - start);

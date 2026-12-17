@@ -18,6 +18,32 @@
 #include "Core/Core.h"
 #include "Core/System.h"
 
+#ifdef __EMSCRIPTEN__
+#include <cstdlib>
+
+#include <emscripten/emscripten.h>
+
+#include "Common/WebStats.h"
+
+namespace WebStats = Common::WebStats;
+
+// $DOLPHIN_WEB_OLD_MIXER: as on other systems, for comparisons.
+static bool UseSteadyMixer()
+{
+  static const bool enabled = std::getenv("DOLPHIN_WEB_OLD_MIXER") == nullptr;
+  return enabled;
+}
+
+// Sound kept ready, in milliseconds: a pause of the game of up to this isn't heard. When it runs
+// out anyway, more is kept from then on, and after a while without, less again.
+static constexpr double STEADY_MIN_MS = 120;
+static constexpr double STEADY_MAX_MS = 200;
+static constexpr double STEADY_STEP_MS = 30;
+static constexpr int STEADY_LESS_AFTER_SECONDS = 30;
+// Beyond the target by this much, the sound jumps ahead instead of slowly catching up.
+static constexpr double STEADY_EXCESS_MS = 150;
+#endif
+
 static u32 DPL2QualityToFrameBlockSize(AudioCommon::DPL2Quality quality)
 {
   switch (quality)
@@ -40,6 +66,9 @@ Mixer::Mixer(u32 BackendSampleRate)
 {
   m_config_changed_callback_id = Config::AddConfigChangedCallback([this] { RefreshConfig(); });
   RefreshConfig();
+#ifdef __EMSCRIPTEN__
+  m_dma_mixer.SetSteady();
+#endif
 
   INFO_LOG_FMT(AUDIO_INTERFACE, "Mixer is initialized");
 }
@@ -60,6 +89,52 @@ void Mixer::DoState(PointerWrap& p)
     mixer.DoState(p);
 }
 
+#ifdef __EMSCRIPTEN__
+u32 Mixer::MixerFifo::GranuleTimeUs(std::size_t granules) const
+{
+  const double rate = double(m_input_sample_rate_dividend) / m_input_sample_rate_divisor;
+  return static_cast<u32>(granules * GRANULE_OVERLAP * 1e6 / rate);
+}
+
+// The rate to play at so that the queue stays at its target. In a browser the game stops for a
+// moment now and then, to compile its code or a shader, and the sound goes on from the queue
+// meanwhile. The game then catches up, and the queue fills again. What is left of the difference
+// is made up by playing up to 1% faster or slower, which isn't heard, rather than by skipping or
+// repeating sound. Only if the game is too slow for longer does it play much slower.
+double Mixer::MixerFifo::SteadyRate(double in_sample_rate, std::size_t num_samples)
+{
+  const double granules_per_ms = in_sample_rate / 1000.0 / GRANULE_OVERLAP;
+  const double out_rate = m_mixer->m_output_sample_rate;
+  if (m_target == 0)
+    m_target = STEADY_MIN_MS * granules_per_ms;
+
+  m_samples_since_gap += num_samples;
+  if (m_samples_since_gap > STEADY_LESS_AFTER_SECONDS * out_rate)
+  {
+    m_samples_since_gap = 0;
+    m_target -= STEADY_STEP_MS * granules_per_ms;
+  }
+  m_target = std::clamp(m_target, STEADY_MIN_MS * granules_per_ms, STEADY_MAX_MS * granules_per_ms);
+
+  const std::size_t length = (m_queue_head.load(std::memory_order_acquire) -
+                              m_queue_tail.load(std::memory_order_relaxed)) &
+                             GRANULE_QUEUE_MASK;
+  if (m_average < 0)
+    m_average = length;
+  // Over about a second: a pause that the queue covers must not bend the pitch.
+  m_average += (length - m_average) * std::min(1.0, num_samples / out_rate);
+  WebStats::sound_buffered_us.store(GranuleTimeUs(length), std::memory_order_relaxed);
+  WebStats::sound_target_us.store(GranuleTimeUs(std::lround(m_target)), std::memory_order_relaxed);
+
+  const double level = m_average / m_target;
+  m_was_full |= level > 0.8;
+  double rate = 1.0 + std::clamp((level - 1.0) * 0.05, -0.01, 0.01);
+  if (level < 0.5)
+    rate -= (0.5 - level) * 0.4;
+  return in_sample_rate * rate;
+}
+#endif
+
 // Executed from sound stream thread
 void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
 {
@@ -74,6 +149,13 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
   const double emulation_speed = m_mixer->m_config_emulation_speed;
   if (!m_mixer->m_config_audio_preserve_pitch && 0 < emulation_speed && emulation_speed != 1.0)
     in_sample_rate *= emulation_speed;
+
+#ifdef __EMSCRIPTEN__
+  const double nominal_sample_rate = in_sample_rate;
+  const bool steady = m_steady && UseSteadyMixer();
+  if (steady)
+    in_sample_rate = SteadyRate(in_sample_rate, num_samples);
+#endif
 
   const double base = static_cast<double>(1 << GRANULE_FRAC_BITS);
   const u32 index_jump = std::lround(base * in_sample_rate / out_sample_rate);
@@ -90,9 +172,17 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
   const std::size_t buffer_size_samples = std::llround(buffer_size_ms * in_sample_rate / 1000.0);
 
   // Limit the possible queue sizes to any number between 4 and 64.
-  const std::size_t buffer_size_granules =
+  std::size_t buffer_size_granules =
       std::clamp((buffer_size_samples) / (GRANULE_SIZE >> 1), static_cast<std::size_t>(4),
                  static_cast<std::size_t>(MAX_GRANULE_QUEUE_SIZE));
+#ifdef __EMSCRIPTEN__
+  if (steady)
+  {
+    buffer_size_granules = std::min<std::size_t>(
+        std::lround(m_target + STEADY_EXCESS_MS * nominal_sample_rate / 1000.0 / GRANULE_OVERLAP),
+        MAX_GRANULE_QUEUE_SIZE - 8);
+  }
+#endif
 
   bool fade_audio = m_queue_fading.load(std::memory_order_relaxed);
 
@@ -583,6 +673,26 @@ void Mixer::MixerFifo::Enqueue()
   for (std::size_t i = 0; i < GRANULE_SIZE; ++i)
     m_queue[head][i] = m_next_buffer[(i + start_index) & GRANULE_MASK] * GRANULE_WINDOW[i];
 
+#ifdef __EMSCRIPTEN__
+  if (m_steady)
+  {
+    const double now = emscripten_get_now();
+    if (m_last_enqueue != 0 && now - m_last_enqueue < 1000)
+    {
+      const u32 wait_us = static_cast<u32>((now - m_last_enqueue) * 1000);
+      if (wait_us > WebStats::sound_longest_wait_us.load(std::memory_order_relaxed))
+        WebStats::sound_longest_wait_us.store(wait_us, std::memory_order_relaxed);
+    }
+    m_last_enqueue = now;
+    const double gap_start = m_gap_start.exchange(0);
+    // Longer ones are the game being silent or paused.
+    if (gap_start != 0 && now - gap_start < 3000)
+    {
+      WebStats::sound_gaps++;
+      WebStats::sound_gap_us += static_cast<u64>((now - gap_start) * 1000);
+    }
+  }
+#endif
   m_queue_head.store(next_head, std::memory_order_release);
   m_queue_fading.store(false, std::memory_order_relaxed);
   m_queue_looping.store(false, std::memory_order_relaxed);
@@ -598,7 +708,19 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
   if (granule_queue_size < ((head - tail) & GRANULE_QUEUE_MASK))
   {
     // Jump the playhead to half the queue size behind the head.
-    const std::size_t gap = (granule_queue_size >> 1) + 1;
+    std::size_t gap = (granule_queue_size >> 1) + 1;
+#ifdef __EMSCRIPTEN__
+    if (m_steady && UseSteadyMixer())
+    {
+      gap = std::lround(m_target) + 1;
+      m_average = m_target;
+    }
+    if (m_steady)
+    {
+      WebStats::sound_skips++;
+      WebStats::sound_skip_us += GranuleTimeUs(((head - tail) & GRANULE_QUEUE_MASK) - gap);
+    }
+#endif
     tail = (head - gap) & GRANULE_QUEUE_MASK;
   }
 
@@ -610,9 +732,26 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
     const bool is_running = Core::GetState(Core::System::GetInstance()) == Core::State::Running;
     if (m_mixer->m_config_fill_audio_gaps && is_running)
     {
+#ifdef __EMSCRIPTEN__
+      if (m_steady && !m_queue_looping.load(std::memory_order_relaxed))
+      {
+        m_gap_start.store(emscripten_get_now());
+        m_samples_since_gap = 0;
+        // Only if it was full before: a game that is too slow for longer, or only starting, empties
+        // any queue, and a longer one would just delay the sound.
+        if (m_was_full)
+          m_target += STEADY_STEP_MS * 1000 / std::max(1u, GranuleTimeUs(1));
+        m_was_full = false;
+      }
+#endif
       // Jump the playhead to half the queue size behind the head.
       // This provides smoother audio playback than suddenly stopping.
-      const std::size_t gap = std::max<std::size_t>(2, granule_queue_size >> 1) - 1;
+      std::size_t gap = std::max<std::size_t>(2, granule_queue_size >> 1) - 1;
+#ifdef __EMSCRIPTEN__
+      // Repeats 40 ms, not half of the much longer queue.
+      if (m_steady && UseSteadyMixer())
+        gap = std::max<std::size_t>(2, 40000 / std::max(1u, GranuleTimeUs(1)));
+#endif
       next_tail = (head - gap) & GRANULE_QUEUE_MASK;
 
       bool looping = m_queue_looping.load(std::memory_order_relaxed);

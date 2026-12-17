@@ -114,6 +114,11 @@ private:
     }
     void DoState(PointerWrap& p);
 
+#ifdef __EMSCRIPTEN__
+    // For the game's own sound, which comes all the time (see SteadyRate).
+    void SetSteady() { m_steady = true; }
+#endif
+
     DOLPHIN_FORCE_INLINE void PushSample(s16 left, s16 right)
     {
       m_next_buffer[m_next_buffer_index] = {left, right};
@@ -159,6 +164,23 @@ private:
 
     void Enqueue();
     bool Dequeue(Granule* granule);
+
+#ifdef __EMSCRIPTEN__
+    double SteadyRate(double in_sample_rate, std::size_t num_samples);
+    u32 GranuleTimeUs(std::size_t granules) const;
+
+    bool m_steady = false;
+    // Of the mixing thread. Granules to keep in the queue, how many there were lately, and the
+    // samples it mixed since the queue last ran out.
+    double m_target = 0;
+    double m_average = -1;
+    bool m_was_full = false;
+    u64 m_samples_since_gap = 0;
+    // When the queue ran out, 0 while there is sound. Set by the mixing thread, and cleared by the
+    // emulation thread, whose time of the last new granule the second is. Milliseconds.
+    std::atomic<double> m_gap_start{0};
+    double m_last_enqueue = 0;
+#endif
 
     // Volume ranges from 0-256
     std::atomic<s32> m_LVolume{256};

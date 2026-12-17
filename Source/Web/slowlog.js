@@ -11,9 +11,10 @@ const slowLog = (() => {
   // The order of dolphin_web_perf (Source/Core/DolphinNoGUI/PlatformWeb.cpp). Times in microseconds.
   const COUNTERS = ['emulated', 'frames', 'longest', 'throttle', 'videoWait', 'videoBusy', 'swap',
     'jit', 'jitBlocks', 'jitInstall', 'jitModules', 'shader', 'shaders', 'readback', 'readbacks',
-    'texture', 'draws', 'prims', 'jitClears', 'jitBytes', 'jitFunctions', 'dualCore', 'late', 'discWait', 'discRead', 'discBytes', 'ios'];
+    'texture', 'draws', 'prims', 'jitClears', 'jitBytes', 'jitFunctions', 'dualCore', 'late', 'discWait', 'discRead', 'discBytes', 'ios',
+    'soundGaps', 'soundGap', 'soundSkips', 'soundSkip', 'soundWait', 'soundBuffered', 'soundTarget'];
   // Not counted up since the start, but as they are now.
-  const LEVELS = new Set(['longest', 'jitBytes', 'jitFunctions', 'dualCore']);
+  const LEVELS = new Set(['longest', 'jitBytes', 'jitFunctions', 'dualCore', 'soundWait', 'soundBuffered', 'soundTarget']);
   const MAX_SAMPLES = 600, MAX_PERIODS = 100, MAX_ROWS = 60;
   const STARTING_SECONDS = 10;
   const STORED = 'dolphin.slowReport';
@@ -21,7 +22,7 @@ const slowLog = (() => {
   const $ = (id) => document.getElementById(id);
   let samples = [], periods = [], marks = [], open = null, good = 0;
   let last = null, bootedAt = 0, values = 0, stalls = [], gpuName = null;
-  let buildDate = '', totals = { real: 0, emulated: 0 }, notes = [], saving = false, steps = [];
+  let buildDate = '', totals = { real: 0, emulated: 0, gaps: 0, skips: 0 }, notes = [], saving = false, steps = [];
 
   const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
   const sum = (list, key) => list.reduce((total, s) => total + s[key], 0);
@@ -53,7 +54,7 @@ const slowLog = (() => {
 
   function started() {
     samples = []; periods = []; marks = []; open = null; good = 0; stalls = []; notes = []; steps = [{ name: 'start', at: Date.now() }];
-    totals = { real: 0, emulated: 0 };
+    totals = { real: 0, emulated: 0, gaps: 0, skips: 0 };
     last = null;
     bootedAt = performance.now();
     update();
@@ -80,11 +81,17 @@ const slowLog = (() => {
     // What to expect: the game's own speed, or without the limit what it ran at lately too.
     const lately = samples.slice(-60).filter((o) => !o.slow && o.limited === s.limited).map((o) => o.speed);
     s.usual = !s.limited && lately.length >= 10 ? median(lately) : 1;
-    s.slow = s.speed < (s.limited ? 0.95 : Math.max(1, 0.75 * s.usual)) || s.stalls.length > 0;
+    // The sound breaking up counts too, unless it's only from running faster than normal.
+    s.broken = s.limited && s.soundGaps + s.soundSkips > 0;
+    s.slow = s.speed < (s.limited ? 0.95 : Math.max(1, 0.75 * s.usual)) || s.stalls.length > 0 || s.broken;
     samples.push(s);
     if (samples.length > MAX_SAMPLES) samples.shift();
     totals.real += real;
     totals.emulated += s.emulated / 1e6;
+    if (s.limited) {
+      totals.gaps += s.soundGaps;
+      totals.skips += s.soundSkips;
+    }
 
     if (s.slow) {
       open ??= { id: (periods.at(-1)?.id ?? 0) + 1, samples: [], before: samples.slice(-6, -1) };
@@ -166,6 +173,10 @@ const slowLog = (() => {
       else if (r.game > 0.8) found.push("running the game's code (the processor was the limit)");
       else found.push('not clear');
     }
+    if (list.some((s) => s.broken)) {
+      found.push(`the sound broke up (${sum(list, 'soundGaps')} gaps, ${sum(list, 'soundSkips')} skips; ` +
+        `the game stopped for up to ${Math.round(Math.max(...list.map((s) => s.soundWait)) / 1000)} ms)`);
+    }
     return found.join('; ');
   }
 
@@ -193,6 +204,10 @@ const slowLog = (() => {
     ['prims/f', (s) => Math.round(s.prims / Math.max(1, s.frames))],
     ['jitMiB', (s) => Math.round(s.jitBytes / 1048576)],
     ['silence_ms', (s) => Math.round(s.silence / 48)],
+    ['soundGaps', (s) => s.soundGaps], ['gap_ms', (s) => Math.round(s.soundGap / 1000)],
+    ['soundSkips', (s) => s.soundSkips], ['skip_ms', (s) => Math.round(s.soundSkip / 1000)],
+    ['soundWait_ms', (s) => Math.round(s.soundWait / 1000)],
+    ['buffered_ms', (s) => Math.round(s.soundBuffered / 1000)], ['target_ms', (s) => Math.round(s.soundTarget / 1000)],
     ['probe_ms', (s) => s.probe.toFixed(1)],
   ];
   function table(list) {
@@ -225,7 +240,8 @@ const slowLog = (() => {
       `settings: ${ui.backend.value}, threads ${ui.threading.value || 'game default'}, speed ${limit}, ` +
         `new shaders ${ui.shaders.value || 'pause'}, picture ${ui.screen.clientWidth}x${ui.screen.clientHeight} at ${devicePixelRatio}`,
       `played: ${clock(totals.real)}, average speed ${percent(totals.emulated / Math.max(totals.real, 1e-3))}; ` +
-        `${periods.length} slow stretches, ${periods.reduce((t, p) => t + sum(p.samples, 'real'), 0).toFixed(0)} s in all; usual probe ${usualProbe().toFixed(1)} ms`];
+        `${periods.length} slow stretches, ${periods.reduce((t, p) => t + sum(p.samples, 'real'), 0).toFixed(0)} s in all; usual probe ${usualProbe().toFixed(1)} ms`,
+      `sound: ${totals.gaps} gaps and ${totals.skips} skips at normal speed`];
     if (steps.length > 1) {
       lines.push(`start-up, ${steps.at(-1).at - steps[0].at} ms: ` +
         steps.slice(1).map((step, i) => `${step.name} ${step.at - steps[i].at}`).join(', '));

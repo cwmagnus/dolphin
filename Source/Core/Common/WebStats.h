@@ -61,6 +61,16 @@ inline std::atomic<u32> longest_frame_us{0};
 // Frames that came more than 25 ms after the one before: at 60 frames a second, one and a half late.
 inline std::atomic<u32> late_frames{0};
 inline std::atomic<u64> draw_calls{0};
+// What the player hears of stalls (Mixer::MixerFifo): times the game's sound ran out and how long
+// old sound was repeated or faded for it, times some was skipped and how much, the longest wait
+// for new sound since the page last asked, and how much is buffered now and should be.
+inline std::atomic<u32> sound_gaps{0};
+inline std::atomic<u64> sound_gap_us{0};
+inline std::atomic<u32> sound_skips{0};
+inline std::atomic<u64> sound_skip_us{0};
+inline std::atomic<u32> sound_longest_wait_us{0};
+inline std::atomic<u32> sound_buffered_us{0};
+inline std::atomic<u32> sound_target_us{0};
 inline std::atomic<u64> primitives{0};
 
 // Says that a step of starting a game is done, for the start-up times in the page's slowdown report
