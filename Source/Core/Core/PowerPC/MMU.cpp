@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -2052,6 +2053,12 @@ void MMU::UpdateFakeMMUBat(BatTable& bat_table, u32 start_addr)
 
 void MMU::DBATUpdated()
 {
+#ifdef __EMSCRIPTEN__
+  // The only entry that code made by JitWasm takes as given: whether the gather pipe is at its
+  // usual address (IsOptimizableGatherPipeWrite). It reads the others as it runs.
+  constexpr u32 GATHER_PIPE_PAGE = 0xCC008000 >> BAT_INDEX_SHIFT;
+  const u32 old_gather_pipe_entry = m_dbat_table[GATHER_PIPE_PAGE];
+#endif
   m_dbat_table = {};
   UpdateBATs(m_dbat_table, SPR_DBAT0U);
   bool extended_bats = m_system.IsWii() && HID4(m_ppc_state).SBE;
@@ -2074,6 +2081,21 @@ void MMU::DBATUpdated()
   // or memchecks are shadowing which page table mappings.
   if (!m_page_table.empty())
     ReloadPageTable();
+#endif
+
+#ifdef __EMSCRIPTEN__
+  // Games set up the locked cache (a DBAT for 0xE0000000) when a lot of their code has been
+  // compiled, Mario Kart Wii ten seconds in: making all of it again froze them for a moment.
+  // Memory breakpoints change how accesses are compiled, though (these updates are how they take
+  // effect). $DOLPHIN_WEB_DBAT_CLEAR clears the cache every time, for comparison.
+  static const bool always_clear = std::getenv("DOLPHIN_WEB_DBAT_CLEAR") != nullptr;
+  const bool had_memchecks = m_compiled_with_memchecks;
+  m_compiled_with_memchecks = m_power_pc.GetMemChecks().HasAny();
+  if (!always_clear && !had_memchecks && !m_compiled_with_memchecks &&
+      m_dbat_table[GATHER_PIPE_PAGE] == old_gather_pipe_entry)
+  {
+    return;
+  }
 #endif
 
   // IsOptimizable*Address and dcbz depends on the BAT mapping, so we need a flush here.

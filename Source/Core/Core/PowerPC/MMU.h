@@ -371,6 +371,10 @@ private:
 
   BatTable m_ibat_table;
   BatTable m_dbat_table;
+#ifdef __EMSCRIPTEN__
+  // Whether there were memory breakpoints at the last DBATUpdated.
+  bool m_compiled_with_memchecks = false;
+#endif
 };
 
 void ClearDCacheLineFromJit(MMU& mmu, u32 address);
