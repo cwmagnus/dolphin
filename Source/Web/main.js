@@ -378,17 +378,24 @@ ui.speedLimit.addEventListener('change', () => {
 
 // "New shaders": what happens when a game draws with a shader it hasn't used before. The shader
 // cache is saved, so each shader is new once.
-// - "" pauses for the compile (Dolphin's synchronous mode, the default): 0.1 to 0.4 s each time.
+// - "" pauses for the compile (Dolphin's synchronous mode): 0.1 to 0.4 s each time.
 // - "uber" draws with a general shader until the exact one is compiled in the browser's GPU process
-//   (asynchronous ubershaders): no pauses, but the general shaders are compiled when a game
-//   starts (10 s longer on a mini PC with integrated graphics) and Mario Kart Wii's race ran 4%
-//   slower there.
+//   (asynchronous ubershaders), and pauses only while that general shader isn't ready either. They
+//   compile in the background after a game starts. The default where the browser can do that.
 // - "skip" skips the draw until then (asynchronous, skip drawing): a game that draws something
 //   once into a texture then keeps it empty (Mario Kart Wii's kart pictures).
 const SHADERS_KEY = 'dolphin.shaders';
 const SHADER_MODES = { uber: 2, skip: 3 };  // ShaderCompilationMode
+// Without this extension the game would wait for each general shader, for seconds.
+function compilesInBackground() {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  const found = !!gl?.getExtension('KHR_parallel_shader_compile');
+  gl?.getExtension('WEBGL_lose_context')?.loseContext();
+  return found;
+}
 ui.shaders.value = localStorage.getItem(SHADERS_KEY) ??
-    (localStorage.getItem('dolphin.backgroundShaders2') === 'on' ? 'skip' : '');
+    (localStorage.getItem('dolphin.backgroundShaders2') === 'on' ? 'skip' :
+     compilesInBackground() ? 'uber' : '');
 ui.shaders.addEventListener('change', () => localStorage.setItem(SHADERS_KEY, ui.shaders.value));
 
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).

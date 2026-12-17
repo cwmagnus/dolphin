@@ -826,6 +826,9 @@ PipelineProgram* ProgramShaderCache::GetPipelineProgram(const GLVertexFormat* ve
     auto iter = s_pipeline_programs.find(key);
     if (iter != s_pipeline_programs.end())
     {
+      // Another batch may still be linking it, so this one isn't done before that either.
+      if (s_batching && iter->second->pending_finish)
+        s_batch_programs.push_back(iter->second.get());
       iter->second->reference_count++;
       return iter->second.get();
     }

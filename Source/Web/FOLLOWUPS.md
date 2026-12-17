@@ -22,11 +22,7 @@ Shaders the game hasn't used before compile in the browser's background now
 "Compile shaders in the background" setting turns on): without a shader cache, the shader time
 in a race's pauses went from 245 ms to 30 ms. Not measured on a quiet machine yet.
 
-Ubershaders work on WebGL now (ShaderCompilationMode=1 and 2 render the race correctly), but
-WebGL can't compile them in the background, so the ones a game needs compile at first use: a
-2.7 s pause after loading the race state with hybrid ubershaders (mode 2), and 166.5% against
-169.5% uncapped. The default stays "asynchronous (skip drawing)" (mode 3): with the pipeline
-cache saved, objects only go missing the first time their shader is seen.
+General shaders (ubershaders) compile in the background too and stand in meanwhile: section 16.
 
 ## 2. The pause when a save state is loaded
 
@@ -624,23 +620,40 @@ looks like on other machines is not known.
 
 ## 16. Pauses for new shaders
 
-A shader a game uses for the first time is compiled while the game waits (Dolphin's synchronous
-mode): 0.1 to 0.25 s each on the Dell, 0.2 to 0.45 s each in a user's log of a Mario Kart Wii
-race (first hits of items, new effects). The list of shaders is saved per game
-(`User/Cache/<ID>.uidcache`) and compiled when the game starts, so each one pauses once per
-browser profile; clearing the site's data starts over.
+A shader a game uses for the first time used to be compiled while the game waited (Dolphin's
+synchronous mode): 0.1 to 0.25 s each on the Dell, 0.2 to 0.45 s each in a user's log of a Mario
+Kart Wii race. The list of shaders is saved per game (`User/Cache/<ID>.uidcache`) and compiled when
+the game starts, so each one pauses once per browser profile; clearing the site's data starts over.
 
-The page's "New shaders" setting chooses what happens instead:
+Now a general shader (ubershader) stands in until the exact one is ready (2026-12-17), by default
+where the browser has KHR_parallel_shader_compile. The page's "New shaders" setting has the old
+pause and "skip drawing" too.
 
-- **General shader meanwhile** (asynchronous ubershaders). Measured on the Dell from an empty
-  list, 70 s of a race start: no pause with shader time, against five of 110 to 240 ms. Same
-  picture in the race and on the vehicle screen. Costs: the general shaders are compiled at
-  every start (about 10 s longer on the Dell until the browser had them cached, then no longer
-  measurable) and the race ran 160.4% against 166.9% (two pairs). Not the default for those two.
-- **Skip drawing meanwhile**: what the old checkbox did.
+- The general shaders compile in the background after the game starts, those the saved list needs
+  most first. Each keeps a core busy for 1 to 3 s in ANGLE's D3D compiler. Eight at a time froze the
+  start for longer than pausing did; two at a time (`SHADERS_AHEAD`) leave the game its cores.
+- While neither shader is ready, the game still waits for the exact one.
+- Logic ops that read the framebuffer always wait: only exact shaders can do them.
+- Early depth with an alpha test takes a second pass that writes the depth of the rejected fragments
+  (GetZComplocPasses). With a general shader that is the same program with the alpha test off in its
+  uniforms. Without it, a backdrop covered the room in Shadow_Issue_007_Everything_or_Nothing;
+  making these draws wait instead lost the gain in races.
 
-Ideas not tried: compile the general shaders after the game has started instead of before; ship
-a list of shaders per game with the page, so a first run compiles them at the start.
+Measured on the Dell with the browser's shader cache empty, three runs each, total of the freezes
+over 100 ms in Mario Kart Wii:
+
+| | Stand-ins | Pause |
+|---|---|---|
+| New player, first 70 s | 103, 243, 742 ms | 480, 592, 699 ms |
+| Saved list, first 70 s | 114, 122, 234 ms | 411, 470, 957 ms |
+| A race from a save state, no list, 60 s | 3.7, 4.6, 4.7 s | 5.9, 6.1, 6.5 s |
+
+About 2 s of each race run is the state being loaded, before any general shader is ready. The speed
+of the race is the same (171.6% against 168.5%, six runs each, within their spread). All 141 FIFO
+logs drawn with stand-ins only (`ONLY_STANDINS`) match those drawn with the exact shaders.
+
+Not tried: shipping a list of shaders per game with the page, so a first run compiles them at the
+start.
 
 ## 17. The JIT's cache filling up (2026-12-15)
 
@@ -763,7 +776,7 @@ Fixed, all seen in such reports and measured on the Dell:
 - **Freezes while a game starts.** All saved shaders went to the browser at once, a thousand for
   Mario Kart Wii, and its GPU process draws only after the shaders sent before. With the browser's own
   shader cache empty, 5.7 - 10.5 s of the first 18 were frozen. Now 8 are under way at a time
-  (`SHADERS_AHEAD`): 1.1 - 2 s.
+  (`SHADERS_AHEAD`; 2 since section 16): 1.1 - 2 s.
 - **Uneven frames at normal speed.** Chrome on Windows rounds waits up to the clock's tick of
   15.6 ms, except while something has Windows use a fine clock, which changes within a session.
   `SleepBetweenTicks` (Timer.cpp) learns from each wait which it is, and spins where a wait would be

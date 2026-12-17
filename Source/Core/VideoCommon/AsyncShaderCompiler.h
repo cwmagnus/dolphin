@@ -46,6 +46,15 @@ public:
   // ahead): without worker threads only a few items of it are started at a time.
   static constexpr u32 AHEAD_PRIORITY = 300;
 
+  // No draw has asked for work of at least this priority yet. It leaves room for what draws do ask
+  // for.
+  static constexpr u32 UNASKED_PRIORITY = 200;
+
+  // From which priority on work is started a few items at a time, at the end of a frame, instead of
+  // when it is queued. Lower than AHEAD_PRIORITY when the game doesn't wait for other work either,
+  // since something can stand in for it (ShaderCache::UsesStandIns).
+  void SetPacedPriority(u32 priority) { m_paced_priority = priority; }
+
   // Queues a new work item to the compiler threads. The lower the priority, the sooner
   // this work item will be compiled, relative to the other work items.
   void QueueWorkItem(WorkItemPtr item, u32 priority);
@@ -96,8 +105,9 @@ private:
   // work uses this.
   std::deque<std::pair<u64, WorkItemPtr>> m_deferred_work;
   void FinishDeferredWork(bool wait);
-  // Work for later (AHEAD_PRIORITY) whose compile hasn't been started, by priority.
+  // Paced work whose compile hasn't been started, by priority.
   std::multimap<u32, WorkItemPtr> m_waiting_work;
+  u32 m_paced_priority = AHEAD_PRIORITY;
   void StartWork(WorkItemPtr item);
   void StartWaitingWork(bool all);
 };

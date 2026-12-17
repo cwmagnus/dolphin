@@ -3,7 +3,10 @@
 
 #include "VideoCommon/ShaderCache.h"
 
+#include <algorithm>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -31,6 +34,8 @@ std::unique_ptr<VideoCommon::ShaderCache> g_shader_cache;
 
 namespace VideoCommon
 {
+static GXUberPipelineUid ApplyDriverBugs(const GXUberPipelineUid& in);
+
 ShaderCache::ShaderCache() : m_api_type{APIType::Nothing}
 {
 }
@@ -57,6 +62,8 @@ bool ShaderCache::Initialize()
 void ShaderCache::InitializeShaderCache()
 {
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderPrecompilerThreads());
+  m_async_shader_compiler->SetPacedPriority(UsesStandIns() ? 0 :
+                                                             AsyncShaderCompiler::AHEAD_PRIORITY);
 
   // Load shader and UID caches.
   if (g_ActiveConfig.bShaderCache && m_api_type != APIType::Nothing)
@@ -126,6 +133,12 @@ void ShaderCache::Shutdown()
   ClosePipelineUIDCache();
 }
 
+bool ShaderCache::UsesStandIns() const
+{
+  return g_ActiveConfig.iShaderCompilationMode == ShaderCompilationMode::AsynchronousUberShaders &&
+         g_gfx->SupportsDeferredShaderBatches();
+}
+
 const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
 {
   auto it = m_gx_pipeline_cache.find(uid);
@@ -150,8 +163,11 @@ std::optional<const AbstractPipeline*> ShaderCache::GetPipelineForUidAsync(const
     // .second is the pending flag, i.e. compiling in the background.
     if (!it->second.second)
       return it->second.first.get();
-    else
-      return {};
+
+    // One of the saved pipelines, which wait for each other: this one is needed now.
+    if (m_ahead_pipelines.erase(uid) != 0)
+      CompileSooner(uid);
+    return {};
   }
 
   AppendGXPipelineUID(uid);
@@ -170,6 +186,52 @@ const AbstractPipeline* ShaderCache::GetUberPipelineForUid(const GXUberPipelineU
   if (pipeline_config)
     pipeline = g_gfx->CreatePipeline(*pipeline_config);
   return InsertGXUberPipeline(uid, std::move(pipeline));
+}
+
+const AbstractPipeline* ShaderCache::GetUberPipelineIfReady(const GXUberPipelineUid& uid)
+{
+  // The program depends only on the two shaders, and the vertex shader only on the number of
+  // texgens, which the pixel shader depends on too. Once a program is linked, pipelines with
+  // another vertex format or blending cost nothing.
+  const UberShader::PixelShaderUid ps_uid = GetUberPixelShaderUid(uid);
+  if (m_ready_uber_shaders.contains(ps_uid))
+    return GetUberPipelineForUid(uid);
+
+  if (m_wanted_uber_shaders.insert(ps_uid).second)
+    CompileSooner(uid);
+  return nullptr;
+}
+
+void ShaderCache::CompileSooner(const GXPipelineUid& uid)
+{
+  // A pipeline waits for its shaders, which may be queued behind others as well.
+  const GXPipelineUid actual_uid = ApplyDriverBugs(uid);
+  const auto vs_it = m_vs_cache.shader_map.find(actual_uid.vs_uid);
+  if (vs_it != m_vs_cache.shader_map.end() && vs_it->second.pending)
+    QueueVertexShaderCompile(actual_uid.vs_uid, COMPILE_PRIORITY_ONDEMAND_PIPELINE);
+
+  PixelShaderUid ps_uid = actual_uid.ps_uid;
+  ClearUnusedPixelShaderUidBits(m_api_type, m_host_config, &ps_uid);
+  const auto ps_it = m_ps_cache.shader_map.find(ps_uid);
+  if (ps_it != m_ps_cache.shader_map.end() && ps_it->second.pending)
+    QueuePixelShaderCompile(ps_uid, COMPILE_PRIORITY_ONDEMAND_PIPELINE);
+
+  QueuePipelineCompile(uid, COMPILE_PRIORITY_ONDEMAND_PIPELINE);
+}
+
+void ShaderCache::CompileSooner(const GXUberPipelineUid& uid)
+{
+  const GXUberPipelineUid actual_uid = ApplyDriverBugs(uid);
+  const auto vs_it = m_uber_vs_cache.shader_map.find(actual_uid.vs_uid);
+  if (vs_it != m_uber_vs_cache.shader_map.end() && vs_it->second.pending)
+    QueueVertexUberShaderCompile(actual_uid.vs_uid, COMPILE_PRIORITY_WANTED_UBERSHADER);
+
+  const UberShader::PixelShaderUid ps_uid = GetUberPixelShaderUid(uid);
+  const auto ps_it = m_uber_ps_cache.shader_map.find(ps_uid);
+  if (ps_it != m_uber_ps_cache.shader_map.end() && ps_it->second.pending)
+    QueuePixelUberShaderCompile(ps_uid, COMPILE_PRIORITY_WANTED_UBERSHADER);
+
+  QueueUberPipelineCompile(uid, COMPILE_PRIORITY_WANTED_UBERSHADER);
 }
 
 void ShaderCache::WaitForAsyncCompiler()
@@ -403,6 +465,9 @@ void ShaderCache::ClearCaches()
   ClearPipelineCache(m_gx_uber_pipeline_cache, m_gx_uber_pipeline_disk_cache);
   ClearShaderCache(m_uber_vs_cache);
   ClearShaderCache(m_uber_ps_cache);
+  m_ahead_pipelines.clear();
+  m_ready_uber_shaders.clear();
+  m_wanted_uber_shaders.clear();
 
   m_screen_quad_vertex_shader.reset();
   m_texture_copy_vertex_shader.reset();
@@ -433,12 +498,52 @@ void ShaderCache::CompileMissingPipelines()
   for (auto& it : m_gx_pipeline_cache)
   {
     if (!it.second.first)
+    {
+      if (UsesStandIns())
+        m_ahead_pipelines.insert(it.first);
       QueuePipelineCompile(it.first, COMPILE_PRIORITY_SHADERCACHE_PIPELINE);
+    }
+  }
+  if (UsesStandIns())
+  {
+    CompileMissingStandIns();
+    return;
   }
   for (auto& it : m_gx_uber_pipeline_cache)
   {
     if (!it.second.first)
       QueueUberPipelineCompile(it.first, COMPILE_PRIORITY_UBERSHADER_PIPELINE);
+  }
+}
+
+void ShaderCache::CompileMissingStandIns()
+{
+  // Each takes as long as many exact shaders, and the game draws with few of them. So the ones
+  // this game is likely to need come first: those with the numbers of texgens that most of its
+  // saved pipelines have, and the variants that write depth last.
+  std::array<u32, 16> uses{};
+  for (const auto& it : m_gx_pipeline_cache)
+    uses[it.first.ps_uid.GetUidData()->genMode_numtexgens]++;
+
+  std::vector<const GXUberPipelineUid*> uids;
+  for (const auto& it : m_gx_uber_pipeline_cache)
+  {
+    if (!it.second.first)
+      uids.push_back(&it.first);
+  }
+  const auto order = [&](const GXUberPipelineUid* uid) {
+    const auto* const ps = uid->ps_uid.GetUidData();
+    // Without saved pipelines: 1, 0, 2, 3, ... texgens.
+    const u32 texgens = ps->num_texgens;
+    return std::make_tuple(static_cast<u32>(ps->per_pixel_depth), ~uses[texgens],
+                           texgens == 1 ? 0u : texgens + 1);
+  };
+  std::ranges::stable_sort(uids, {}, order);
+  u32 priority = COMPILE_PRIORITY_UBERSHADER_PIPELINE;
+  for (const GXUberPipelineUid* uid : uids)
+  {
+    QueueUberPipelineCompile(*uid, priority);
+    priority = std::min<u32>(priority + 1, COMPILE_PRIORITY_SHADERCACHE_PIPELINE - 1);
   }
 }
 
@@ -747,6 +852,13 @@ ShaderCache::GetGXPipelineConfig(const GXUberPipelineUid& config_in)
                              AbstractPipelineUsage::GXUber);
 }
 
+UberShader::PixelShaderUid ShaderCache::GetUberPixelShaderUid(const GXUberPipelineUid& uid) const
+{
+  UberShader::PixelShaderUid ps_uid = ApplyDriverBugs(uid).ps_uid;
+  UberShader::ClearUnusedPixelShaderUidBits(m_api_type, m_host_config, &ps_uid);
+  return ps_uid;
+}
+
 const AbstractPipeline* ShaderCache::InsertGXPipeline(const GXPipelineUid& config,
                                                       std::unique_ptr<AbstractPipeline> pipeline)
 {
@@ -921,7 +1033,8 @@ void ShaderCache::QueueVertexShaderCompile(const VertexShaderUid& uid, u32 prior
 
     bool Compile() override
     {
-      shader = shader_cache->CompileVertexShader(uid);
+      if (shader_cache->StartStage(shader_cache->m_vs_cache, uid))
+        shader = shader_cache->CompileVertexShader(uid);
       return true;
     }
 
@@ -950,7 +1063,8 @@ void ShaderCache::QueueVertexUberShaderCompile(const UberShader::VertexShaderUid
 
     bool Compile() override
     {
-      shader = shader_cache->CompileVertexUberShader(uid);
+      if (shader_cache->StartStage(shader_cache->m_uber_vs_cache, uid))
+        shader = shader_cache->CompileVertexUberShader(uid);
       return true;
     }
 
@@ -979,7 +1093,8 @@ void ShaderCache::QueuePixelShaderCompile(const PixelShaderUid& uid, u32 priorit
 
     bool Compile() override
     {
-      shader = shader_cache->CompilePixelShader(uid);
+      if (shader_cache->StartStage(shader_cache->m_ps_cache, uid))
+        shader = shader_cache->CompilePixelShader(uid);
       return true;
     }
 
@@ -1008,7 +1123,8 @@ void ShaderCache::QueuePixelUberShaderCompile(const UberShader::PixelShaderUid& 
 
     bool Compile() override
     {
-      shader = shader_cache->CompilePixelUberShader(uid);
+      if (shader_cache->StartStage(shader_cache->m_uber_ps_cache, uid))
+        shader = shader_cache->CompilePixelUberShader(uid);
       return true;
     }
 
@@ -1148,6 +1264,7 @@ void ShaderCache::QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 pri
       if (stages_ready)
       {
         shader_cache->InsertGXUberPipeline(uid, std::move(UberPipeline));
+        shader_cache->m_ready_uber_shaders.insert(shader_cache->GetUberPixelShaderUid(uid));
       }
       else
       {

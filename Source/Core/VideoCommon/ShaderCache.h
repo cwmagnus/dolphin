@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -70,6 +71,13 @@ public:
   // The optional will be empty if this pipeline is now background compiling.
   std::optional<const AbstractPipeline*> GetPipelineForUidAsync(const GXPipelineUid& uid);
 
+  // Asynchronous ubershaders on a backend that compiles in the background without threads (WebGL):
+  // an ubershader takes it seconds, so the game starts without them, and draws that need one which
+  // isn't ready wait for their exact shader instead.
+  bool UsesStandIns() const;
+  // Null if its program isn't ready. It is then compiled before everything else.
+  const AbstractPipeline* GetUberPipelineIfReady(const GXUberPipelineUid& uid);
+
   // Shared shaders
   const AbstractShader* GetScreenQuadVertexShader() const
   {
@@ -123,6 +131,10 @@ private:
   void LoadPipelineUIDCache();
   void ClosePipelineUIDCache();
   void CompileMissingPipelines();
+  void CompileMissingStandIns();
+  void CompileSooner(const GXPipelineUid& uid);
+  void CompileSooner(const GXUberPipelineUid& uid);
+  UberShader::PixelShaderUid GetUberPixelShaderUid(const GXUberPipelineUid& uid) const;
   void QueueUberShaderPipelines();
   bool CompileSharedPipelines();
 
@@ -187,8 +199,9 @@ private:
   // for as few frames as possible, otherwise we risk framerate drops.
   enum : u32
   {
+    COMPILE_PRIORITY_WANTED_UBERSHADER = 50,
     COMPILE_PRIORITY_ONDEMAND_PIPELINE = 100,
-    COMPILE_PRIORITY_UBERSHADER_PIPELINE = 200,
+    COMPILE_PRIORITY_UBERSHADER_PIPELINE = AsyncShaderCompiler::UNASKED_PRIORITY,
     COMPILE_PRIORITY_SHADERCACHE_PIPELINE = AsyncShaderCompiler::AHEAD_PRIORITY
   };
 
@@ -214,6 +227,7 @@ private:
     {
       std::unique_ptr<AbstractShader> shader;
       bool pending = false;
+      bool started = false;
     };
     std::map<Uid, Shader> shader_map;
     Common::LinearDiskCache<Uid, u8> disk_cache;
@@ -224,10 +238,25 @@ private:
   ShaderModuleCache<UberShader::VertexShaderUid> m_uber_vs_cache;
   ShaderModuleCache<UberShader::PixelShaderUid> m_uber_ps_cache;
 
+  // Whether a work item has to compile this shader. CompileSooner queues some a second time.
+  template <typename Uid>
+  bool StartStage(ShaderModuleCache<Uid>& cache, const Uid& uid)
+  {
+    if (!UsesStandIns())
+      return true;
+    auto& entry = cache.shader_map[uid];
+    return !entry.shader && !std::exchange(entry.started, true);
+  }
+
   // GX Pipeline Caches - .first - pipeline, .second - pending
   std::map<GXPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>> m_gx_pipeline_cache;
   std::map<GXUberPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>>
       m_gx_uber_pipeline_cache;
+  // With stand-ins (UsesStandIns): saved pipelines no draw has asked for yet, and the ubershaders
+  // whose program is linked or that a draw has asked for.
+  std::set<GXPipelineUid> m_ahead_pipelines;
+  std::set<UberShader::PixelShaderUid> m_ready_uber_shaders;
+  std::set<UberShader::PixelShaderUid> m_wanted_uber_shaders;
   File::IOFile m_gx_pipeline_uid_cache_file;
   Common::LinearDiskCache<SerializedGXPipelineUid, u8> m_gx_pipeline_disk_cache;
   Common::LinearDiskCache<SerializedGXUberPipelineUid, u8> m_gx_uber_pipeline_disk_cache;

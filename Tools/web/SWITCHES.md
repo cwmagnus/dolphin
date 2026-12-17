@@ -79,7 +79,8 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `NO_PALETTE_CONVERSION` | No palette conversion of EFB copies |
 | `NO_DUAL_SOURCE` | No dual-source blending |
 | `NO_BACKGROUND_SHADERS` | No background (parallel) shader compiles |
-| `SHADERS_AHEAD` | How many of the saved shaders the browser gets at a time when a game starts (default 8; 0: all at once, which freezes the start while they compile) |
+| `SHADERS_AHEAD` | How many of the saved shaders the browser gets at a time when a game starts (default 2 with general shaders as stand-ins, else 8; 0: all at once, which freezes the start while they compile) |
+| `ONLY_STANDINS` | With `config=Graphics.Settings.ShaderCompilationMode=2`: draw with general shaders wherever they may stand in, never with the exact ones, to check their picture (web-fifo.sh) |
 | `NO_SHADER_BATCH` | Check each shader compile at once instead of in batches |
 | `NO_BIASED_PAGES` | Page table entries are plain host pointers; inline loads and stores mask the offset in the page (the old code) |
 | `NO_SINGLE_CORE_TIMING_DEFAULT` | Games whose settings ask for single core run in single core, not in dual core with single-core timing |

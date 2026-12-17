@@ -896,6 +896,19 @@ GetZComplocPasses(const VideoCommon::GXPipelineUid& uid)
   return std::make_pair(color, depth);
 }
 
+// The depth-only pass for a general shader: the same shader, which reads the alpha test from a
+// uniform that DrawSubmittedDrawData clears for this pass. So it needs no shader of its own.
+static const AbstractPipeline*
+GetZComplocUberDepthPass(const VideoCommon::GXUberPipelineUid& uid)
+{
+  VideoCommon::GXUberPipelineUid depth = uid;
+  depth.blending_state.blend_enable = false;
+  depth.blending_state.logic_op_enable = false;
+  depth.blending_state.color_update = false;
+  depth.blending_state.alpha_update = false;
+  return g_shader_cache->GetUberPipelineForUid(depth);
+}
+
 void VertexManagerBase::UpdatePipelineObject()
 {
   if (!m_pipeline_config_changed)
@@ -903,16 +916,23 @@ void VertexManagerBase::UpdatePipelineObject()
 
   m_current_pipeline_object = nullptr;
   m_current_zcomploc_depth_object = nullptr;
+  m_current_zcomploc_depth_is_uber = false;
   m_current_pipeline_framebuffer_copy = false;
   m_pipeline_config_changed = false;
 
   // Specialized pipelines (not ubershaders) may read the framebuffer from a copy.
   const bool framebuffer_copy = VideoCommon::UsesFramebufferCopyForLogicOp(m_current_pipeline_config);
 
-  const auto zcomploc = g_ActiveConfig.iShaderCompilationMode !=
-                                ShaderCompilationMode::SynchronousUberShaders ?
-                            GetZComplocPasses(m_current_pipeline_config) :
-                            std::nullopt;
+  const auto zcomploc = GetZComplocPasses(m_current_pipeline_config);
+
+  const auto use_uber_pipeline = [&](const AbstractPipeline* pipeline) {
+    m_current_pipeline_object = pipeline;
+    if (pipeline && zcomploc)
+    {
+      m_current_zcomploc_depth_object = GetZComplocUberDepthPass(m_current_uber_pipeline_config);
+      m_current_zcomploc_depth_is_uber = true;
+    }
+  };
 
   switch (g_ActiveConfig.iShaderCompilationMode)
   {
@@ -935,14 +955,27 @@ void VertexManagerBase::UpdatePipelineObject()
   case ShaderCompilationMode::SynchronousUberShaders:
   {
     // Exclusive ubershader mode, always use ubershaders.
-    m_current_pipeline_object =
-        g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
+    use_uber_pipeline(g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config));
   }
   break;
 
   case ShaderCompilationMode::AsynchronousUberShaders:
   case ShaderCompilationMode::AsynchronousSkipRendering:
   {
+    // A general shader can stand in for the exact one while that compiles. But a logic op that
+    // reads the framebuffer only works in the exact shader, so it waits for that: a picture the
+    // game draws once and keeps would stay wrong.
+    const bool may_stand_in = g_shader_cache->UsesStandIns() && !framebuffer_copy;
+
+    // $DOLPHIN_WEB_ONLY_STANDINS: never replace a stand-in with the exact shader, to check what
+    // the stand-ins draw.
+    static const bool only_stand_ins = std::getenv("DOLPHIN_WEB_ONLY_STANDINS") != nullptr;
+    if (only_stand_ins && may_stand_in)
+    {
+      use_uber_pipeline(g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config));
+      return;
+    }
+
     // Can we background compile shaders? If so, get the pipeline asynchronously.
     if (zcomploc)
     {
@@ -965,11 +998,31 @@ void VertexManagerBase::UpdatePipelineObject()
       return;
     }
 
-    if (g_ActiveConfig.iShaderCompilationMode == ShaderCompilationMode::AsynchronousUberShaders)
+    if (g_shader_cache->UsesStandIns())
+    {
+      if (may_stand_in)
+        use_uber_pipeline(g_shader_cache->GetUberPipelineIfReady(m_current_uber_pipeline_config));
+      if (m_current_pipeline_object)
+      {
+        // Look for the exact shader again with the next draw.
+        m_pipeline_config_changed = true;
+      }
+      else if (zcomploc)
+      {
+        m_current_pipeline_object = g_shader_cache->GetPipelineForUid(zcomploc->first);
+        m_current_zcomploc_depth_object = g_shader_cache->GetPipelineForUid(zcomploc->second);
+      }
+      else
+      {
+        m_current_pipeline_object = g_shader_cache->GetPipelineForUid(m_current_pipeline_config);
+        m_current_pipeline_framebuffer_copy = framebuffer_copy;
+      }
+    }
+    else if (g_ActiveConfig.iShaderCompilationMode ==
+             ShaderCompilationMode::AsynchronousUberShaders)
     {
       // Specialized shaders not ready, use the ubershaders.
-      m_current_pipeline_object =
-          g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
+      use_uber_pipeline(g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config));
     }
     else
     {
@@ -1122,6 +1175,7 @@ void VertexManagerBase::ProcessEmulatedMesh(
   if (pipeline == m_current_pipeline_object)
   {
     draw_call_data.depth_pass_pipeline = m_current_zcomploc_depth_object;
+    draw_call_data.depth_pass_is_uber = m_current_zcomploc_depth_is_uber;
     draw_call_data.framebuffer_copy = m_current_pipeline_framebuffer_copy;
   }
   draw_call_data.frame_buffer = g_gfx->GetCurrentFramebuffer();
@@ -1183,7 +1237,20 @@ void VertexManagerBase::DrawSubmittedDrawData(FramebufferManager* /*framebuffer_
   if (draw_call_data.depth_pass_pipeline)
   {
     WEB_FEATURE("zcomploc-two-pass");
+    auto& pixel_shader_manager = Core::System::GetInstance().GetPixelShaderManager();
+    const u32 alpha_test = pixel_shader_manager.constants.alphaTest;
+    if (draw_call_data.depth_pass_is_uber)
+    {
+      pixel_shader_manager.constants.alphaTest = 0;
+      pixel_shader_manager.dirty = true;
+      UploadUniforms();
+    }
     g_gfx->SetPipeline(draw_call_data.depth_pass_pipeline);
     DrawCurrentBatch(draw_call_data.base_index, draw_call_data.index_size, base_vertex);
+    if (draw_call_data.depth_pass_is_uber)
+    {
+      pixel_shader_manager.constants.alphaTest = alpha_test;
+      pixel_shader_manager.dirty = true;
+    }
   }
 }

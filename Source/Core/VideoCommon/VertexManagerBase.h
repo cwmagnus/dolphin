@@ -186,6 +186,8 @@ public:
     const AbstractPipeline* pipeline = nullptr;
     // Depth-only pass drawn after `pipeline`, see m_current_zcomploc_depth_object.
     const AbstractPipeline* depth_pass_pipeline = nullptr;
+    // It is a general shader, whose alpha test has to be turned off in its uniforms.
+    bool depth_pass_is_uber = false;
     // The pixel shader reads the framebuffer from a copy (VideoCommon::UsesFramebufferCopyForLogicOp).
     bool framebuffer_copy = false;
     AbstractFramebuffer* frame_buffer = nullptr;
@@ -252,6 +254,7 @@ protected:
   // test passes, then this depth-only pass writes depth for the fragments the alpha test rejected,
   // which the hardware writes too, as it tests and writes depth before alpha testing.
   const AbstractPipeline* m_current_zcomploc_depth_object = nullptr;
+  bool m_current_zcomploc_depth_is_uber = false;
   // m_current_pipeline_object reads the framebuffer from a copy.
   bool m_current_pipeline_framebuffer_copy = false;
   PrimitiveType m_current_primitive_type = PrimitiveType::Points;

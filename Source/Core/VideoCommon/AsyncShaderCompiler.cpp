@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 
 #include "Common/Assert.h"
@@ -34,7 +35,7 @@ void AsyncShaderCompiler::QueueWorkItem(WorkItemPtr item, u32 priority)
   // If no worker threads are available, compile synchronously.
   if (!HasWorkerThreads())
   {
-    if (priority >= AHEAD_PRIORITY && g_gfx && g_gfx->SupportsDeferredShaderBatches())
+    if (priority >= m_paced_priority && g_gfx && g_gfx->SupportsDeferredShaderBatches())
       m_waiting_work.emplace(priority, std::move(item));
     else
       StartWork(std::move(item));
@@ -75,19 +76,23 @@ void AsyncShaderCompiler::StartWaitingWork(bool all)
   // The browser compiles what it is given on as many cores as there are, and its GPU process
   // handles the game's drawing only after the shaders sent before it. A thousand at once made
   // games freeze and their sound break up for the first ten seconds. So only a few are under way
-  // at a time, and a frame starts a few at most. $DOLPHIN_WEB_SHADERS_AHEAD: how many, 0 for all
-  // at once.
-  static const size_t limit = [] {
+  // at a time, and a frame starts a few at most. With stand-ins even fewer: a general shader is two
+  // compiles of one to three seconds each, and eight of them keep every core busy, which made the
+  // game stop more than waiting for its shaders does. $DOLPHIN_WEB_SHADERS_AHEAD: how many, 0 for
+  // all at once.
+  static const std::optional<size_t> chosen_limit = []() -> std::optional<size_t> {
     const char* const text = std::getenv("DOLPHIN_WEB_SHADERS_AHEAD");
-    return text ? std::strtoul(text, nullptr, 10) : 8;
+    return text ? std::optional<size_t>(std::strtoul(text, nullptr, 10)) : std::nullopt;
   }();
+  const size_t limit = chosen_limit.value_or(m_paced_priority == AHEAD_PRIORITY ? 8 : 2);
   constexpr auto BUDGET = std::chrono::milliseconds(2);
   const size_t frame_limit = 2 * limit;
   const auto start = std::chrono::steady_clock::now();
   for (size_t started = 0; !m_waiting_work.empty(); started++)
   {
+    const bool unasked = m_waiting_work.begin()->first >= UNASKED_PRIORITY;
     if (!all && limit != 0 &&
-        (m_deferred_work.size() >= limit || started >= frame_limit ||
+        (m_deferred_work.size() >= (unasked ? limit : 2 * limit) || started >= frame_limit ||
          std::chrono::steady_clock::now() - start > BUDGET))
     {
       break;
@@ -101,24 +106,29 @@ void AsyncShaderCompiler::FinishDeferredWork(bool wait)
 {
   // Finishing an item costs too (WebGL: asking for the link result and setting uniforms, round
   // trips to the browser's GPU process), so without waiting, a frame finishes what fits in a
-  // few milliseconds and leaves the rest for the next.
+  // few milliseconds and leaves the rest for the next. Items are finished as they get ready: a
+  // general shader takes many times as long as the exact ones started after it.
   constexpr auto BUDGET = std::chrono::milliseconds(3);
   const auto start = std::chrono::steady_clock::now();
-  while (!m_deferred_work.empty())
+  for (auto it = m_deferred_work.begin(); it != m_deferred_work.end();)
   {
-    auto& [ticket, item] = m_deferred_work.front();
-    if (!wait && (!g_gfx->IsShaderBatchReady(ticket) ||
-                  std::chrono::steady_clock::now() - start > BUDGET))
+    auto& [ticket, item] = *it;
+    if (!wait)
     {
-      // Others may be done already; they are retrieved in order, which keeps this cheap.
-      break;
+      if (std::chrono::steady_clock::now() - start > BUDGET)
+        break;
+      if (!g_gfx->IsShaderBatchReady(ticket))
+      {
+        ++it;
+        continue;
+      }
     }
     g_gfx->FinishShaderBatch(ticket);
     {
       std::lock_guard guard(m_completed_work_lock);
       m_completed_work.push_back(std::move(item));
     }
-    m_deferred_work.pop_front();
+    it = m_deferred_work.erase(it);
   }
 }
 
