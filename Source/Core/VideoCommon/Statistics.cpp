@@ -8,6 +8,9 @@
 
 #include <imgui.h>
 
+#ifdef __EMSCRIPTEN__
+#include "Common/WebStats.h"
+#endif
 #include "Core/DolphinAnalytics.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/System.h"
@@ -27,6 +30,10 @@ static bool clear_scissors;
 
 void Statistics::ResetFrame()
 {
+#ifdef __EMSCRIPTEN__
+  Common::WebStats::draw_calls += this_frame.num_draw_calls;
+  Common::WebStats::primitives += this_frame.num_prims + this_frame.num_dl_prims;
+#endif
   this_frame = {};
   clear_scissors = true;
   if (scissors.size() > 1)

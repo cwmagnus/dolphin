@@ -15,6 +15,9 @@
 #include "Common/MsgHandler.h"
 #include "Common/SPSCQueue.h"
 #include "Common/Timer.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/WebStats.h"
+#endif
 
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
@@ -244,6 +247,9 @@ void DVDThread::FinishRead(u64 id, s64 cycles_late)
   }
   else
   {
+#ifdef __EMSCRIPTEN__
+    Common::WebStats::ScopedTimer timer(Common::WebStats::disc_wait_us);
+#endif
     while (true)
     {
       m_result_queue.WaitForData();
@@ -297,6 +303,10 @@ void DVDThread::ProcessReadRequest(ReadRequest&& request)
 {
   m_file_logger.Log(*m_disc, request.partition, request.dvd_offset);
 
+#ifdef __EMSCRIPTEN__
+  Common::WebStats::ScopedTimer timer(Common::WebStats::disc_read_us);
+  Common::WebStats::disc_bytes += request.length;
+#endif
   std::vector<u8> buffer(request.length);
   if (!m_disc->Read(request.dvd_offset, request.length, buffer.data(), request.partition))
     buffer.resize(0);

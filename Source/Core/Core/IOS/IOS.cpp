@@ -15,6 +15,9 @@
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
 #include "Common/Timer.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/WebStats.h"
+#endif
 
 #include "Core/Boot/AncastTypes.h"
 #include "Core/Boot/DolReader.h"
@@ -769,6 +772,9 @@ std::optional<IPCReply> EmulationKernel::HandleIPCCommand(const Request& request
 void EmulationKernel::ExecuteIPCCommand(const u32 address)
 {
   Request request{GetSystem(), address};
+#ifdef __EMSCRIPTEN__
+  Common::WebStats::ScopedTimer timer(Common::WebStats::ios_us);
+#endif
   std::optional<IPCReply> result = HandleIPCCommand(request);
 
   if (!result)

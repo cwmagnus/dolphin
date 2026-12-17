@@ -13,6 +13,10 @@
 #include "Common/FPURoundMode.h"
 #include "Common/MemoryUtil.h"
 #include "Common/MsgHandler.h"
+#include "Common/ScopeGuard.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/WebStats.h"
+#endif
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
@@ -155,7 +159,7 @@ void FifoManager::SyncGPU(SyncGPUReason reason, bool may_move_read_ptr)
 {
   if (m_use_deterministic_gpu_thread)
   {
-    m_gpu_mainloop.Wait();
+    WaitForGpuLoop();
     if (!m_gpu_mainloop.IsRunning())
       return;
 
@@ -294,6 +298,22 @@ void FifoManager::RunGpuLoop()
 {
   m_gpu_mainloop.Run(
       [this] {
+#ifdef __EMSCRIPTEN__
+        // Busy with something to do, but not when this loop spins while it has nothing.
+        const bool has_work = AsyncRequests::GetInstance()->HasEvents() ||
+                              (m_use_deterministic_gpu_thread ?
+                                   m_video_buffer_write_ptr > m_video_buffer_seen_ptr :
+                                   m_system.GetCommandProcessor().GetFifo().CPReadWriteDistance.load(
+                                       std::memory_order_relaxed) != 0);
+        auto& busy = Common::WebStats::video_busy;
+        if (has_work)
+          busy.store(true, std::memory_order_relaxed);
+        Common::ScopeGuard busy_guard{[&] {
+          if (has_work)
+            busy.store(false, std::memory_order_relaxed);
+        }};
+#endif
+
         // Run events from the CPU thread.
         AsyncRequests::GetInstance()->PullEvents();
 
@@ -400,6 +420,16 @@ void FifoManager::FlushGpu()
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     return;
 
+  WaitForGpuLoop();
+}
+
+void FifoManager::WaitForGpuLoop()
+{
+#ifdef __EMSCRIPTEN__
+  if (m_gpu_mainloop.IsDone())
+    return;
+  Common::WebStats::ScopedTimer timer(Common::WebStats::video_wait_us);
+#endif
   m_gpu_mainloop.Wait();
 }
 
@@ -558,7 +588,12 @@ int FifoManager::WaitForGpuThread(int ticks)
 
   // Wait for GPU
   if (now >= m_config_sync_gpu_max_distance)
+  {
+#ifdef __EMSCRIPTEN__
+    Common::WebStats::ScopedTimer timer(Common::WebStats::video_wait_us);
+#endif
     m_sync_wakeup_event.Wait();
+  }
 
   return GPU_TIME_SLOT_SIZE;
 }

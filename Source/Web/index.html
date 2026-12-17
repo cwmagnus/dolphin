@@ -31,12 +31,14 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
+      overflow-y: auto;
     }
+    aside > section { flex-shrink: 0; }
     aside > section { padding: 14px 16px; border-bottom: 1px solid var(--line); }
     h1 { font-size: 16px; margin: 0; }
     h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; }
     #status { color: var(--muted); margin-top: 4px; font-size: 12px; }
-    #library { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+    #library { list-style: none; margin: 0; padding: 0; overflow-y: auto; max-height: 35vh; }
     #library li {
       display: flex; align-items: center; gap: 8px;
       padding: 6px 8px; border-radius: 6px; cursor: pointer;
@@ -60,13 +62,13 @@
     label { color: var(--muted); }
     progress { width: 100%; }
     #log {
-      flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 10px 16px;
+      flex: 1 0 160px; min-height: 0; overflow-y: auto; margin: 0; padding: 10px 16px;
       font: 11px/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace;
       color: #aab1bd; white-space: pre-wrap; word-break: break-word;
     }
     #log .err { color: #f08a8a; }
     #log .warn { color: #e6c07b; }
-    main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     #toolbar {
       display: flex; gap: 12px; align-items: center; padding: 8px 14px;
       border-bottom: 1px solid var(--line); min-height: 45px;
@@ -89,6 +91,17 @@
       border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
       padding: 0 4px; margin-left: 3px; background: #20242c;
     }
+    #slowPanel {
+      position: absolute; top: 53px; right: 8px; width: min(440px, calc(100% - 16px)); max-height: calc(100% - 70px);
+      overflow-y: auto; padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    }
+    #slowPanel[hidden] { display: none; }
+    #slowPanel p { margin: 6px 0; color: var(--muted); font-size: 12px; }
+    #slowGraph { display: block; width: 100%; height: 60px; background: var(--bg); border-radius: 4px; }
+    #slowList { list-style: none; margin: 8px 0 0; padding: 0; font-size: 12px; }
+    #slowList li { padding: 6px 0; border-top: 1px solid var(--line); }
+    #slowList button { padding: 1px 6px; font-size: 11px; }
+    #slowText { width: 100%; height: 120px; margin-top: 8px; font: 11px ui-monospace, Consolas, monospace; }
     #notice.error { color: #f08a8a; }
   </style>
 </head>
@@ -133,8 +146,8 @@
         </select>
       </div>
       <div class="row" style="margin-top:8px">
-        <label for="speedLimit" title="Holds the game to its own speed: 60 frames per second, or 50 for PAL games. Without it the game runs as fast as this computer can, for testing. Can be changed while a game runs.">
-          <input type="checkbox" id="speedLimit" checked> Cap frame rate
+        <label for="speedLimit" title="Holds the game to its own speed: 60 frames per second, or 50 for PAL games. Without it the game runs as fast as this computer can, for testing. Can be changed while a game runs, also with the Speed button above the picture.">
+          <input type="checkbox" id="speedLimit" checked> Limit to normal speed
         </label>
       </div>
       <div class="row" style="margin-top:8px">
@@ -177,8 +190,23 @@
     <div id="toolbar">
       <button id="boot" class="primary" disabled>Start</button>
       <button id="stop" disabled>Stop</button>
+      <button id="speedToggle" title="Normal holds the game to its own speed. Unlimited runs it as fast as this computer can."></button>
+      <button id="slowOpen" title="When the game ran slow and why, to copy and paste. F9 marks a moment.">Slowdowns</button>
       <span id="title"></span>
       <span id="stats"></span>
+    </div>
+    <div id="slowPanel" hidden>
+      <div class="row"><h2 style="margin:0;flex:1">Slowdowns</h2><button id="slowClose" class="icon" title="Close">✕</button></div>
+      <p id="slowNow"></p>
+      <canvas id="slowGraph" width="408" height="60" title="Speed, a bar for each second. Red is slow; the line is normal speed."></canvas>
+      <div class="row" style="margin-top:8px">
+        <button id="slowCopy" class="primary">Copy report</button>
+        <button id="slowMark" title="Notes this moment in the report, for something you noticed that isn't listed. Also F9.">Mark now</button>
+        <button id="slowState" title="Saves the game as it is now next to this page's files, so that the same scene can be tested again. Needs the development server.">Save state</button>
+      </div>
+      <p id="slowSaid" role="status"></p>
+      <textarea id="slowText" readonly hidden></textarea>
+      <ul id="slowList"></ul>
     </div>
     <div id="stage">
       <canvas id="screen" hidden></canvas>
@@ -186,5 +214,6 @@
     </div>
   </main>
   <script src="main.js"></script>
+  <script src="slowlog.js"></script>
 </body>
 </html>

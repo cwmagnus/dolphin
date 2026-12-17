@@ -36,6 +36,7 @@
 #include "Common/Thread.h"
 #include "Common/TimeUtil.h"
 #include "Common/Version.h"
+#include "Common/WebStats.h"
 
 #include "Core/AchievementManager.h"
 #include "Core/Boot/Boot.h"
@@ -571,6 +572,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
   FreeLook::LoadInputConfig();
 
+  Common::WebStats::BootStep("settings");
   system.GetMovie().Init(*boot);
   Common::ScopeGuard movie_guard([&system] { system.GetMovie().Shutdown(); });
 
@@ -596,6 +598,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
     system.GetPowerPC().GetDebugInterface().Clear(guard);
   }};
 
+  Common::WebStats::BootStep("hardware");
   // In single-core mode: This holds a video backend shutdown function.
   // In dual-core mode: This holds a GPU thread stopping function (which does the backend shutdown).
   const auto video_guard = GetInitializedVideoGuard(system, wsi);
@@ -605,6 +608,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
     return;
   }
 
+  Common::WebStats::BootStep("graphics");
   if (cpu_info.HTT)
     Config::SetBaseOrCurrent(Config::MAIN_DSP_THREAD, cpu_info.num_cores > 4);
   else
@@ -619,6 +623,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
 
   AudioCommon::PostInitSoundStream(system);
 
+  Common::WebStats::BootStep("sound");
   // Set execution state to known values (CPU/FIFO/Audio Paused)
   system.GetCPU().Break();
 
@@ -640,6 +645,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
       return;
   }
 
+  Common::WebStats::BootStep("loading the game");
   // Initialise Wii filesystem contents.
   // This is done here after Boot and not in BootManager to ensure that we operate
   // with the correct title context since save copying requires title directories to exist.
@@ -652,6 +658,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   else
     wiifs_guard.Dismiss();
 
+  Common::WebStats::BootStep("saved data");
   // This adds the SyncGPU handler to CoreTiming, so now CoreTiming::Advance might block.
   system.GetFifo().Prepare();
 

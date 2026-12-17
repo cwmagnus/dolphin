@@ -40,6 +40,9 @@ void AsyncRequests::QueueEvent(Event&& event)
 
 void AsyncRequests::WaitForEmptyQueue()
 {
+#ifdef __EMSCRIPTEN__
+  Common::WebStats::ScopedTimer timer(Common::WebStats::video_wait_us);
+#endif
   m_queue.WaitForEmpty();
 }
 

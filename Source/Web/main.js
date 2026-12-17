@@ -240,8 +240,6 @@ function extensionKey() {
 }
 $('extension').addEventListener('change', (e) => localStorage.setItem(extensionKey(), e.target.value));
 
-// "Cap frame rate": the game's own speed, or as fast as it goes. Remembered, and applied at once
-// to a running game.
 // Sound. Dolphin's "Web" sound backend mixes into a ring buffer in the WebAssembly memory, and
 // audio-worklet.js plays from it. ?sound=0 starts games without the backend, for comparisons.
 const VOLUME_KEY = 'dolphin.volume';
@@ -357,10 +355,22 @@ for (const type of ['pointerdown', 'keydown']) {
   }, true);
 }
 
+// "Limit to normal speed", and the Speed button in the toolbar: the game's own speed, or as fast as
+// it goes. Remembered, and applied at once to a running game.
 const SPEED_LIMIT_KEY = 'dolphin.speedLimit';
+function showSpeedLimit() {
+  $('speedToggle').textContent = ui.speedLimit.checked ? 'Speed: normal' : 'Speed: unlimited';
+}
+$('speedToggle').addEventListener('click', (event) => {
+  ui.speedLimit.checked = !ui.speedLimit.checked;
+  ui.speedLimit.dispatchEvent(new Event('change'));
+  event.currentTarget.blur();
+});
 ui.speedLimit.checked = localStorage.getItem(SPEED_LIMIT_KEY) !== 'off';
+showSpeedLimit();
 ui.speedLimit.addEventListener('change', () => {
   localStorage.setItem(SPEED_LIMIT_KEY, ui.speedLimit.checked ? 'on' : 'off');
+  showSpeedLimit();
   if (running) Module._dolphin_web_set_speed_limit(ui.speedLimit.checked ? 1 : 0);
   // Give the keyboard back to the game: a focused checkbox takes key events (see onKey).
   ui.speedLimit.blur();
@@ -429,6 +439,7 @@ function boot(state = null) {
   // What is plugged into the Wii Remote: 0 nothing, 1 the Nunchuk.
   Module._dolphin_web_set_wiimote_extension(ui.extension.value === 'none' ? 0 : 1);
   startAudio();
+  slowLog.started();
   Module.callMain(args);
 }
 
@@ -565,7 +576,10 @@ var Module = {
       module.ENV[eq < 0 ? entry : entry.slice(0, eq)] = eq < 0 ? '1' : entry.slice(eq + 1);
     }
   }],
-  print: (text) => log(text),
+  print: (text) => {
+    slowLog.line(text);
+    log(text);
+  },
   printErr: (text) => log(text, 'stderr'),
   setStatus: (text) => { if (text) setStatus(text); },
   dolphinStopped: onStopped,
@@ -915,13 +929,17 @@ const remoteCommands = {
     }, 500);
     return 'reloading';
   },
-  // Sets "Cap frame rate", like clicking it.
+  // The slowdown report (slowlog.js), as "Copy report" copies it.
+  async slowReport() {
+    return slowLog.report();
+  },
   // Whether sound is playing: the audio context's state, how many frames the emulator has
   // written, the page has played and it played as silence for want of any, and the loudest sample of the last tenth of a second (0 to 1).
   async audio() {
     if (!audio) return { state: 'none' };
     return { state: audio.context.state, ...soundRing(), latency: audio.context.outputLatency };
   },
+  // Sets "Limit to normal speed", like clicking it.
   async speedLimit({ on }) {
     ui.speedLimit.checked = !!on;
     ui.speedLimit.dispatchEvent(new Event('change'));

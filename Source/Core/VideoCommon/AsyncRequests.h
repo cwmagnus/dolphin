@@ -9,6 +9,9 @@
 
 #include "Common/Functional.h"
 #include "Common/SPSCQueue.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/WebStats.h"
+#endif
 
 struct EfbPokeData;
 class PointerWrap;
@@ -20,6 +23,7 @@ public:
 
   // Called from the Video thread.
   void PullEvents();
+  bool HasEvents() const { return !m_queue.Empty(); }
 
   // The following are called from the CPU thread.
   void WaitForEmptyQueue();
@@ -45,6 +49,9 @@ public:
     std::packaged_task task{std::forward<F>(callback)};
     QueueEvent(Event{[&] { task(); }});
 
+#ifdef __EMSCRIPTEN__
+    Common::WebStats::ScopedTimer timer(Common::WebStats::video_wait_us);
+#endif
     return task.get_future().get();
   }
 

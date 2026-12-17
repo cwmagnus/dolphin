@@ -10,6 +10,7 @@
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
+#include "Common/WebStats.h"
 #include "Common/MsgHandler.h"
 #include "Common/NandPaths.h"
 #include "Common/SettingsHandler.h"
@@ -610,8 +611,10 @@ bool CBoot::EmulatedBS2_Wii(Core::System& system, const Core::CPUThreadGuard& gu
 
   ppc_state.gpr[1] = 0x816ffff0;  // StackPointer
 
+  Common::WebStats::BootStep("Wii system");
   if (!RunApploader(system, guard, /*is_wii*/ true, volume, riivolution_patches))
     return false;
+  Common::WebStats::BootStep("the game's loader");
 
   // The Apploader probably just overwrote values needed for RAM Override.  Run this again!
   IOS::HLE::RAMOverrideForIOSMemoryValues(memory, IOS::HLE::MemorySetupType::IOSReload);

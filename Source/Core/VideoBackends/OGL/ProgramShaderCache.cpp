@@ -708,8 +708,22 @@ void ProgramShaderCache::FinishProgram(const PipelineProgram* prog)
     return;
   prog->pending_finish = false;
   // A program that doesn't link draws nothing; the reason is logged and written to a file.
+#ifdef __EMSCRIPTEN__
+  // Both steps wait for the browser's GPU process. For the page's slowdown report (slowlog.js).
+  const double start = emscripten_get_now();
+  CheckProgramLinkResult(prog->shader.glprogid, {}, {}, {});
+  const double linked = emscripten_get_now();
+  const_cast<SHADER&>(prog->shader).SetProgramVariables();
+  const double end = emscripten_get_now();
+  if (end - start > 50)
+  {
+    std::fprintf(stdout, "[shader] program %u took %.0f ms to finish: link result %.0f, samplers %.0f\n",
+                 prog->shader.glprogid, end - start, linked - start, end - linked);
+  }
+#else
   CheckProgramLinkResult(prog->shader.glprogid, {}, {}, {});
   const_cast<SHADER&>(prog->shader).SetProgramVariables();
+#endif
 }
 
 void ProgramShaderCache::EndBatch()

@@ -125,7 +125,7 @@ if(EMSCRIPTEN)
       -sJSPI
       # The page calls callMain() once a game has been chosen, and these (Source/Web/main.js).
       -sINVOKE_RUN=0
-      -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_set_cursor,_dolphin_web_set_mouse_button,_dolphin_web_set_wiimote_extension,_dolphin_web_audio_ring,_dolphin_web_request_capture,_dolphin_web_save_state,_dolphin_web_set_speed_limit
+      -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_dolphin_web_set_display_size,_dolphin_web_frame_presented,_dolphin_web_request_shutdown,_dolphin_web_set_key,_dolphin_web_set_cursor,_dolphin_web_set_mouse_button,_dolphin_web_set_wiimote_extension,_dolphin_web_audio_ring,_dolphin_web_request_capture,_dolphin_web_save_state,_dolphin_web_set_speed_limit,_dolphin_web_perf
       # WasmFS, for its OPFS backend (persistent games and user data, usable from pthreads).
       -sWASMFS
       # Lets emscripten_webgl_create_context find the OffscreenCanvas created on the render
@@ -135,7 +135,7 @@ if(EMSCRIPTEN)
     )
 
     # Copy the page next to the build output.
-    foreach(web_file index.html main.js jit-warmup-worker.js audio-worklet.js serve.py)
+    foreach(web_file index.html main.js slowlog.js jit-warmup-worker.js audio-worklet.js serve.py)
       add_custom_command(TARGET dolphin-nogui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui>/${web_file}"
@@ -168,7 +168,7 @@ if(EMSCRIPTEN)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/profiling")
   target_link_options(dolphin-nogui-profiling PRIVATE --profiling-funcs)
   if(NOT DOLPHIN_WASM_ENVIRONMENT STREQUAL "node")
-    foreach(web_file index.html main.js jit-warmup-worker.js audio-worklet.js serve.py)
+    foreach(web_file index.html main.js slowlog.js jit-warmup-worker.js audio-worklet.js serve.py)
       add_custom_command(TARGET dolphin-nogui-profiling POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui-profiling>/${web_file}"

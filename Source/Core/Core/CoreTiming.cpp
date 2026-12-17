@@ -439,6 +439,10 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
     // Count amount of time sleeping for analytics
     const TimePoint time_after_sleep = Clock::now();
     m_system.GetPerfMetrics().CountThrottleSleep(time_after_sleep - time);
+#ifdef __EMSCRIPTEN__
+    Common::WebStats::throttle_us +=
+        std::chrono::duration_cast<std::chrono::microseconds>(time_after_sleep - time).count();
+#endif
   }
   else
   {

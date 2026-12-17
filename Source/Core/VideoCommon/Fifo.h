@@ -86,6 +86,8 @@ private:
 
   static constexpr u32 FIFO_SIZE = 2 * 1024 * 1024;
 
+  // Waits until the video thread has done what it was given.
+  void WaitForGpuLoop();
   Common::BlockingLoop m_gpu_mainloop;
 
   Common::Flag m_emu_running_state;

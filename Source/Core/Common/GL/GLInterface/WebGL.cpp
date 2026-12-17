@@ -68,7 +68,17 @@ void ReportHitch()
   const u64 readback_us = WebStats::readback_us, texture_us = WebStats::texture_us;
   const u32 readback_count = WebStats::readbacks;
   const u64 emulated_us = WebStats::emulated_us;
-  if (gap_ms >= 100)
+  // The first frame is an empty one, from before the game runs.
+  if (++WebStats::frames == 2)
+    WebStats::BootStep("first frame of the game");
+  // Only this thread raises it; the page resets it.
+  const u32 gap_us = static_cast<u32>(std::min(gap_ms * 1000.0, 4e9));
+  if (gap_us > 25000)
+    WebStats::late_frames++;
+  if (gap_us > WebStats::longest_frame_us)
+    WebStats::longest_frame_us = gap_us;
+  // The game's first frame isn't late: the time before it is the start-up (see BootStep).
+  if (gap_ms >= 100 && WebStats::frames > 2)
   {
     // Emulated time that passed meanwhile: about as much means the game itself took that long.
     std::fprintf(stdout,
@@ -230,6 +240,7 @@ void GLContextWebGL::Update()
 void GLContextWebGL::Swap()
 {
   ReportHitch();
+  Common::WebStats::ScopedTimer timer(Common::WebStats::swap_us);
   // The finished frame is in the default framebuffer.
   GLint read_framebuffer = 0, pack_buffer = 0;
   glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);

@@ -9,6 +9,7 @@
 // GLContextWebGL on the emulation thread.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -23,9 +24,11 @@
 #include <emscripten/wasmfs.h>
 
 #include "Common/Logging/Log.h"
+#include "Common/WebStats.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/SystemTimers.h"
+#include "Core/PowerPC/JitWasm/JitWasm.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
 #include "VideoCommon/PerformanceMetrics.h"
@@ -93,7 +96,14 @@ void PlatformWeb::MainLoop()
   {
     UpdateRunningFlag();
     Core::HostDispatchJobs(Core::System::GetInstance());
+    const auto before = std::chrono::steady_clock::now();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (Common::WebStats::video_busy.load(std::memory_order_relaxed))
+    {
+      Common::WebStats::video_busy_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - before)
+                                             .count();
+    }
 
     if (std::chrono::steady_clock::now() >= next_status)
     {
@@ -142,6 +152,33 @@ void Platform::InitWebStorage()
 }
 
 extern "C" {
+// For the page's slowdown log (Source/Web/slowlog.js, which has the same order): counters since
+// the start, times in microseconds. Callable from any thread, writes `count` values at most.
+EMSCRIPTEN_KEEPALIVE int dolphin_web_perf(double* values, int count)
+{
+  namespace Stats = Common::WebStats;
+  const std::array<u64, 4> compiles = JitWasm::GetCompileCounts();
+  const std::array<double, 27> counters{
+      static_cast<double>(Stats::emulated_us),      static_cast<double>(Stats::frames),
+      static_cast<double>(Stats::longest_frame_us.exchange(0)),
+      static_cast<double>(Stats::throttle_us),      static_cast<double>(Stats::video_wait_us),
+      static_cast<double>(Stats::video_busy_us),    static_cast<double>(Stats::swap_us),
+      static_cast<double>(Stats::jit_all_us),       static_cast<double>(Stats::jit_all_blocks),
+      static_cast<double>(Stats::jit_install_us),   static_cast<double>(Stats::jit_modules),
+      static_cast<double>(Stats::shader_compile_us), static_cast<double>(Stats::shader_compiles),
+      static_cast<double>(Stats::readback_us),      static_cast<double>(Stats::readbacks),
+      static_cast<double>(Stats::texture_us),       static_cast<double>(Stats::draw_calls),
+      static_cast<double>(Stats::primitives),       static_cast<double>(compiles[1]),
+      static_cast<double>(compiles[2]),             static_cast<double>(compiles[3]),
+      Core::System::GetInstance().IsDualCoreMode() ? 1.0 : 0.0,
+      static_cast<double>(Stats::late_frames),      static_cast<double>(Stats::disc_wait_us),
+      static_cast<double>(Stats::disc_read_us),     static_cast<double>(Stats::disc_bytes),
+      static_cast<double>(Stats::ios_us)};
+  const int written = std::min<int>(count, static_cast<int>(counters.size()));
+  std::copy_n(counters.begin(), written, values);
+  return written;
+}
+
 // Asks the running game to shut down (like closing the window on desktop).
 EMSCRIPTEN_KEEPALIVE void dolphin_web_request_shutdown()
 {
