@@ -42,6 +42,10 @@ public:
     return std::make_unique<T>(std::forward<Params>(params)...);
   }
 
+  // Work of at least this priority isn't needed right away (the shaders of earlier runs, compiled
+  // ahead): without worker threads only a few items of it are started at a time.
+  static constexpr u32 AHEAD_PRIORITY = 300;
+
   // Queues a new work item to the compiler threads. The lower the priority, the sooner
   // this work item will be compiled, relative to the other work items.
   void QueueWorkItem(WorkItemPtr item, u32 priority);
@@ -92,6 +96,10 @@ private:
   // work uses this.
   std::deque<std::pair<u64, WorkItemPtr>> m_deferred_work;
   void FinishDeferredWork(bool wait);
+  // Work for later (AHEAD_PRIORITY) whose compile hasn't been started, by priority.
+  std::multimap<u32, WorkItemPtr> m_waiting_work;
+  void StartWork(WorkItemPtr item);
+  void StartWaitingWork(bool all);
 };
 
 }  // namespace VideoCommon

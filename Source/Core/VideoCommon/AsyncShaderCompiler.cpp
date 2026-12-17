@@ -4,6 +4,7 @@
 #include "VideoCommon/AsyncShaderCompiler.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 #include "Common/Assert.h"
@@ -33,30 +34,66 @@ void AsyncShaderCompiler::QueueWorkItem(WorkItemPtr item, u32 priority)
   // If no worker threads are available, compile synchronously.
   if (!HasWorkerThreads())
   {
-    if (g_gfx && g_gfx->SupportsDeferredShaderBatches())
-    {
-      // The backend compiles in the background: start the compile, and retrieve the item once
-      // it is done (FinishDeferredWork).
-      g_gfx->BeginShaderBatch();
-      item->Compile();
-      const u64 ticket = g_gfx->EndShaderBatchDeferred();
-      if (ticket != 0)
-      {
-        m_deferred_work.emplace_back(ticket, std::move(item));
-        return;
-      }
-    }
+    if (priority >= AHEAD_PRIORITY && g_gfx && g_gfx->SupportsDeferredShaderBatches())
+      m_waiting_work.emplace(priority, std::move(item));
     else
-    {
-      item->Compile();
-    }
-    m_completed_work.push_back(std::move(item));
+      StartWork(std::move(item));
   }
   else
   {
     std::lock_guard guard(m_pending_work_lock);
     m_pending_work.emplace(priority, std::move(item));
     m_worker_thread_wake.notify_one();
+  }
+}
+
+void AsyncShaderCompiler::StartWork(WorkItemPtr item)
+{
+  if (g_gfx && g_gfx->SupportsDeferredShaderBatches())
+  {
+    // The backend compiles in the background: start the compile, and retrieve the item once
+    // it is done (FinishDeferredWork).
+    g_gfx->BeginShaderBatch();
+    item->Compile();
+    const u64 ticket = g_gfx->EndShaderBatchDeferred();
+    if (ticket != 0)
+    {
+      m_deferred_work.emplace_back(ticket, std::move(item));
+      return;
+    }
+  }
+  else
+  {
+    item->Compile();
+  }
+  std::lock_guard guard(m_completed_work_lock);
+  m_completed_work.push_back(std::move(item));
+}
+
+void AsyncShaderCompiler::StartWaitingWork(bool all)
+{
+  // The browser compiles what it is given on as many cores as there are, and its GPU process
+  // handles the game's drawing only after the shaders sent before it. A thousand at once made
+  // games freeze and their sound break up for the first ten seconds. So only a few are under way
+  // at a time, and a frame starts a few at most. $DOLPHIN_WEB_SHADERS_AHEAD: how many, 0 for all
+  // at once.
+  static const size_t limit = [] {
+    const char* const text = std::getenv("DOLPHIN_WEB_SHADERS_AHEAD");
+    return text ? std::strtoul(text, nullptr, 10) : 8;
+  }();
+  constexpr auto BUDGET = std::chrono::milliseconds(2);
+  const size_t frame_limit = 2 * limit;
+  const auto start = std::chrono::steady_clock::now();
+  for (size_t started = 0; !m_waiting_work.empty(); started++)
+  {
+    if (!all && limit != 0 &&
+        (m_deferred_work.size() >= limit || started >= frame_limit ||
+         std::chrono::steady_clock::now() - start > BUDGET))
+    {
+      break;
+    }
+    auto first = m_waiting_work.extract(m_waiting_work.begin());
+    StartWork(std::move(first.mapped()));
   }
 }
 
@@ -100,11 +137,13 @@ void AsyncShaderCompiler::RetrieveWorkItems()
     completed_work.front()->Retrieve();
     completed_work.pop_front();
   }
+
+  StartWaitingWork(false);
 }
 
 bool AsyncShaderCompiler::HasPendingWork()
 {
-  if (!m_deferred_work.empty())
+  if (!m_deferred_work.empty() || !m_waiting_work.empty())
     return true;
   std::lock_guard guard(m_pending_work_lock);
   return !m_pending_work.empty() || m_busy_workers.load() != 0;
@@ -124,6 +163,7 @@ void AsyncShaderCompiler::ClearAllWork()
       g_gfx->FinishShaderBatch(ticket);
   }
   m_deferred_work.clear();
+  m_waiting_work.clear();
 
   {
     std::lock_guard guard(m_pending_work_lock);
@@ -139,6 +179,7 @@ void AsyncShaderCompiler::ClearAllWork()
 bool AsyncShaderCompiler::WaitUntilCompletion(
     const std::function<void(size_t, size_t)>& progress_callback)
 {
+  StartWaitingWork(true);
   FinishDeferredWork(true);
 
   if (!HasPendingWork())
