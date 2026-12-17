@@ -902,6 +902,10 @@ Speed (Chrome, Dell, speed limit off):
 | Wii Sports tennis | 267.6% | 265.2% |
 | Mario Kart Wii race | 174.0% | 173.8% |
 
+In more games (2 pairs each), within the noise: Super Mario Galaxy 106.4% -> 108.5%, New Super
+Mario Bros. Wii 277.2% -> 273.9%, Brawl 162.7% -> 165.5%, Xenoblade 161.2% -> 158.1%. Super Mario
+Galaxy is the slowest of the seven games measured, and the next one to profile.
+
 In Node The Simpsons Game skips about 90% of its cycles, with about 2,300 proofs for 710,000 skips.
 
 Left: the check itself still costs a little in The Simpsons Game. Loops that read the time base or a

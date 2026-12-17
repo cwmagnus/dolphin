@@ -64,7 +64,7 @@ http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/capture') {
       let name = (q.get('name') ?? 'screenshot').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80).replace(/^\.+/, '') || 'screenshot';
       if (!name.includes('.')) name += '.png';
-      const b = await body(req, 64 << 20); if (!b) { res.writeHead(400, headers()); return res.end(); }
+      const b = await body(req, 256 << 20); if (!b) { res.writeHead(400, headers()); return res.end(); }
       const dir = path.join(root, 'captures'); fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, name), b);
       return json(res, { path: path.join(dir, name) });

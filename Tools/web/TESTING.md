@@ -69,6 +69,15 @@ start line, all twelve karts on screen), `mkw_race_mid` (45 s into that race) an
 `saveState` and are in that page's `captures` folder too. States don't keep EFB copies made to
 textures (the minimap outline is missing until the game makes it again).
 
+Gameplay states of other games, for speed in more than one game (`web-speed.sh --game G --state
+S`), all saved on page 1 and in the library: `simpsons_play` (simpsons.rvz; a game that waits a
+lot, see FOLLOWUPS section 22), `ws_tennis` (wiisports.rvz), `smg_play` (smg.rvz, the castle
+courtyard of a new file), `nsmbw_play` (nsmbw.rvz, World 1-1), `brawl_fight` (brawl.rvz, Link
+against a CPU on Battlefield, 1:50 left) and `xeno_field` (xeno.rvz, the first battlefield). The
+library also has these games without states yet: wsr, mp9, accf, strikers, goldeneye and otherm.
+DKCR needs more than the page's keys to start its first level. Wii states can be over 64 MiB,
+which is why serve.mjs takes uploads up to 256 MiB.
+
 ## Choosing FIFO logs
 
 `fifo_features.txt` maps features to the FIFO logs that use them (efb-copy, efb-copy-to-ram,
