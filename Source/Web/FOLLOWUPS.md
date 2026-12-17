@@ -652,8 +652,11 @@ About 2 s of each race run is the state being loaded, before any general shader 
 of the race is the same (171.6% against 168.5%, six runs each, within their spread). All 141 FIFO
 logs drawn with stand-ins only (`ONLY_STANDINS`) match those drawn with the exact shaders.
 
-Not tried: shipping a list of shaders per game with the page, so a first run compiles them at the
-start.
+Dropped: shipping a list of shaders per game with the page, so a first run compiles them at the
+start. With stand-ins a saved list no longer shows: the race above froze for 3.9, 4.1 and 3.9 s with
+one and 3.8, 4.1 and 3.9 s without. What is left there is the state being loaded (2.1 to 2.5 s in
+two freezes, nearly all of it shaders, before any general one is ready), and then mostly freezes of
+100 to 200 ms with no shader time in them. Not tested: going through the menus into the first race.
 
 ## 17. The JIT's cache filling up (2026-12-15)
 
