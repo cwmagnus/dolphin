@@ -313,6 +313,12 @@ Proposed by the user; not started. Notes in brackets are what is already known f
    would map physical addresses and mask the effective address (one `and` per access), or keep
    one mirror flat and the other slow. The emulator's own heap shares the same 4 GB, and
    `memory.grow` commits what it grows to, so the layout needs reserving a fixed range early.]
+   [Measured 2026-12-18, not worth doing: every page table lookup done twice (the second load's
+   result ANDed with a zero V8 can't see, so it can't be dropped; lwz 104 -> 116 bytes) costs
+   0.5% in the race (156.3% -> 155.5%, 3 pairs) and 1.7% in Super Mario Galaxy (118.2% -> 116.2%,
+   2 pairs). So the whole lookup is worth about that, and flat memory would still need a mask
+   and a range check for hardware and remapped pages. Page reuse and the biased entries already
+   made it cheap; the byte swaps and the exits are the bigger costs per access.]
 2. Profile-guided ahead-of-time compilation at boot: record the hot regions of a game's
    startup, then compile game-specialized code before gameplay, so there is no JIT during
    play. Removes the 110-152 ms compile pauses and allows unbounded compile time per region.
