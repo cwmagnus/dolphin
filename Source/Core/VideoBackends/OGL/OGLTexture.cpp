@@ -3,6 +3,8 @@
 
 #include "VideoBackends/OGL/OGLTexture.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <utility>
 
 #include "Common/Assert.h"
@@ -15,6 +17,12 @@
 #include "VideoBackends/OGL/OGLGfx.h"
 
 #include "VideoCommon/VideoConfig.h"
+
+#ifdef __EMSCRIPTEN__
+// WebGL 2 only (OpenGL ES 3 has no glGetBufferSubData), so not in the loaded function table.
+extern "C" void emscripten_glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
+                                              void* data);
+#endif
 
 namespace OGL
 {
@@ -124,6 +132,20 @@ constexpr bool UseClientMemoryStagingBuffers()
 #else
   return false;
 #endif
+}
+
+// Readbacks there go into a pixel pack buffer first, and are fetched into the CPU memory with
+// glGetBufferSubData only when something reads them (Flush). So the video thread doesn't wait for
+// the GPU when it asks for a copy that is read later, such as the EFB peek cache's refresh at the
+// end of a frame (which took 40% of the video thread in Super Mario Galaxy). A fence lets the
+// browser fetch the data on its own once the GPU is done, if the thread returns to its event loop
+// (it does at every present) in between. $DOLPHIN_WEB_SYNC_READBACK reads straight into the CPU
+// memory as before.
+bool UseReadbackBuffers()
+{
+  static const bool enabled =
+      UseClientMemoryStagingBuffers() && std::getenv("DOLPHIN_WEB_SYNC_READBACK") == nullptr;
+  return enabled;
 }
 
 bool UsePersistentStagingBuffers()
@@ -455,8 +477,16 @@ std::unique_ptr<OGLStagingTexture> OGLStagingTexture::Create(StagingTextureType 
   {
     auto client_memory = std::make_unique<char[]>(buffer_size);
     char* const pointer = client_memory.get();
+    GLuint buffer = 0;
+    if (type != StagingTextureType::Upload && UseReadbackBuffers())
+    {
+      glGenBuffers(1, &buffer);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+      glBufferData(GL_PIXEL_PACK_BUFFER, buffer_size, nullptr, GL_STREAM_READ);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
     auto staging = std::unique_ptr<OGLStagingTexture>(
-        new OGLStagingTexture(type, config, target, 0, buffer_size, pointer, stride));
+        new OGLStagingTexture(type, config, target, buffer, buffer_size, pointer, stride));
     staging->m_client_memory = std::move(client_memory);
     return staging;
   }
@@ -536,6 +566,34 @@ void OGLStagingTexture::CopyFromTexture(const AbstractTexture* src,
     // WebGL 2 reads RGBA but not BGRA, the format of EFB copies encoded for RAM
     // (TextureCacheBase's m_efb_encoding_texture): read RGBA and swap red and blue.
     const bool bgra = src->GetFormat() == AbstractTextureFormat::BGRA8;
+    if (m_buffer_name != 0)
+    {
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, m_buffer_name);
+      glReadPixels(src_rect.left, src_rect.top, src_rect.GetWidth(), src_rect.GetHeight(),
+                   bgra ? GL_RGBA : GetGLFormatForTextureFormat(src->GetFormat()),
+                   GetGLTypeForTextureFormat(src->GetFormat()),
+                   reinterpret_cast<void*>(dst_offset));
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+      GetOGLGfx()->RestoreFramebufferBinding();
+      const PendingRead read{dst_offset,
+                             static_cast<size_t>(src_rect.GetHeight() - 1) * m_config.GetStride() +
+                                 static_cast<size_t>(src_rect.GetWidth()) * m_texel_size,
+                             static_cast<u32>(src_rect.GetWidth()),
+                             static_cast<u32>(src_rect.GetHeight()), bgra};
+      // The same area again (a tile refreshed every frame but not read): fetched once.
+      if (std::none_of(m_pending_reads.begin(), m_pending_reads.end(), [&](const PendingRead& r) {
+            return r.offset == read.offset && r.size == read.size && r.bgra == read.bgra;
+          }))
+      {
+        m_pending_reads.push_back(read);
+      }
+      if (m_fence != nullptr)
+        glDeleteSync(m_fence);
+      m_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      m_needs_flush = true;
+      return;
+    }
     glReadPixels(src_rect.left, src_rect.top, src_rect.GetWidth(), src_rect.GetHeight(),
                  bgra ? GL_RGBA : GetGLFormatForTextureFormat(src->GetFormat()),
                  GetGLTypeForTextureFormat(src->GetFormat()), m_client_memory.get() + dst_offset);
@@ -626,7 +684,10 @@ void OGLStagingTexture::CopyToTexture(const MathUtil::Rectangle<int>& src_rect,
 
   if (m_client_memory)
   {
-    // Upload straight from CPU memory (see UseClientMemoryStagingBuffers).
+    // Upload straight from CPU memory (see UseClientMemoryStagingBuffers), with any readbacks
+    // into it fetched first.
+    if (!m_pending_reads.empty())
+      Flush();
     const GLenum target = gltex->GetGLTarget();
     glActiveTexture(GL_MUTABLE_TEXTURE_INDEX);
     glBindTexture(target, gltex->GetGLTextureId());
@@ -685,6 +746,39 @@ void OGLStagingTexture::CopyToTexture(const MathUtil::Rectangle<int>& src_rect,
 
 void OGLStagingTexture::Flush()
 {
+  if (m_client_memory)
+  {
+    // Fetch the readbacks made into the pixel pack buffer (see UseReadbackBuffers).
+    if (!m_pending_reads.empty())
+    {
+      Common::WebStats::ScopedTimer timer(Common::WebStats::readback_us);
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, m_buffer_name);
+      for (const PendingRead& read : m_pending_reads)
+      {
+        char* const dst = m_client_memory.get() + read.offset;
+#ifdef __EMSCRIPTEN__
+        emscripten_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, static_cast<GLintptr>(read.offset),
+                                      static_cast<GLsizeiptr>(read.size), dst);
+#endif
+        if (!read.bgra)
+          continue;
+        for (u32 y = 0; y < read.height; y++)
+        {
+          u8* row = reinterpret_cast<u8*>(dst) + static_cast<size_t>(y) * m_config.GetStride();
+          for (u32 x = 0; x < read.width; x++)
+            std::swap(row[x * 4], row[x * 4 + 2]);
+        }
+      }
+      glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+      m_pending_reads.clear();
+    }
+    if (m_fence != nullptr)
+      glDeleteSync(m_fence);
+    m_fence = nullptr;
+    m_needs_flush = false;
+    return;
+  }
+
   // No-op when not using buffer storage, as the transfers happen on Map().
   // m_fence will always be zero in this case.
   if (m_fence == nullptr)

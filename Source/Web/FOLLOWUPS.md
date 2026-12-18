@@ -912,3 +912,26 @@ Left: the check itself still costs a little in The Simpsons Game. Loops that rea
 hardware register while waiting (the usual VI or DSP polling) aren't skipped: their rounds aren't
 the same. Mario Kart Wii and Wii Sports don't wait like this, so they need the general ideas of
 sections 10, 12 and 14.
+
+## 23. Super Mario Galaxy: readbacks into a pixel pack buffer (2026-12-18)
+
+Galaxy is the slowest of the seven games measured (about 106% uncapped on the Dell). A profile in
+the castle courtyard (`smg_play`, 12 s) had the video thread spending 42% in one glReadPixels: the
+EFB peek cache's refresh at the end of every frame (FramebufferManager::RefreshPeekCache), which
+waited for the GPU to finish the frame. The CPU thread spent 25% idle, waiting for the video thread.
+
+Staging textures there now read into a pixel pack buffer, and the data is fetched with
+getBufferSubData only when something reads it (OGLStagingTexture::Flush; `DOLPHIN_WEB_SYNC_READBACK`
+for the old synchronous read). The 5 s of readPixels per 12 s are gone. But Galaxy peeks the depth
+about once a frame right after the refresh, so that fetch now waits instead: 3.1 ms a peek on
+average, and the fence was never signaled by then in 2,400 peeks. Result (3 pairs): 108.0% ->
+110.4%; Brawl and Mario Kart Wii unchanged. Games whose EFB copies go to RAM (with DeferEFBCopies)
+should gain more, as their copies are now read only when needed; not measured yet.
+
+What limits Galaxy now (Dell, uncapped): the CPU thread runs game code about 65% of the time and
+waits the rest, for depth peeks (2.2 s per 12 s) and for the video thread when the game idles
+(2.3 s, SyncOnSkipIdle). The GPU was 52% busy and Chrome's GPU process 66% of one core, so neither
+is saturated: the wait is the frame's latency through the GPU process and the GPU. Flushing every
+N draws (15, 50, 200) didn't shorten it. Left: serving a peek from the previous frame's data when
+the new one isn't ready would remove most of the wait, but changes what the game sees (not exact),
+so it would have to be an option.

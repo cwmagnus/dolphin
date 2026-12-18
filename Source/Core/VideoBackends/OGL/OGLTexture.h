@@ -100,6 +100,17 @@ private:
   // Set when the staging texture lives in CPU memory instead of a GL buffer (WebGL 2).
   // m_map_pointer then always points into it.
   std::unique_ptr<char[]> m_client_memory;
+
+  // Readbacks into m_buffer_name not yet fetched into m_client_memory (see UseReadbackBuffers).
+  struct PendingRead
+  {
+    size_t offset;
+    size_t size;
+    u32 width;
+    u32 height;
+    bool bgra;
+  };
+  std::vector<PendingRead> m_pending_reads;
 };
 
 class OGLFramebuffer final : public AbstractFramebuffer
