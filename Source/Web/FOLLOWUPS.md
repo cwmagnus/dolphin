@@ -947,3 +947,24 @@ GPU is long done. Peeks after the game has drawn over a tile still read it at on
 invalidation (a state load) drops the earlier copies. Galaxy (3 pairs): 111.1% -> 118.1%, with the
 picture and the pointer right; Brawl, Mario Kart Wii and Xenoblade unchanged. Not exact: the game
 sees the EFB a frame late, so it stays an option.
+
+## 24. More games profiled: Strikers and Mario Party 9 (2026-12-18)
+
+New gameplay states on the test machine (library and page 1's captures): `strikers_match`
+(strikers.rvz, a Domination match, Mario against Luigi) and `mp9_minigame` (mp9.rvz, Free Play's
+Chain Event, four players split screen; it ends after about a minute, so measure early).
+GoldenEye 007, Wii Sports Resort, Metroid: Other M and Animal Crossing: City Folk are in the
+library without states (GoldenEye's menus take the GameCube pad: the page's X is A).
+
+- Mario Strikers Charged, 117.6% uncapped: bound by game code (86% of the CPU thread in JIT code,
+  4152 functions, the 20 hottest 18% of it); the video thread is half idle. Nothing game-specific.
+- Mario Party 9, 122 - 183% depending on the moment: the CPU thread waits for the video thread 66%
+  of the time, and the video thread spends 53% in getBufferSubData, writing its EFB copies to RAM
+  at the game's sync points (a token or draw done right after the copies, every frame).
+  Tried, no gain, reverted: with the late option, writing at a sync point only the copies from
+  earlier frames (and writing an earlier frame's copy instead of discarding it when a new one
+  covers it): 121.4% -> 122.3%. So the wait doesn't depend on how old the data is: a
+  getBufferSubData has the video thread wait until Chrome's GPU process has worked through all it
+  was sent so far (the fence was never signaled at fetch time in Galaxy either, section 23).
+  Only a fetch the browser finishes on its own would avoid that, which means returning to the
+  event loop between the copy and its use: a research project (or WebGPU's mapAsync).

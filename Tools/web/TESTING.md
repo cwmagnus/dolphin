@@ -73,8 +73,9 @@ Gameplay states of other games, for speed in more than one game (`web-speed.sh -
 S`), all saved on page 1 and in the library: `simpsons_play` (simpsons.rvz; a game that waits a
 lot, see FOLLOWUPS section 22), `ws_tennis` (wiisports.rvz), `smg_play` (smg.rvz, the castle
 courtyard of a new file), `nsmbw_play` (nsmbw.rvz, World 1-1), `brawl_fight` (brawl.rvz, Link
-against a CPU on Battlefield, 1:50 left) and `xeno_field` (xeno.rvz, the first battlefield). The
-library also has these games without states yet: wsr, mp9, accf, strikers, goldeneye and otherm.
+against a CPU on Battlefield, 1:50 left), `xeno_field` (xeno.rvz, the first battlefield),
+`strikers_match` (strikers.rvz) and `mp9_minigame` (mp9.rvz; ends after about a minute). The
+library also has these games without states yet: wsr, accf, goldeneye and otherm.
 DKCR needs more than the page's keys to start its first level. Wii states can be over 64 MiB,
 which is why serve.mjs takes uploads up to 256 MiB.
 
