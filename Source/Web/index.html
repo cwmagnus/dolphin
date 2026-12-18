@@ -150,6 +150,11 @@
           <input type="checkbox" id="speedLimit" checked> Limit to normal speed
         </label>
       </div>
+      <div class="row" style="margin-top:4px">
+        <label for="latePeeks" title="Some games read back what they have drawn, for example where the pointer points in Super Mario Galaxy. In the browser that means waiting for the graphics card to finish the frame. With this the game gets the previous frame's picture instead when the new one isn't ready: about 8% faster in Super Mario Galaxy, and no difference in games that don't read it. Not exact: something can react a frame late. Takes effect when a game starts.">
+          <input type="checkbox" id="latePeeks"> Read the picture a frame late (faster)
+        </label>
+      </div>
       <div class="row" style="margin-top:8px">
         <label for="volume" title="How loud the game's sound is; all the way left is silent. Can be changed while a game runs. A browser only lets a page make sound after a click or a key press in it.">Volume</label>
         <input type="range" id="volume" min="0" max="100" value="100">

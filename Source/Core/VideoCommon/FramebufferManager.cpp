@@ -7,9 +7,9 @@
 #include <memory>
 
 #include "Common/ChunkFile.h"
-#include "Common/WebStats.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#include "Common/WebStats.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/System.h"
 #include "VideoCommon/AbstractFramebuffer.h"
@@ -477,6 +477,32 @@ MathUtil::Rectangle<int> FramebufferManager::GetEFBCacheTileRect(u32 tile_index)
       std::min(start_y + m_efb_cache_tile_size, static_cast<u32>(EFB_HEIGHT)));
 }
 
+namespace
+{
+// Graphics.Hacks.EFBAccessLatePeeks (the page's "Read the picture a frame late"): a peek at a tile
+// whose copy at the end of the last frame hasn't been fetched yet answers from the copy before it
+// (one frame older) instead of waiting for the GPU to finish the frame. That copy is fetched at the
+// next refresh, when the GPU is long done. Not exact: the game sees the EFB one frame late. Peeks
+// after the game has drawn over a tile still read it at once, as without this.
+bool LatePeeks()
+{
+  return g_ActiveConfig.bEFBAccessLatePeeks;
+}
+}  // namespace
+
+void FramebufferManager::FetchEFBCache(EFBCacheData& data)
+{
+  if (!data.needs_flush)
+    return;
+  data.readback_texture->Flush();
+  data.needs_flush = false;
+  for (EFBCacheTile& tile : data.tiles)
+  {
+    tile.has_earlier |= tile.unfetched;
+    tile.unfetched = false;
+  }
+}
+
 u32 FramebufferManager::PeekEFBColor(u32 x, u32 y)
 {
   // The y coordinate here assumes upper-left origin, but the readback texture is lower-left in GL.
@@ -487,13 +513,11 @@ u32 FramebufferManager::PeekEFBColor(u32 x, u32 y)
   if (!IsEFBCacheTilePresent(false, x, y, &tile_index))
     PopulateEFBCache(false, tile_index);
 
-  m_efb_color_cache.tiles[tile_index].frame_access_mask |= 1;
+  EFBCacheTile& tile = m_efb_color_cache.tiles[tile_index];
+  tile.frame_access_mask |= 1;
 
-  if (m_efb_color_cache.needs_flush)
-  {
-    m_efb_color_cache.readback_texture->Flush();
-    m_efb_color_cache.needs_flush = false;
-  }
+  if (!(LatePeeks() && tile.unfetched && tile.has_earlier))
+    FetchEFBCache(m_efb_color_cache);
 
   u32 value;
   m_efb_color_cache.readback_texture->ReadTexel(x, y, &value);
@@ -510,13 +534,11 @@ float FramebufferManager::PeekEFBDepth(u32 x, u32 y)
   if (!IsEFBCacheTilePresent(true, x, y, &tile_index))
     PopulateEFBCache(true, tile_index);
 
-  m_efb_depth_cache.tiles[tile_index].frame_access_mask |= 1;
+  EFBCacheTile& tile = m_efb_depth_cache.tiles[tile_index];
+  tile.frame_access_mask |= 1;
 
-  if (m_efb_depth_cache.needs_flush)
-  {
-    m_efb_depth_cache.readback_texture->Flush();
-    m_efb_depth_cache.needs_flush = false;
-  }
+  if (!(LatePeeks() && tile.unfetched && tile.has_earlier))
+    FetchEFBCache(m_efb_depth_cache);
 
   float value;
   m_efb_depth_cache.readback_texture->ReadTexel(x, y, &value);
@@ -541,6 +563,13 @@ void FramebufferManager::RefreshPeekCache()
   {
     // The cache has already been refreshed.
     return;
+  }
+
+  // The copies of the last refresh go into the same buffer: fetch them first.
+  if (LatePeeks())
+  {
+    FetchEFBCache(m_efb_color_cache);
+    FetchEFBCache(m_efb_depth_cache);
   }
 
   bool flush_command_buffer = false;
@@ -576,6 +605,8 @@ void FramebufferManager::InvalidatePeekCache(bool forced)
       for (u32 i = 0; i < m_efb_color_cache.tiles.size(); i++)
       {
         m_efb_color_cache.tiles[i].present = false;
+        if (forced)
+          m_efb_color_cache.tiles[i].has_earlier = false;
       }
 
       m_efb_color_cache.needs_refresh = true;
@@ -591,6 +622,8 @@ void FramebufferManager::InvalidatePeekCache(bool forced)
       for (u32 i = 0; i < m_efb_depth_cache.tiles.size(); i++)
       {
         m_efb_depth_cache.tiles[i].present = false;
+        if (forced)
+          m_efb_depth_cache.tiles[i].has_earlier = false;
       }
 
       m_efb_depth_cache.needs_refresh = true;
@@ -765,9 +798,9 @@ bool FramebufferManager::CreateReadbackFramebuffer()
   }
 
   m_efb_color_cache.tiles.resize(total_tiles);
-  std::ranges::fill(m_efb_color_cache.tiles, EFBCacheTile{false, 0});
+  std::ranges::fill(m_efb_color_cache.tiles, EFBCacheTile{false, 0, false, false});
   m_efb_depth_cache.tiles.resize(total_tiles);
-  std::ranges::fill(m_efb_depth_cache.tiles, EFBCacheTile{false, 0});
+  std::ranges::fill(m_efb_depth_cache.tiles, EFBCacheTile{false, 0, false, false});
 
   return true;
 }
@@ -842,16 +875,11 @@ void FramebufferManager::PopulateEFBCache(bool depth, u32 tile_index, bool async
     data.readback_texture->CopyFromTexture(src_texture, rect, 0, 0, rect);
   }
 
+  data.needs_flush = true;
+  data.tiles[tile_index].unfetched = true;
   // Wait until the copy is complete.
   if (!async)
-  {
-    data.readback_texture->Flush();
-    data.needs_flush = false;
-  }
-  else
-  {
-    data.needs_flush = true;
-  }
+    FetchEFBCache(data);
   data.has_active_tiles = true;
   data.out_of_date = false;
   data.tiles[tile_index].present = true;

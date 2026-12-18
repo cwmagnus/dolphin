@@ -286,6 +286,9 @@ struct VideoConfig final
   // Hacks
   bool bEFBAccessEnable = false;
   bool bEFBAccessDeferInvalidation = false;
+  // A peek at a tile copied at the end of the last frame and not fetched yet answers from the copy
+  // before it instead of waiting for the GPU (FramebufferManager). Not exact.
+  bool bEFBAccessLatePeeks = false;
   bool bPerfQueriesEnable = false;
   bool bBBoxEnable = false;
   bool bCPUCull = false;

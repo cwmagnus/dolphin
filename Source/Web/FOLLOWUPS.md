@@ -932,6 +932,12 @@ What limits Galaxy now (Dell, uncapped): the CPU thread runs game code about 65%
 waits the rest, for depth peeks (2.2 s per 12 s) and for the video thread when the game idles
 (2.3 s, SyncOnSkipIdle). The GPU was 52% busy and Chrome's GPU process 66% of one core, so neither
 is saturated: the wait is the frame's latency through the GPU process and the GPU. Flushing every
-N draws (15, 50, 200) didn't shorten it. Left: serving a peek from the previous frame's data when
-the new one isn't ready would remove most of the wait, but changes what the game sees (not exact),
-so it would have to be an option.
+N draws (15, 50, 200) didn't shorten it.
+
+So there is now an option, off by default: `Graphics.Hacks.EFBAccessLatePeeks`, the page's "Read the
+picture a frame late (faster)". A peek at a tile whose copy from the end of the last frame hasn't
+been fetched yet answers from the copy before it, which is fetched at the next refresh when the
+GPU is long done. Peeks after the game has drawn over a tile still read it at once; a forced
+invalidation (a state load) drops the earlier copies. Galaxy (3 pairs): 111.1% -> 118.1%, with the
+picture and the pointer right; Brawl, Mario Kart Wii and Xenoblade unchanged. Not exact: the game
+sees the EFB a frame late, so it stays an option.

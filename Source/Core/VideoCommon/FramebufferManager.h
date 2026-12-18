@@ -143,6 +143,10 @@ protected:
   {
     bool present;
     u8 frame_access_mask;
+    // For late peeks (see LatePeeks): the tile was copied since the last fetch, and the readback
+    // texture holds an earlier copy of it that a peek may use instead of waiting for the new one.
+    bool unfetched;
+    bool has_earlier;
   };
 
   // EFB cache - for CPU EFB access
@@ -159,6 +163,9 @@ protected:
     bool needs_refresh;
     bool needs_flush;
   };
+
+  // Fetches the copies made so far into the readback texture (EFBCacheData::needs_flush).
+  void FetchEFBCache(EFBCacheData& data);
 
   bool CreateEFBFramebuffer(int efb_scale);
   void DestroyEFBFramebuffer();

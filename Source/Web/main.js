@@ -15,7 +15,7 @@ const $ = (id) => document.getElementById(id);
 const ui = {
   status: $('status'), library: $('library'), importButton: $('import'), file: $('file'),
   progress: $('progress'), backend: $('backend'), threading: $('threading'), extension: $('extension'), speedLimit: $('speedLimit'), volume: $('volume'), soundStatus: $('soundStatus'), soundLevel: $('soundLevel'),
-  shaders: $('shaders'), log: $('log'), boot: $('boot'), stop: $('stop'),
+  shaders: $('shaders'), latePeeks: $('latePeeks'), log: $('log'), boot: $('boot'), stop: $('stop'),
   title: $('title'), stats: $('stats'), screen: $('screen'), notice: $('notice'),
 };
 
@@ -224,6 +224,7 @@ function updateButtons() {
   ui.backend.disabled = running || finished;
   ui.threading.disabled = running || finished;
   ui.shaders.disabled = running || finished;
+  ui.latePeeks.disabled = running || finished;
   ui.extension.disabled = running || finished;
   if (!running && !finished) ui.threading.value = localStorage.getItem(threadingKey()) ?? '';
   if (!running && !finished) ui.extension.value = localStorage.getItem(extensionKey()) ?? '';
@@ -398,6 +399,13 @@ ui.shaders.value = localStorage.getItem(SHADERS_KEY) ??
      compilesInBackground() ? 'uber' : '');
 ui.shaders.addEventListener('change', () => localStorage.setItem(SHADERS_KEY, ui.shaders.value));
 
+// EFB peeks may answer from the previous frame instead of waiting for the GPU (FramebufferManager,
+// Graphics.Hacks.EFBAccessLatePeeks). Off by default: not exact.
+const LATE_PEEKS_KEY = 'dolphin.latePeeks';
+ui.latePeeks.checked = localStorage.getItem(LATE_PEEKS_KEY) === 'on';
+ui.latePeeks.addEventListener('change', () =>
+  localStorage.setItem(LATE_PEEKS_KEY, ui.latePeeks.checked ? 'on' : 'off'));
+
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
 function boot(state = null) {
   if (!selectedGame || running) return;
@@ -433,6 +441,7 @@ function boot(state = null) {
     ...(SOUND ? ['--config', 'Dolphin.DSP.Backend=Web'] : []),
     ...(SHADER_MODES[ui.shaders.value] ?
         ['--config', `Graphics.Settings.ShaderCompilationMode=${SHADER_MODES[ui.shaders.value]}`] : []),
+    ...(ui.latePeeks.checked ? ['--config', 'Graphics.Hacks.EFBAccessLatePeeks=True'] : []),
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
