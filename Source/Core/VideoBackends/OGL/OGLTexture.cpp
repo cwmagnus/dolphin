@@ -139,12 +139,12 @@ constexpr bool UseClientMemoryStagingBuffers()
 // the GPU when it asks for a copy that is read later, such as the EFB peek cache's refresh at the
 // end of a frame (which took 40% of the video thread in Super Mario Galaxy). A fence lets the
 // browser fetch the data on its own once the GPU is done, if the thread returns to its event loop
-// (it does at every present) in between. $DOLPHIN_WEB_SYNC_READBACK reads straight into the CPU
+// (it does at every present) in between. $DOLPHIN_WEB_SYNC_STAGING reads straight into the CPU
 // memory as before.
 bool UseReadbackBuffers()
 {
   static const bool enabled =
-      UseClientMemoryStagingBuffers() && std::getenv("DOLPHIN_WEB_SYNC_READBACK") == nullptr;
+      UseClientMemoryStagingBuffers() && std::getenv("DOLPHIN_WEB_SYNC_STAGING") == nullptr;
   return enabled;
 }
 

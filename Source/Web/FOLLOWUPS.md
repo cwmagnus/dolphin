@@ -921,7 +921,7 @@ EFB peek cache's refresh at the end of every frame (FramebufferManager::RefreshP
 waited for the GPU to finish the frame. The CPU thread spent 25% idle, waiting for the video thread.
 
 Staging textures there now read into a pixel pack buffer, and the data is fetched with
-getBufferSubData only when something reads it (OGLStagingTexture::Flush; `DOLPHIN_WEB_SYNC_READBACK`
+getBufferSubData only when something reads it (OGLStagingTexture::Flush; `DOLPHIN_WEB_SYNC_STAGING`
 for the old synchronous read). The 5 s of readPixels per 12 s are gone. But Galaxy peeks the depth
 about once a frame right after the refresh, so that fetch now waits instead: 3.1 ms a peek on
 average, and the fence was never signaled by then in 2,400 peeks. Result (3 pairs): 108.0% ->
