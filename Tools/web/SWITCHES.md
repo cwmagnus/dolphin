@@ -89,6 +89,7 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `NO_SINGLE_CORE_TIMING_DEFAULT` | Games whose settings ask for single core run in single core, not in dual core with single-core timing |
 | `NO_DIRECT` | Present frames by readback instead of drawing into the canvas |
 | `SYNC_STAGING` | Readbacks (EFB peeks, EFB copies to RAM) straight into CPU memory, waiting for the GPU, instead of into a pixel pack buffer fetched when read |
+| `GAME_EFB_COPIES` | Mario Party 9 writes its EFB copies to RAM, as its game settings ask, instead of keeping them on the GPU |
 | `DBAT_CLEAR` | Drop all compiled code whenever a game changes its data mapping (a freeze in Mario Kart Wii ten seconds in) |
 | `COARSE_SLEEP` | Ordinary sleeps for frame timing: late frames where the browser rounds them up to 15.6 ms (Chrome on Windows) |
 | `OLD_MIXER` | Dolphin's own sound buffer: short, and it repeats or skips sound when the game stalls |

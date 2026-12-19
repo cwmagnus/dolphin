@@ -122,6 +122,27 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
                            "single-core timing");
     }
   }
+
+  // EFB copies kept on the GPU for Mario Party 9, whose settings ask for them in RAM too
+  // (EFBToTextureEnable = False, since 2015, reason not recorded). On WebGL each sync point that
+  // writes them to RAM waits about 7 ms for the browser's GPU process: its minigames run 2.5 times
+  // as fast without. Played: the hub, menus, a Party board with its turns, minigame previews,
+  // two minigames and their results, the Home menu over the game. A choice on the command line
+  // (config=Graphics.Hacks.EFBToTextureEnable=...) wins, and DOLPHIN_WEB_GAME_EFB_COPIES=1 keeps
+  // the game's setting.
+  {
+    const std::shared_ptr<Config::Layer> command_line =
+        Config::GetLayer(Config::LayerType::CommandLine);
+    const bool chosen =
+        command_line && command_line->Exists(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM.GetLocation());
+    const char* const keep = std::getenv("DOLPHIN_WEB_GAME_EFB_COPIES");
+    if (!chosen && !(keep && keep[0] == '1') && StartUp.GetGameID().starts_with("SSQ") &&
+        !Config::Get(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM))
+    {
+      Config::SetCurrent(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
+      NOTICE_LOG_FMT(BOOT, "EFB copies stay on the GPU for this game on the web");
+    }
+  }
 #endif
 
   // Override out-of-region languages/countries to prevent games from crashing or behaving oddly

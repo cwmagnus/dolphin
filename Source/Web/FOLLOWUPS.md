@@ -978,3 +978,11 @@ library without states (GoldenEye's menus take the GameCube pad: the page's X is
   stay. Without its game setting (EFBToTextureEnable = False, from 2015, reason not recorded; the
   wiki lists none), the minigame runs at 307%, and the title, attract demo, hub and minigame
   looked right. 161 games force EFB copies to RAM, many for known effects, so that isn't changed.
+
+  Then (2026-12-19) Mario Party 9's own setting: played with EFBToTextureEnable = True (the page's
+  writeGameSettings): the hub, menus, a Party board on Toad Road with its turns, the minigame
+  roulette's previews, two minigames (Chain Event, Tumble Temple) and their results with the
+  blurred copy of the minigame behind them, and the Home menu over the game (a copy too). All
+  right. So on the web its copies now stay on the GPU (BootManager; `DOLPHIN_WEB_GAME_EFB_COPIES`
+  keeps the game's setting, and a command-line choice wins): 131.4% -> 288.0% in the minigame
+  (3 pairs). Not played: the other boards, Solo, Museum, Extras.
