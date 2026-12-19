@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,6 +88,10 @@ public:
   static std::unique_ptr<OGLStagingTexture> Create(StagingTextureType type,
                                                    const TextureConfig& config);
 
+  // Flushes them all; with readback buffers (WebGL 2), their pending reads are fetched in one
+  // getBufferSubData.
+  static void FlushTogether(std::span<AbstractStagingTexture* const> textures);
+
 private:
   OGLStagingTexture(StagingTextureType type, const TextureConfig& config, GLenum target,
                     GLuint buffer_name, size_t buffer_size, char* map_ptr, size_t map_stride);
@@ -111,6 +116,8 @@ private:
     bool bgra;
   };
   std::vector<PendingRead> m_pending_reads;
+  // Swaps red and blue of a fetched read of a BGRA8 texture (WebGL 2 reads RGBA only).
+  void SwapRedBlue(const PendingRead& read);
 };
 
 class OGLFramebuffer final : public AbstractFramebuffer

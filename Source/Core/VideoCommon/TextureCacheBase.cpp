@@ -1478,14 +1478,14 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
   // TODO: This doesn't hash GB tiles for preloaded RGBA8 textures (instead, it's hashing more data
   // from the low tmem bank than it should)
   base_hash = TextureHash(texture_info.GetData(), texture_info.GetTextureSize(),
-                                textureCacheSafetyColorSampleSize);
+                          textureCacheSafetyColorSampleSize);
   u32 palette_size = 0;
   if (texture_info.GetPaletteSize())
   {
     palette_size = *texture_info.GetPaletteSize();
     full_hash =
         base_hash ^ TextureHash(texture_info.GetTlutAddress(), *texture_info.GetPaletteSize(),
-                                      textureCacheSafetyColorSampleSize);
+                                textureCacheSafetyColorSampleSize);
   }
   else
   {
@@ -2418,6 +2418,13 @@ void TextureCacheBase::FlushEFBCopies()
 {
   if (m_pending_efb_copies.empty())
     return;
+
+  // Fetch them together first (OGL on WebGL 2 does it in one round trip to the GPU process).
+  std::vector<AbstractStagingTexture*> staging;
+  staging.reserve(m_pending_efb_copies.size());
+  for (auto& entry : m_pending_efb_copies)
+    staging.push_back(entry->pending_efb_copy.get());
+  g_gfx->FlushStagingTextures(staging);
 
   for (auto& entry : m_pending_efb_copies)
     FlushEFBCopy(entry.get());

@@ -968,3 +968,13 @@ library without states (GoldenEye's menus take the GameCube pad: the page's X is
   was sent so far (the fence was never signaled at fetch time in Galaxy either, section 23).
   Only a fetch the browser finishes on its own would avoid that, which means returning to the
   event loop between the copy and its use: a research project (or WebGPU's mapAsync).
+
+  Measured then (a counter in FlushEFBCopies): about 4 EFB copies per sync point; the first
+  getBufferSubData waited 7.1 ms on average, each further one 0.8 ms (a round trip to the GPU
+  process). So they are now fetched together: OGLStagingTexture::FlushTogether gathers the pending
+  reads of all of a sync point's copies into one buffer on the GPU (copyBufferSubData) and fetches
+  it with one getBufferSubData (AbstractGfx::FlushStagingTextures, from FlushEFBCopies). Mario
+  Party 9 (3 pairs): 124.7% -> 133.6%; Galaxy and Mario Kart Wii unchanged. The 7 ms per sync
+  stay. Without its game setting (EFBToTextureEnable = False, from 2015, reason not recorded; the
+  wiki lists none), the minigame runs at 307%, and the title, attract demo, hub and minigame
+  looked right. 161 games force EFB copies to RAM, many for known effects, so that isn't changed.

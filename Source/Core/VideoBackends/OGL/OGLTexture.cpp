@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include "Common/Assert.h"
@@ -22,6 +23,10 @@
 // WebGL 2 only (OpenGL ES 3 has no glGetBufferSubData), so not in the loaded function table.
 extern "C" void emscripten_glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
                                               void* data);
+// Not in the loaded function table either (Dolphin doesn't use it elsewhere).
+extern "C" void emscripten_glCopyBufferSubData(GLenum read_target, GLenum write_target,
+                                               GLintptr read_offset, GLintptr write_offset,
+                                               GLsizeiptr size);
 #endif
 
 namespace OGL
@@ -760,14 +765,7 @@ void OGLStagingTexture::Flush()
         emscripten_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, static_cast<GLintptr>(read.offset),
                                       static_cast<GLsizeiptr>(read.size), dst);
 #endif
-        if (!read.bgra)
-          continue;
-        for (u32 y = 0; y < read.height; y++)
-        {
-          u8* row = reinterpret_cast<u8*>(dst) + static_cast<size_t>(y) * m_config.GetStride();
-          for (u32 x = 0; x < read.width; x++)
-            std::swap(row[x * 4], row[x * 4 + 2]);
-        }
+        SwapRedBlue(read);
       }
       glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
       m_pending_reads.clear();
@@ -791,6 +789,94 @@ void OGLStagingTexture::Flush()
   glDeleteSync(m_fence);
   m_fence = nullptr;
   m_needs_flush = false;
+}
+
+void OGLStagingTexture::SwapRedBlue(const PendingRead& read)
+{
+  if (!read.bgra)
+    return;
+  for (u32 y = 0; y < read.height; y++)
+  {
+    u8* row = reinterpret_cast<u8*>(m_client_memory.get() + read.offset) +
+              static_cast<size_t>(y) * m_config.GetStride();
+    for (u32 x = 0; x < read.width; x++)
+      std::swap(row[x * 4], row[x * 4 + 2]);
+  }
+}
+
+void OGLStagingTexture::FlushTogether(std::span<AbstractStagingTexture* const> textures)
+{
+#ifdef __EMSCRIPTEN__
+  // Each getBufferSubData waits for the GPU process to get through everything sent before it. The
+  // first of a batch waits for the frame's work anyway, but each further one is another round trip
+  // (0.8 ms each against 7 ms for the first, at Mario Party 9's sync points, which write about 4
+  // EFB copies to RAM). So the reads are gathered into one buffer on the GPU and fetched at once.
+  std::vector<OGLStagingTexture*> batch;
+  size_t total = 0;
+  for (AbstractStagingTexture* texture : textures)
+  {
+    auto* const staging = static_cast<OGLStagingTexture*>(texture);
+    if (!staging || staging->m_pending_reads.empty())
+      continue;
+    batch.push_back(staging);
+    for (const PendingRead& read : staging->m_pending_reads)
+      total += read.size;
+  }
+  if (batch.size() >= 2)
+  {
+    Common::WebStats::ScopedTimer timer(Common::WebStats::readback_us);
+    static GLuint gather = 0;
+    static size_t gather_size = 0;
+    static std::vector<char> fetched;
+    if (gather == 0)
+      glGenBuffers(1, &gather);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, gather);
+    if (total > gather_size)
+    {
+      gather_size = total;
+      glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(gather_size), nullptr,
+                   GL_STREAM_READ);
+    }
+    size_t cursor = 0;
+    for (OGLStagingTexture* staging : batch)
+    {
+      glBindBuffer(GL_COPY_READ_BUFFER, staging->m_buffer_name);
+      for (const PendingRead& read : staging->m_pending_reads)
+      {
+        emscripten_glCopyBufferSubData(
+            GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(read.offset),
+            static_cast<GLintptr>(cursor), static_cast<GLsizeiptr>(read.size));
+        cursor += read.size;
+      }
+    }
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    fetched.resize(total);
+    emscripten_glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(total),
+                                  fetched.data());
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    cursor = 0;
+    for (OGLStagingTexture* staging : batch)
+    {
+      for (const PendingRead& read : staging->m_pending_reads)
+      {
+        std::memcpy(staging->m_client_memory.get() + read.offset, fetched.data() + cursor,
+                    read.size);
+        cursor += read.size;
+        staging->SwapRedBlue(read);
+      }
+      staging->m_pending_reads.clear();
+      if (staging->m_fence != nullptr)
+        glDeleteSync(staging->m_fence);
+      staging->m_fence = nullptr;
+      staging->m_needs_flush = false;
+    }
+  }
+#endif
+  for (AbstractStagingTexture* texture : textures)
+  {
+    if (texture && texture->NeedsFlush())
+      texture->Flush();
+  }
 }
 
 bool OGLStagingTexture::Map()

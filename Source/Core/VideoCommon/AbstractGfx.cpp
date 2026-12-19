@@ -6,6 +6,7 @@
 #include "Common/Assert.h"
 
 #include "VideoCommon/AbstractFramebuffer.h"
+#include "VideoCommon/AbstractStagingTexture.h"
 #include "VideoCommon/AbstractTexture.h"
 #include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/FramebufferManager.h"
@@ -185,4 +186,13 @@ bool AbstractGfx::UseGeometryShaderForUI() const
   // instead drawing twice and the eye selected by glDrawBuffer() (see Presenter::RenderXFBToScreen)
   return g_ActiveConfig.stereo_mode == StereoMode::QuadBuffer &&
          !g_backend_info.bUsesExplictQuadBuffering;
+}
+
+void AbstractGfx::FlushStagingTextures(std::span<AbstractStagingTexture* const> textures)
+{
+  for (AbstractStagingTexture* texture : textures)
+  {
+    if (texture && texture->NeedsFlush())
+      texture->Flush();
+  }
 }

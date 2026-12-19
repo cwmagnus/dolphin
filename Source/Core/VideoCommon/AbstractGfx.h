@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 #include <vector>
 
 class AbstractFramebuffer;
@@ -161,6 +162,8 @@ public:
 
   virtual void Flush() {}
   virtual void WaitForGPUIdle() {}
+  // Flush() of each staging texture that needs it, which a backend may do together.
+  virtual void FlushStagingTextures(std::span<AbstractStagingTexture* const> textures);
 
   // Shaders and pipelines created between these two calls may finish compiling at
   // EndShaderBatch, when the backend can compile them at the same time (WebGL). None of them is

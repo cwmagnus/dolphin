@@ -30,6 +30,7 @@ public:
   size_t GetTexelSize() const { return m_texel_size; }
 
   bool IsMapped() const { return m_map_pointer != nullptr; }
+  bool NeedsFlush() const { return m_needs_flush; }
   char* GetMappedPointer() const { return m_map_pointer; }
   size_t GetMappedStride() const { return m_map_stride; }
   // Copies from the GPU texture object to the staging texture, which can be mapped/read by the CPU.

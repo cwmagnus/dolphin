@@ -66,6 +66,7 @@ public:
   void EndUtilityDrawing() override;
 
   void Flush() override;
+  void FlushStagingTextures(std::span<AbstractStagingTexture* const> textures) override;
   void WaitForGPUIdle() override;
   void BeginShaderBatch() override;
   void EndShaderBatch() override;

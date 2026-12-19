@@ -515,6 +515,11 @@ void OGLGfx::OnConfigChanged(u32 bits)
     g_sampler_cache->Clear();
 }
 
+void OGLGfx::FlushStagingTextures(std::span<AbstractStagingTexture* const> textures)
+{
+  OGLStagingTexture::FlushTogether(textures);
+}
+
 void OGLGfx::Flush()
 {
   // ensure all commands are sent to the GPU.
