@@ -37,7 +37,7 @@ if [ $node = 1 ]; then
 fi
 
 from=${from:-$REPO/build/wasm-release/Binaries}
-files=("$from"/dolphin-emu-nogui.* "$from"/index.html "$from"/main.js "$from"/slowlog.js "$from"/jit-warmup-worker.js "$from"/audio-worklet.js)
+files=("$from"/dolphin-emu-nogui.* "$from"/index.html "$from"/main.js "$from"/slowlog.js "$from"/embed.js "$from"/dolphin-embed.js "$from"/embed-example.html "$from"/jit-warmup-worker.js "$from"/audio-worklet.js)
 web=$(winpath "$DOLPHIN_DELL_WEB")
 stage=builds/${as:-_deploy}
 dell "mkdir $web\\$(winpath "$stage") 2>nul" > /dev/null

@@ -176,13 +176,17 @@ async function importGame(file) {
   return imported;
 }
 
-// Copies a game the development server offers at library/<name> (serve.py --library DIR).
-async function importFromServer(name) {
-  const response = await fetch(`library/${encodeURIComponent(name)}`);
-  if (!response.ok) throw new Error(`library/${name}: ${response.status}`);
+// Copies a game from `url` into the library as `name`, e.g. one the development server offers
+// at library/<name> (serve.py --library DIR), or the one an embedding page names (embed.js).
+async function importFromUrl(url, name) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const size = Number(response.headers.get('Content-Length'));
   if (!await importGame({ name, size, stream: () => response.body }))
     throw new Error(`${name} could not be imported (see the log).`);
+}
+async function importFromServer(name) {
+  return importFromUrl(`library/${encodeURIComponent(name)}`, name);
 }
 
 // ---- Display ---------------------------------------------------------------------------------
@@ -406,6 +410,9 @@ ui.latePeeks.checked = localStorage.getItem(LATE_PEEKS_KEY) === 'on';
 ui.latePeeks.addEventListener('change', () =>
   localStorage.setItem(LATE_PEEKS_KEY, ui.latePeeks.checked ? 'on' : 'off'));
 
+// More --config settings for the next start, as "Section.Key=Value" (see embed.js).
+let extraBootConfig = [];
+
 // `state` names a save state in User/StateSaves to boot into (also ?state=NAME).
 function boot(state = null) {
   if (!selectedGame || running) return;
@@ -444,6 +451,8 @@ function boot(state = null) {
     ...(ui.latePeeks.checked ? ['--config', 'Graphics.Hacks.EFBAccessLatePeeks=True'] : []),
     // Show Dolphin's log for the main subsystems in the page's log panel.
     ...LOG_TYPES.flatMap((type) => ['--config', `Logger.Logs.${type}=True`]),
+    // Settings an embedding page gives (embed.js), e.g. Graphics.Settings.InternalResolution=2
+    ...extraBootConfig.flatMap((c) => ['--config', c]),
     // Extra settings for testing, e.g. ?config=Graphics.Hacks.XFBToTextureEnable=False
     ...new URLSearchParams(location.search).getAll('config').flatMap((c) => ['--config', c]),
     // Boot into a save state from User/StateSaves, e.g. ?state=xd-cutscene
@@ -820,7 +829,8 @@ async function encodePng(rgba, width, height) {
   return new Blob(parts, { type: 'image/png' });
 }
 
-window.dolphinScreenshot = async (name = 'screenshot', canvas = false) => {
+// The next frame as a PNG blob (see above).
+async function capturePng(canvas = false) {
   if (!running) throw new Error('Nothing is running.');
   const frame = await new Promise((resolve, reject) => {
     if (canvas && !screenTransferred) {
@@ -831,9 +841,11 @@ window.dolphinScreenshot = async (name = 'screenshot', canvas = false) => {
     }
     setTimeout(() => reject(new Error('No frame was rendered.')), 20000);
   });
-  const png = await encodePng(new Uint8Array(frame.buffer), frame.width, frame.height);
-  return uploadCapture(`${name}.png`, png);
-};
+  return encodePng(new Uint8Array(frame.buffer), frame.width, frame.height);
+}
+
+window.dolphinScreenshot = async (name = 'screenshot', canvas = false) =>
+  uploadCapture(`${name}.png`, await capturePng(canvas));
 
 // Uploads a file to the development server (serve.py saves it in captures/). Returns its path.
 async function uploadCapture(fileName, blob) {
@@ -842,10 +854,9 @@ async function uploadCapture(fileName, blob) {
   return (await response.json()).path;
 }
 
-// dolphinSaveState(name) saves a state to User/StateSaves/<name>.sav (persistent storage) and
-// uploads a copy to the development server, e.g. to load it in the Node.js build with
-// `--save_state`. Resolves to the uploaded path.
-window.dolphinSaveState = async (name = 'state') => {
+// Saves a state to User/StateSaves/<name>.sav (persistent storage). Resolves to the file once
+// Dolphin has written it.
+async function saveStateFile(name) {
   if (!running) throw new Error('Nothing is running.');
   Module.ccall('dolphin_web_save_state', null, ['string'], [`/opfs/User/StateSaves/${name}.sav`]);
   // The state is written in the background; wait until the file stops growing.
@@ -856,14 +867,19 @@ window.dolphinSaveState = async (name = 'state') => {
     try {
       const dir = await (await root.getDirectoryHandle('User')).getDirectoryHandle('StateSaves');
       const file = await (await dir.getFileHandle(`${name}.sav`)).getFile();
-      if (file.size > 0 && file.size === last) return uploadCapture(`${name}.sav`, file);
+      if (file.size > 0 && file.size === last) return file;
       last = file.size;
     } catch {
       // Not created yet.
     }
   }
   throw new Error('The state was not saved.');
-};
+}
+
+// dolphinSaveState(name) saves a state (saveStateFile) and uploads a copy to the development
+// server, e.g. to load it in the Node.js build with `--save_state`. Resolves to the uploaded path.
+window.dolphinSaveState = async (name = 'state') =>
+  uploadCapture(`${name}.sav`, await saveStateFile(name));
 
 // ---- Remote control (development) ----------------------------------------------------------------
 //

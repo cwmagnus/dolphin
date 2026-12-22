@@ -103,6 +103,13 @@
     #slowList button { padding: 1px 6px; font-size: 11px; }
     #slowText { width: 100%; height: 120px; margin-top: 8px; font: 11px ui-monospace, Consolas, monospace; }
     #notice.error { color: #f08a8a; }
+    /* ?embed (embed.js): only the picture, filling the frame; the embedding page has the rest. */
+    html.embed body { display: block; background: #000; }
+    html.embed aside, html.embed #toolbar, html.embed #slowPanel, html.embed #notice { display: none; }
+    html.embed main { height: 100vh; }
+    html.embed #stage { padding: 0; }
+    /* The whole frame: Dolphin letterboxes the picture to the game's own aspect ratio. */
+    html.embed #screen { width: 100vw; height: 100vh; aspect-ratio: auto; }
   </style>
 </head>
 <body>
@@ -220,5 +227,6 @@
   </main>
   <script src="main.js"></script>
   <script src="slowlog.js"></script>
+  <script src="embed.js"></script>
 </body>
 </html>

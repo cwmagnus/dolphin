@@ -135,7 +135,7 @@ if(EMSCRIPTEN)
     )
 
     # Copy the page next to the build output.
-    foreach(web_file index.html main.js slowlog.js jit-warmup-worker.js audio-worklet.js serve.py)
+    foreach(web_file index.html main.js slowlog.js embed.js dolphin-embed.js embed-example.html jit-warmup-worker.js audio-worklet.js serve.py)
       add_custom_command(TARGET dolphin-nogui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui>/${web_file}"
@@ -168,7 +168,7 @@ if(EMSCRIPTEN)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/profiling")
   target_link_options(dolphin-nogui-profiling PRIVATE --profiling-funcs)
   if(NOT DOLPHIN_WASM_ENVIRONMENT STREQUAL "node")
-    foreach(web_file index.html main.js slowlog.js jit-warmup-worker.js audio-worklet.js serve.py)
+    foreach(web_file index.html main.js slowlog.js embed.js dolphin-embed.js embed-example.html jit-warmup-worker.js audio-worklet.js serve.py)
       add_custom_command(TARGET dolphin-nogui-profiling POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_SOURCE_DIR}/Source/Web/${web_file}" "$<TARGET_FILE_DIR:dolphin-nogui-profiling>/${web_file}"

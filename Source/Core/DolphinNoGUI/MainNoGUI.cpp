@@ -24,12 +24,15 @@
 #endif
 
 #include "Common/FileUtil.h"
+#include "Common/NandPaths.h"
 #include "Common/ScopeGuard.h"
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
+#include "Core/HW/EXI/EXI.h"
 #include "Core/Host.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -404,10 +407,17 @@ EMSCRIPTEN_KEEPALIVE unsigned dolphin_web_malloc_in_use()
 // Saves a state to `path` (e.g. /opfs/User/StateSaves/name.sav). The file is written in the
 // background. Called by the page (dolphinSaveState in Source/Web/main.js) and by Node input
 // scripts (Tools/web/node-pre.js).
+// Whether a game is running or paused: states can be saved and loaded then.
+static bool IsRunningOrPaused(Core::System& system)
+{
+  const Core::State state = Core::GetState(system);
+  return state == Core::State::Running || state == Core::State::Paused;
+}
+
 EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
 {
   Core::QueueHostJob([path = std::string(path)](Core::System& system) {
-    if (!Core::IsRunning(system))
+    if (!IsRunningOrPaused(system))
       return;
     File::CreateFullPath(path);
     State::SaveAs(system, path);
@@ -415,8 +425,8 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
 }
 
 // Whether emulation is held to the game's own speed (50 or 60 frames per second) or runs as fast
-// as it can. Called by the page (the "Limit to normal speed" setting in Source/Web/main.js), also while
-// a game runs.
+// as it can. Called by the page (the "Limit to normal speed" setting in Source/Web/main.js), also
+// while a game runs.
 EMSCRIPTEN_KEEPALIVE void dolphin_web_set_speed_limit(int limited)
 {
   // While starting or stopping, the config layer this writes to may not exist; the setting is
@@ -424,6 +434,40 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_set_speed_limit(int limited)
   if (!Core::IsRunning(Core::System::GetInstance()))
     return;
   Config::SetCurrent(Config::MAIN_EMULATION_SPEED, limited ? 1.0f : 0.0f);
+}
+
+// Pauses or resumes the game (the embedding protocol's pause and resume, Source/Web/EMBEDDING.md).
+EMSCRIPTEN_KEEPALIVE void dolphin_web_set_paused(int paused)
+{
+  Core::QueueHostJob([paused](Core::System& system) {
+    if (IsRunningOrPaused(system))
+      Core::SetState(system, paused ? Core::State::Paused : Core::State::Running);
+  });
+}
+
+// Loads a state from `path` into the running game, in the background like saving one.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_load_state(const char* path)
+{
+  Core::QueueHostJob([path = std::string(path)](Core::System& system) {
+    if (IsRunningOrPaused(system))
+      State::LoadAs(system, path);
+  });
+}
+
+// The running game's ID, and the folder its own save is in (not its save states): its title's
+// data on the Wii's NAND, or the GameCube memory card folder of slot A, whose files of this game
+// have its four-letter code in their names. Two lines, for the page (gameSaveFiles in main.js).
+EMSCRIPTEN_KEEPALIVE const char* dolphin_web_game_save_info()
+{
+  static std::string info;
+  Core::System& system = Core::System::GetInstance();
+  const SConfig& config = SConfig::GetInstance();
+  info = config.GetGameID() + '\n';
+  if (system.IsWii())
+    info += Common::GetTitleDataPath(config.GetTitleID(), Common::FromWhichRoot::Configured);
+  else
+    info += Config::GetGCIFolderPath(ExpansionInterface::Slot::A, config.m_region);
+  return info.c_str();
 }
 }
 #endif
