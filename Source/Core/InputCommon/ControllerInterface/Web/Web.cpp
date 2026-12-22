@@ -19,16 +19,20 @@
 namespace
 {
 constexpr std::array KEY_NAMES = {
-    "A",      "B",     "C",     "D",     "E",     "F",      "G",         "H",
-    "I",      "J",     "K",     "L",     "M",     "N",      "O",         "P",
-    "Q",      "R",     "S",     "T",     "U",     "V",      "W",         "X",
-    "Y",      "Z",     "0",     "1",     "2",     "3",      "4",         "5",
-    "6",      "7",     "8",     "9",     "Up",    "Down",   "Left",      "Right",
-    "Return", "Shift", "Ctrl",  "Alt",   "space", "Escape", "BackSpace", "Tab",
+    "A",      "B",     "C",    "D",   "E",     "F",      "G",         "H",    "I",    "J",
+    "K",      "L",     "M",    "N",   "O",     "P",      "Q",         "R",    "S",    "T",
+    "U",      "V",     "W",    "X",   "Y",     "Z",      "0",         "1",    "2",    "3",
+    "4",      "5",     "6",    "7",   "8",     "9",      "Up",        "Down", "Left", "Right",
+    "Return", "Shift", "Ctrl", "Alt", "space", "Escape", "BackSpace", "Tab",
 };
 
 // Written from the browser's main thread (or Node's), read from the emulation threads.
 std::array<std::atomic<bool>, KEY_NAMES.size()> s_keys{};
+// What a game controller adds to each key, 0 to 1 (dolphin_web_set_pad_input): the page maps a
+// controller's buttons and sticks onto the keys the default mappings use, so a stick pushed part
+// way presses its arrow keys part way. A key's state is the larger of the two, so the keyboard and
+// a controller never release each other's presses.
+std::array<std::atomic<float>, KEY_NAMES.size()> s_pad_keys{};
 
 class Key final : public ciface::Core::Device::Input
 {
@@ -40,7 +44,8 @@ public:
   std::string GetName() const override { return m_name; }
   ControlState GetState() const override
   {
-    return s_keys[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
+    const ControlState pressed = s_keys[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
+    return std::max<ControlState>(pressed, s_pad_keys[m_index].load(std::memory_order_relaxed));
   }
 
 private:
@@ -53,6 +58,7 @@ private:
 // "Click 0"...): pointing, A, B and shake.
 std::array<std::atomic<float>, 2> s_cursor{};
 std::array<std::atomic<bool>, 3> s_mouse_buttons{};
+std::array<std::atomic<float>, 3> s_pad_mouse_buttons{};
 
 // The page's choice of what is plugged into the Wii Remotes; -1: as configured.
 std::atomic<int> s_wiimote_extension{-1};
@@ -64,7 +70,10 @@ public:
   std::string GetName() const override { return "Click " + std::to_string(m_index); }
   ControlState GetState() const override
   {
-    return s_mouse_buttons[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
+    const ControlState pressed =
+        s_mouse_buttons[m_index].load(std::memory_order_relaxed) ? 1.0 : 0.0;
+    return std::max<ControlState>(pressed,
+                                  s_pad_mouse_buttons[m_index].load(std::memory_order_relaxed));
   }
 
 private:
@@ -183,6 +192,30 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_set_cursor(float x, float y)
 EMSCRIPTEN_KEEPALIVE void dolphin_web_set_wiimote_extension(int extension)
 {
   s_wiimote_extension.store(extension, std::memory_order_relaxed);
+}
+
+// A game controller's part of a key or mouse button (named as for dolphin_web_set_key, or
+// "Click 0" to "Click 2"), 0 to 1. Returns 0 for unknown names.
+EMSCRIPTEN_KEEPALIVE int dolphin_web_set_pad_input(const char* name, float value)
+{
+  value = std::clamp(value, 0.0f, 1.0f);
+  for (u32 i = 0; i < KEY_NAMES.size(); i++)
+  {
+    if (std::strcmp(KEY_NAMES[i], name) == 0)
+    {
+      s_pad_keys[i].store(value, std::memory_order_relaxed);
+      return 1;
+    }
+  }
+  for (u32 i = 0; i < s_pad_mouse_buttons.size(); i++)
+  {
+    if (std::string("Click ") + std::to_string(i) == name)
+    {
+      s_pad_mouse_buttons[i].store(value, std::memory_order_relaxed);
+      return 1;
+    }
+  }
+  return 0;
 }
 
 // Presses or releases a mouse button: 0 left, 1 right, 2 middle.

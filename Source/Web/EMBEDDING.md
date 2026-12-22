@@ -110,3 +110,12 @@ the player's storage also keeps them between starts.
 
 The keyboard and mouse work while the frame has the focus (`iframe.focus()`): see the page's
 Controls list for the keys. The pointer is the Wii Remote's.
+
+Game controllers work through the browser's Gamepad API (the iframe needs `allow="gamepad"`): the
+first one with the standard layout (Xbox, PlayStation and most others) plays player 1, with analog
+sticks (the triggers press fully, not part way). On GameCube games the buttons go by position (south
+A, west B, east X, north Y), a shoulder is Z and the triggers L and R. On Wii games: south A, the
+right trigger or east B, west 1, north 2, back and start minus and plus, the home button Home, the
+left stick the Nunchuk's, the left shoulder C, the left trigger Z, a click of the right stick
+shakes, and the right stick moves the pointer. Browsers only report a controller after one of its
+buttons has been pressed with the page in front.

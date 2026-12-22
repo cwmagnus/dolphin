@@ -661,6 +661,7 @@ var Module = {
   },
   dolphinSetTitle: (title) => {
     ui.title.textContent = title;
+    padConsole = padConsoleOfGame();
     document.title = `${title} — Dolphin`;
   },
   dolphinSetStats: (vps, fps, speed, emulatedSeconds) => {
@@ -780,6 +781,106 @@ window.dolphinPress = (name, ms = 150) => new Promise((resolve) => {
   setKey(name, true);
   setTimeout(() => { setKey(name, false); resolve(); }, ms);
 });
+
+// ---- Game controllers ---------------------------------------------------------------------------
+//
+// The first controller with the browser's standard layout (an Xbox or PlayStation controller, and
+// most others) plays player 1. Its buttons and sticks press the keys and mouse buttons the default
+// mappings use, by how far (dolphin_web_set_pad_input), so sticks stay analog (the GameCube's
+// triggers only have a digital default, so they press fully past half way). The
+// GameCube and the Wii Remote share some keys (Enter is Start and Home), so the layout depends on
+// the console of the game that runs. Standard layout: buttons 0 south, 1 east, 2 west, 3 north,
+// 4 and 5 shoulders, 6 and 7 triggers, 8 back, 9 start, 10 and 11 stick clicks, 12 - 15 the d-pad
+// (up, down, left, right), 16 home; axes 0 and 1 the left stick, 2 and 3 the right.
+
+const PAD_DEAD_ZONE = 0.15;
+// What each button presses: a key name, or "Click N" (the mouse buttons, which are the Wii
+// Remote's A, B and shake).
+const PAD_LAYOUTS = {
+  gamecube: {
+    buttons: { 0: 'X', 2: 'Z', 1: 'C', 3: 'S', 5: 'D', 4: 'D', 9: 'Return',
+               12: 'T', 13: 'G', 14: 'F', 15: 'H', 6: 'Q', 7: 'W' },
+    // Each stick axis: [negative key, positive key].
+    axes: { 0: ['Left', 'Right'], 1: ['Up', 'Down'], 2: ['J', 'L'], 3: ['I', 'K'] },
+  },
+  // The Wii Remote with the Nunchuk: A south, B the right trigger (or east), 1 and 2 west and north,
+  // minus and plus back and start, home the home button, the Nunchuk's C and Z the left shoulder
+  // and trigger, shake a click of the right stick. The right stick points.
+  wii: {
+    buttons: { 0: 'Click 0', 7: 'Click 1', 1: 'Click 1', 2: '1', 3: '2', 8: 'Q', 9: 'E',
+               16: 'Return', 12: 'Up', 13: 'Down', 14: 'Left', 15: 'Right', 4: 'Ctrl', 6: 'Shift',
+               11: 'Click 2', 5: 'Click 2' },
+    axes: { 0: ['A', 'D'], 1: ['W', 'S'] },
+    pointer: [2, 3],
+  },
+};
+// How far the pointer moves per second with the right stick pushed all the way (the picture is 2).
+const PAD_POINTER_SPEED = 1.6;
+
+let padConsole = null;  // 'gamecube' or 'wii', once a game runs (padConsoleOfGame)
+
+// The running game's console, from where its save goes (dolphin_web_game_save_info). Only right
+// once the game has started: Dolphin sets the window title then (dolphinSetTitle).
+function padConsoleOfGame() {
+  const folder = Module.ccall('dolphin_web_game_save_info', 'string', [], []).split('\n')[1] ?? '';
+  return folder.startsWith('/opfs/User/Wii/') ? 'wii' : 'gamecube';
+}
+const padValues = new Map();  // what was last sent, so only changes are sent
+let padPointer = [0, 0];
+let padLastTime = 0;
+
+function setPadInput(name, value) {
+  if ((padValues.get(name) ?? 0) === value) return;
+  padValues.set(name, value);
+  Module.ccall('dolphin_web_set_pad_input', 'number', ['string', 'number'], [name, value]);
+}
+
+function releasePad() {
+  for (const name of padValues.keys()) setPadInput(name, 0);
+}
+
+function stickValue(value) {
+  const magnitude = Math.abs(value);
+  return magnitude < PAD_DEAD_ZONE ? 0 : (magnitude - PAD_DEAD_ZONE) / (1 - PAD_DEAD_ZONE);
+}
+
+function pollGamepads(now) {
+  requestAnimationFrame(pollGamepads);
+  const dt = Math.min(0.1, (now - padLastTime) / 1000);
+  padLastTime = now;
+  if (!running || !runtimeReady) return;
+  if (!padConsole) return;  // No game yet (see dolphinSetTitle).
+  const pad = [...(navigator.getGamepads?.() ?? [])].find((p) => p?.connected && p.mapping === 'standard');
+  if (!pad || document.hidden) {
+    releasePad();
+    return;
+  }
+  const layout = PAD_LAYOUTS[padConsole];
+  const values = new Map();
+  const press = (name, value) => values.set(name, Math.max(values.get(name) ?? 0, value));
+  for (const [index, name] of Object.entries(layout.buttons))
+    press(name, pad.buttons[index]?.value ?? 0);
+  for (const [index, [negative, positive]] of Object.entries(layout.axes)) {
+    const value = pad.axes[index] ?? 0;
+    press(negative, value < 0 ? stickValue(value) : 0);
+    press(positive, value > 0 ? stickValue(value) : 0);
+  }
+  for (const [name, value] of values) setPadInput(name, value);
+  if (layout.pointer) {
+    const [x, y] = layout.pointer.map((i) => pad.axes[i] ?? 0);
+    if (stickValue(x) || stickValue(y)) {
+      padPointer = [
+        Math.max(-1, Math.min(1, padPointer[0] + Math.sign(x) * stickValue(x) * PAD_POINTER_SPEED * dt)),
+        Math.max(-1, Math.min(1, padPointer[1] + Math.sign(y) * stickValue(y) * PAD_POINTER_SPEED * dt)),
+      ];
+      Module._dolphin_web_set_cursor(padPointer[0], padPointer[1]);
+    }
+  }
+}
+requestAnimationFrame(pollGamepads);
+window.addEventListener('gamepadconnected', (e) =>
+  log(`Controller connected: ${e.gamepad.id} (${e.gamepad.mapping || 'not the standard layout'})`));
+window.addEventListener('gamepaddisconnected', () => releasePad());
 
 // ---- Screenshots --------------------------------------------------------------------------------
 //
