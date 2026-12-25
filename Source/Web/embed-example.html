@@ -57,7 +57,7 @@
     $('volume').oninput = () => player.setVolume(Number($('volume').value));
     log(`hello ${JSON.stringify(await player.ready())}`);
 
-    // ?auto=GAME[&state=NAME][&threading=MODE][&pausedstop][&remove]: a test of the whole protocol with a game of the development
+    // ?auto=GAME[&state=NAME][&threading=MODE][&extension=none][&pausedstop][&remove]: a test of the whole protocol with a game of the development
     // server's library (and a state from its captures), or, with a file that isn't a game, of what
     // the page is told then. The results go to captures/embed-test.json. &pausedstop stops
     // it paused; &remove takes the game out of the player's storage at the end.
@@ -101,7 +101,15 @@
       await step('player download', async () => progress.player ?? null);
       await step('start', () => player.start({
         game: { url: `library/${encodeURIComponent(game)}`, name: game }, state: startState,
-        settings: { speedLimit: true, volume: 0, threading: params.get('threading') ?? '' } }));
+        settings: { speedLimit: true, volume: 0, threading: params.get('threading') ?? '',
+                    wiimoteExtension: params.get('extension') ?? 'nunchuk' } }));
+      // Kept through the download, which shows the page's own choices for the game.
+      await step('settings', async () => {
+        const got = $('player').contentWindow.eval('[ui.threading.value, ui.extension.value]').join();
+        const wanted = [params.get('threading') ?? '', params.get('extension') === 'none' ? 'none' : ''].join();
+        if (got !== wanted) throw new Error(`${got}, not ${wanted}`);
+        return got;
+      });
       const outcome = await step('outcome', () => started);
       if (outcome?.event === 'running') {
         await wait(10000);

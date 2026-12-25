@@ -266,11 +266,12 @@
     async start({ game, state, saves, settings = {} }) {
       if (started) throw new Error('This player has run a game already: load the page again.');
       await waitFor(() => runtimeReady, 60000, 'the emulator to load');
-      for (const [key, value] of Object.entries(settings)) {
+      for (const key of Object.keys(settings))
         if (!Object.hasOwn(SETTINGS, key)) throw new Error(`Unknown setting ${key}`);
-        SETTINGS[key](value);
-      }
       const name = await ensureGame(game ?? {});
+      // After the download, which ends with the page's library showing this game's own remembered
+      // choices (threading, what is plugged into the Wii Remote).
+      for (const [key, value] of Object.entries(settings)) SETTINGS[key](value);
       if (saves) await putSaveFiles(saves);
       let stateName = null;
       if (state) {
