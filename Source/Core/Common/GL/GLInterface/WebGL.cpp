@@ -70,7 +70,13 @@ void ReportHitch()
   const u64 emulated_us = WebStats::emulated_us;
   // The first frame is an empty one, from before the game runs.
   if (++WebStats::frames == 2)
+  {
     WebStats::BootStep("first frame of the game");
+    MAIN_THREAD_ASYNC_EM_ASM({
+      if (Module['dolphinFirstFrame'])
+        Module['dolphinFirstFrame']();
+    });
+  }
   // Only this thread raises it; the page resets it.
   const u32 gap_us = static_cast<u32>(std::min(gap_ms * 1000.0, 4e9));
   if (gap_us > 25000)

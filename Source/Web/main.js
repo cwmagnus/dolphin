@@ -138,8 +138,10 @@ async function refreshLibrary() {
 
 // `file` is a File, or anything with name, size and stream() (see importFromServer).
 // Resolves to whether the game was imported.
+let importError = null;  // why the last import failed
 async function importGame(file) {
   let imported = false;
+  importError = null;
   let dir = null;
   ui.importButton.disabled = true;
   ui.progress.hidden = false;
@@ -164,6 +166,7 @@ async function importGame(file) {
     log(`Imported ${file.name} (${formatSize(file.size)})`);
     imported = true;
   } catch (e) {
+    importError = e;
     setStatus('Import failed.');
     log(`Import failed: ${e}`, true);
     // A failed write leaves what was there before, which is an empty file for a new game.
@@ -183,7 +186,7 @@ async function importFromUrl(url, name) {
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const size = Number(response.headers.get('Content-Length'));
   if (!await importGame({ name, size, stream: () => response.body }))
-    throw new Error(`${name} could not be imported (see the log).`);
+    throw new Error(`${name} could not be stored: ${importError?.message ?? importError}`);
 }
 async function importFromServer(name) {
   return importFromUrl(`library/${encodeURIComponent(name)}`, name);
@@ -835,6 +838,23 @@ function setPadInput(name, value) {
   Module.ccall('dolphin_web_set_pad_input', 'number', ['string', 'number'], [name, value]);
 }
 
+// Buttons an embedding page wants for itself (embed.js): each a button's index, which the game then
+// doesn't get, or a list of indices held together, which it does. `press` is called with the entry.
+const hostPad = { buttons: [], held: new Set(), press: null };
+
+function pollHostPad(pad) {
+  const isDown = (index) => (pad?.buttons[index]?.value ?? 0) > 0.5;
+  for (const entry of hostPad.buttons) {
+    const key = JSON.stringify(entry);
+    if (![entry].flat().every(isDown)) {
+      hostPad.held.delete(key);
+    } else if (!hostPad.held.has(key)) {
+      hostPad.held.add(key);
+      hostPad.press?.(entry);
+    }
+  }
+}
+
 function releasePad() {
   for (const name of padValues.keys()) setPadInput(name, 0);
 }
@@ -851,6 +871,7 @@ function pollGamepads(now) {
   if (!running || !runtimeReady) return;
   if (!padConsole) return;  // No game yet (see dolphinSetTitle).
   const pad = [...(navigator.getGamepads?.() ?? [])].find((p) => p?.connected && p.mapping === 'standard');
+  pollHostPad(document.hidden ? null : pad);
   if (!pad || document.hidden) {
     releasePad();
     return;
@@ -859,7 +880,7 @@ function pollGamepads(now) {
   const values = new Map();
   const press = (name, value) => values.set(name, Math.max(values.get(name) ?? 0, value));
   for (const [index, name] of Object.entries(layout.buttons))
-    press(name, pad.buttons[index]?.value ?? 0);
+    press(name, hostPad.buttons.includes(Number(index)) ? 0 : pad.buttons[index]?.value ?? 0);
   for (const [index, [negative, positive]] of Object.entries(layout.axes)) {
     const value = pad.axes[index] ?? 0;
     press(negative, value < 0 ? stickValue(value) : 0);
@@ -939,6 +960,8 @@ async function capturePng(canvas = false) {
     } else {
       pendingCapture = resolve;
       Module._dolphin_web_request_capture();
+      // Paused, no new frame would come: have the last one presented again.
+      Module._dolphin_web_refresh_picture();
     }
     setTimeout(() => reject(new Error('No frame was rendered.')), 20000);
   });
@@ -959,9 +982,12 @@ async function uploadCapture(fileName, blob) {
 // Dolphin has written it.
 async function saveStateFile(name) {
   if (!running) throw new Error('Nothing is running.');
+  const root = await navigator.storage.getDirectory();
+  // Not the file of an earlier save, which would be taken for this one's.
+  await root.getDirectoryHandle('User').then((d) => d.getDirectoryHandle('StateSaves'))
+    .then((d) => d.removeEntry(`${name}.sav`)).catch(() => {});
   Module.ccall('dolphin_web_save_state', null, ['string'], [`/opfs/User/StateSaves/${name}.sav`]);
   // The state is written in the background; wait until the file stops growing.
-  const root = await navigator.storage.getDirectory();
   let last = -1;
   for (let i = 0; i < 120; i++) {
     await new Promise((r) => setTimeout(r, 500));

@@ -117,4 +117,6 @@ void UndoLoadState(Core::System& system);
 // for calling back into UI code without introducing a dependency on it in core
 using AfterLoadCallbackFunc = std::function<void()>;
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback);
+// Whether the last load worked, for the callback above: it is called after failed loads too.
+bool WasLastLoadSuccessful();
 }  // namespace State

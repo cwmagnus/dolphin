@@ -23,7 +23,9 @@
 #include <emscripten/emscripten.h>
 #endif
 
+#include "Common/Event.h"
 #include "Common/FileUtil.h"
+#include "Common/Functional.h"
 #include "Common/NandPaths.h"
 #include "Common/ScopeGuard.h"
 #include "Core/Boot/Boot.h"
@@ -32,6 +34,7 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
+#include "Core/HW/CPU.h"
 #include "Core/HW/EXI/EXI.h"
 #include "Core/Host.h"
 #include "Core/State.h"
@@ -45,6 +48,8 @@
 #include "UICommon/DiscordPresence.h"
 #endif
 #include "UICommon/UICommon.h"
+#include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/Present.h"
 
 static std::unique_ptr<Platform> s_platform;
 
@@ -336,6 +341,19 @@ int main(const int argc, char* argv[])
   sigaction(SIGTERM, &sa, nullptr);
 #endif
 
+#ifdef DOLPHIN_WEB
+  // Tells the page whether a state it asked for was loaded (dolphin_web_load_state, or the one the
+  // game starts from).
+  State::SetOnAfterLoadCallback([] {
+    MAIN_THREAD_ASYNC_EM_ASM(
+        {
+          if (Module['dolphinStateLoaded'])
+            Module['dolphinStateLoaded'](!!$0);
+        },
+        State::WasLastLoadSuccessful() ? 1 : 0);
+  });
+#endif
+
   DolphinAnalytics::Instance().ReportDolphinStart("nogui");
 
   if (!BootManager::BootCore(Core::System::GetInstance(), std::move(boot), wsi))
@@ -414,13 +432,37 @@ static bool IsRunningOrPaused(Core::System& system)
   return state == Core::State::Running || state == Core::State::Paused;
 }
 
+// Runs `function` on the CPU thread, also while the game is paused: Core::RunOnCPUThread then runs
+// it on the calling thread, but in single core the CPU thread is the one with the WebGL context.
+// Called on the host thread. While paused it returns once `function` has run, so that a resume
+// that comes next doesn't start the game in the middle of it.
+static void RunOnCPUThreadEvenPaused(Core::System& system,
+                                     Common::MoveOnlyFunction<void()> function)
+{
+  if (Core::GetState(system) != Core::State::Paused)
+  {
+    Core::RunOnCPUThread(system, std::move(function));
+    return;
+  }
+  Common::Event done;
+  {
+    // The guard's end wakes the CPU thread, which runs its jobs while it waits to go on.
+    const Core::CPUThreadGuard guard(system);
+    system.GetCPU().AddCPUThreadJob([&done, function = std::move(function)]() mutable {
+      function();
+      done.Set();
+    });
+  }
+  done.Wait();
+}
+
 EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
 {
   Core::QueueHostJob([path = std::string(path)](Core::System& system) {
     if (!IsRunningOrPaused(system))
       return;
     File::CreateFullPath(path);
-    State::SaveAs(system, path);
+    RunOnCPUThreadEvenPaused(system, [&system, path] { State::SaveAs(system, path); });
   });
 }
 
@@ -450,7 +492,23 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_load_state(const char* path)
 {
   Core::QueueHostJob([path = std::string(path)](Core::System& system) {
     if (IsRunningOrPaused(system))
-      State::LoadAs(system, path);
+      RunOnCPUThreadEvenPaused(system, [&system, path] { State::LoadAs(system, path); });
+  });
+}
+
+// Presents the last picture again if the game is paused, when no new one comes: for a capture
+// (dolphin_web_request_capture) asked for before this.
+EMSCRIPTEN_KEEPALIVE void dolphin_web_refresh_picture()
+{
+  Core::QueueHostJob([](Core::System& system) {
+    if (Core::GetState(system) != Core::State::Paused)
+      return;
+    RunOnCPUThreadEvenPaused(system, [] {
+      AsyncRequests::GetInstance()->PushEvent([] {
+        if (g_presenter)
+          g_presenter->Present();
+      });
+    });
   });
 }
 

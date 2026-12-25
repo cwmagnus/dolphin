@@ -43,8 +43,9 @@ export class DolphinPlayer {
     return this.#ready;
   }
 
-  // Events: ready, progress { phase, loaded, total }, running, title { title },
-  // stats { fps, vps, speed }, paused, resumed, stopped { code }, error { message }.
+  // Events: ready, progress { phase, loaded, total }, title { title }, running { gameId },
+  // stalled { seconds, log }, stateLoaded { ok }, stats { fps, vps, speed }, paused, resumed,
+  // input { key } or { button }, stopped { code }, error { message, phase?, log? }.
   on(event, listener) {
     if (!this.#listeners.has(event)) this.#listeners.set(event, new Set());
     this.#listeners.get(event).add(listener);
@@ -69,7 +70,14 @@ export class DolphinPlayer {
   resume() { return this.#send('resume'); }
   stop() { return this.#send('stop'); }
   async saveState() { return (await this.#send('saveState')).data; }
+  // Resolves once the state is loaded, and rejects if it couldn't be. `data` is transferred.
   loadState(data) { return this.#send('loadState', { data }, [data]); }
+  // Keys (KeyboardEvent.code) and controller buttons that the page wants instead of the game while
+  // the frame has the focus: each press is an `input` event.
+  setHostInput({ keys = [], buttons = [] }) { return this.#send('setHostInput', { keys, buttons }); }
+  // The games kept in the player's storage: { games: [{ name, size, stored }], usage, quota }.
+  listGames() { return this.#send('listGames'); }
+  removeGame(name) { return this.#send('removeGame', { name }); }
   getSaves() { return this.#send('getSaves'); }
   setVolume(volume) { return this.#send('setVolume', { volume }); }
   setSpeedLimit(on) { return this.#send('setSpeedLimit', { on }); }

@@ -4,6 +4,7 @@
 #include "Core/State.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -69,6 +70,7 @@ static const u32 OUT_LEN = IN_LEN + (IN_LEN / 16) + 64 + 3;
 static unsigned char __LZO_MMODEL out[OUT_LEN];
 
 static AfterLoadCallbackFunc s_on_after_load_callback;
+static std::atomic<bool> s_last_load_successful = false;
 
 static Common::EventHook s_flush_unsaved_data_hook;
 
@@ -883,6 +885,7 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
     }
   }
 
+  s_last_load_successful = loaded_successfully;
   if (s_on_after_load_callback)
     s_on_after_load_callback();
 }
@@ -900,6 +903,11 @@ void LoadAs(Core::System& system, std::string filename)
 void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
 {
   s_on_after_load_callback = std::move(callback);
+}
+
+bool WasLastLoadSuccessful()
+{
+  return s_last_load_successful;
 }
 
 void Init(Core::System& system)
