@@ -1125,6 +1125,11 @@ const remoteCommands = {
   async saveState({ name }) {
     return window.dolphinSaveState(name);
   },
+  // Records a FIFO log of the next frames; fetch it with uploadDumps({ dir: 'Dump/Fifo' }).
+  async recordFifo({ frames = 60, name = 'log' }) {
+    Module.ccall('dolphin_web_record_fifo', null, ['string', 'number'], [`/opfs/User/Dump/Fifo/${name}.dff`, frames]);
+    return 'ok';
+  },
   // Uploads the frames Dolphin dumped to User/Dump/Frames (Movie.DumpFrames with
   // Graphics.Settings.DumpFramesAsImages) as captures/<prefix>-<file>, then deletes them, so the
   // next run starts with an empty folder. Resolves to the number of files.

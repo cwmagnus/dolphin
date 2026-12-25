@@ -34,6 +34,8 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
+#include "Core/FifoPlayer/FifoDataFile.h"
+#include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/CPU.h"
 #include "Core/HW/EXI/EXI.h"
 #include "Core/Host.h"
@@ -463,6 +465,24 @@ EMSCRIPTEN_KEEPALIVE void dolphin_web_save_state(const char* path)
       return;
     File::CreateFullPath(path);
     RunOnCPUThreadEvenPaused(system, [&system, path] { State::SaveAs(system, path); });
+  });
+}
+
+// Records the drawing commands of the next `frames` frames to `path`, a FIFO log that Dolphin's
+// FIFO player and Tools/web/web-fifo.sh play. For development (recordFifo in main.js).
+EMSCRIPTEN_KEEPALIVE void dolphin_web_record_fifo(const char* path, int frames)
+{
+  Core::QueueHostJob([path = std::string(path), frames](Core::System& system) {
+    if (!IsRunningOrPaused(system))
+      return;
+    File::CreateFullPath(path);
+    system.GetFifoRecorder().StartRecording(frames, [path] {
+      Core::QueueHostJob([path](Core::System& system_) {
+        FifoDataFile* const file = system_.GetFifoRecorder().GetRecordedFile();
+        const bool saved = file && file->Save(path);
+        fmt::print(stderr, "FIFO log {}: {}\n", saved ? "saved" : "not saved", path);
+      });
+    });
   });
 }
 

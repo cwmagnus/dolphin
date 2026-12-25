@@ -4,6 +4,7 @@
 #include "VideoCommon/Fifo.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 #include "Common/Assert.h"
@@ -423,6 +424,43 @@ void FifoManager::FlushGpu()
   WaitForGpuLoop();
 }
 
+void FifoManager::OnEFBCopyQueued(u32 dest, bool to_xfb)
+{
+#ifdef __EMSCRIPTEN__
+  // Deterministic dual core is what games that ask for single core get here (BootManager). In
+  // single core, what the game queued is drawn before it runs on. Some rely on that when they
+  // render to a texture: Wii Sports makes its Miis' faces that way, once, and without a wait the
+  // first ones kept garbled eyes. Waiting for every copy costs most of what the second thread
+  // gains. So copies that the game makes anew all the time don't wait: a wrong one is gone with the
+  // next frame. DOLPHIN_WEB_NO_TEXTURE_COPY_WAIT=1 never waits, =0 always.
+  static const char* const no_wait = std::getenv("DOLPHIN_WEB_NO_TEXTURE_COPY_WAIT");
+  if (to_xfb)
+  {
+    ++m_queued_frame;
+    return;
+  }
+  if (no_wait)
+  {
+    m_wait_for_texture_copy |= no_wait[0] == '0';
+    return;
+  }
+
+  // A game may take turns between a few buffers.
+  constexpr u32 MAX_GAP = 4;
+  constexpr u32 STEADY_FRAMES = 60;
+  if (m_texture_copy_dests.size() > 1024)
+    m_texture_copy_dests.clear();
+  TextureCopyDest& entry = m_texture_copy_dests[dest];
+  if (m_queued_frame - entry.last_frame > MAX_GAP)
+    entry.frames = 0;
+  if (entry.frames == 0 || entry.last_frame != m_queued_frame)
+    ++entry.frames;
+  entry.last_frame = m_queued_frame;
+  if (entry.frames <= STEADY_FRAMES)
+    m_wait_for_texture_copy = true;
+#endif
+}
+
 void FifoManager::WaitForGpuLoop()
 {
 #ifdef __EMSCRIPTEN__
@@ -511,6 +549,12 @@ int FifoManager::RunGpuOnCpu(int ticks)
     }
 
     fifo.CPReadWriteDistance.fetch_sub(GPFifo::GATHER_PIPE_SIZE, std::memory_order_relaxed);
+  }
+
+  if (m_wait_for_texture_copy)
+  {
+    m_wait_for_texture_copy = false;
+    WaitForGpuLoop();
   }
 
   command_processor.SetCPStatusFromGPU();

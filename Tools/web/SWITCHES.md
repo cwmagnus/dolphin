@@ -87,6 +87,7 @@ of full speed, and Node's numbers don't count for speed anyway.
 | `NO_SHADER_BATCH` | Check each shader compile at once instead of in batches |
 | `NO_BIASED_PAGES` | Page table entries are plain host pointers; inline loads and stores mask the offset in the page (the old code) |
 | `NO_SINGLE_CORE_TIMING_DEFAULT` | Games whose settings ask for single core run in single core, not in dual core with single-core timing |
+| `NO_TEXTURE_COPY_WAIT` | In dual core with single-core timing: `1` the CPU thread never waits for the drawing after it queued an EFB copy to a texture (Wii Sports' first Miis then get garbled eyes), `0` it always does, not only for copies that aren't made anew every frame |
 | `NO_DIRECT` | Present frames by readback instead of drawing into the canvas |
 | `SYNC_STAGING` | Readbacks (EFB peeks, EFB copies to RAM) straight into CPU memory, waiting for the GPU, instead of into a pixel pack buffer fetched when read |
 | `GAME_EFB_COPIES` | Mario Party 9 writes its EFB copies to RAM, as its game settings ask, instead of keeping them on the GPU |

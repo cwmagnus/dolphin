@@ -835,6 +835,9 @@ void LoadBPReg(u8 reg, u32 value, int cycles_into_future)
             system.GetGeometryShaderManager(), bp, cycles_into_future);
 }
 
+// BPMEM_EFB_ADDR as the CPU thread last read it: bpmem belongs to the GPU thread.
+static u32 s_preprocess_copy_dest = 0;
+
 void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
 {
   auto& system = Core::System::GetInstance();
@@ -852,6 +855,12 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
     break;
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
     system.GetPixelEngine().SetToken(newval & 0xffff, true, cycles_into_future);
+    break;
+  case BPMEM_EFB_ADDR:
+    s_preprocess_copy_dest = newval;
+    break;
+  case BPMEM_TRIGGER_EFB_COPY:
+    system.GetFifo().OnEFBCopyQueued(s_preprocess_copy_dest, UPE_Copy{.Hex = newval}.copy_to_xfb);
     break;
   }
 }

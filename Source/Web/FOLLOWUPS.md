@@ -986,3 +986,37 @@ library without states (GoldenEye's menus take the GameCube pad: the page's X is
   right. So on the web its copies now stay on the GPU (BootManager; `DOLPHIN_WEB_GAME_EFB_COPIES`
   keeps the game's setting, and a command-line choice wins): 131.4% -> 288.0% in the minigame
   (3 pairs). Not played: the other boards, Solo, Museum, Extras.
+
+## 25. Garbled Mii eyes in Wii Sports (2026-12-25)
+
+In the Mii list of Wii Sports the first Miis could have speckled, half-covered eyes, for as long
+as the game ran. It draws each face once, to a texture, as Tennis loads. From a state saved in the
+main menu, each run a fresh Chrome (runs with at least one broken face):
+
+| Threading | Broken runs |
+|---|---|
+| Single core | 0 of 3 |
+| Dual core with single-core timing (the default for this game since section 14's work) | most, 1 face; with EFB copies to RAM, 5 of 6 faces |
+| Plain dual core | 3 of 3 |
+| Single-core timing with the wait below | 0 of 7, 3 of them with EFB copies to RAM |
+
+Exact shaders, stand-ins only and synchronous readbacks (`SYNC_STAGING`) are all broken too, so it
+is neither the shaders nor the readbacks, but the CPU running on before the GPU thread has drawn:
+what the INI's single core avoids. Waiting when the draw-done and token events reach the game
+didn't help (3 of 4 runs still broken). Waiting at the end of each FIFO slice that has an EFB copy
+to a texture does. Which memory the game reuses wasn't traced.
+
+That wait for every copy cost most of the gain in play (tennis 229% -> 178%, three pairs). So
+FifoManager::OnEFBCopyQueued only waits for copies to an address that isn't copied to all the time
+(60 frames, with gaps of up to 4): a wrong picture that is made anew each frame is gone with the
+next. In the tennis match and The Simpsons Game no copy waits after the first 300 frames.
+Tennis 239.0% against 245.9% without the wait (five pairs), The Simpsons Game 164.5% against 163.5%
+(three pairs). Two of the seven tennis runs with it were low (182%, 195%) and none without; eight
+more runs that logged the waits were even (232 - 239%) and had none, so those two aren't explained.
+Other games that ask for single core may rely on the same for other things than copies;
+`NO_SINGLE_CORE_TIMING_DEFAULT` or "Single core" on the page is the check.
+
+Two dead ends worth knowing: a FIFO log (recordFifo) replays in single core and can't show this,
+and VertexShaderGen scales the depth by 1 - 1e-7 where there is no depth clamping while the
+ubershader does not, so on such devices the two kinds of shader disagree about depth (seen in the
+code only; the test machine has depth clamping).

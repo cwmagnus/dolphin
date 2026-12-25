@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
 
 #include "Common/BlockingLoop.h"
 #include "Common/CommonTypes.h"
@@ -65,6 +66,10 @@ public:
   // In dual core mode, this synchronizes with the GPU thread.
   void SyncGPUForRegisterAccess();
 
+  // Deterministic dual core: the CPU thread read an EFB copy from the FIFO, to a texture at `dest`
+  // (BPMEM_EFB_ADDR) or to the XFB, which ends a frame.
+  void OnEFBCopyQueued(u32 dest, bool to_xfb);
+
   void PushFifoAuxBuffer(const void* ptr, size_t size);
   void* PopFifoAuxBuffer(size_t size);
 
@@ -100,6 +105,16 @@ private:
   // This could be in SConfig, but it depends on multiple settings
   // and can change at runtime.
   bool m_use_deterministic_gpu_thread = false;
+
+  // For OnEFBCopyQueued. Only the CPU thread uses these.
+  struct TextureCopyDest
+  {
+    u32 last_frame = 0;
+    u32 frames = 0;
+  };
+  std::unordered_map<u32, TextureCopyDest> m_texture_copy_dests;
+  u32 m_queued_frame = 0;
+  bool m_wait_for_texture_copy = false;
 
   CoreTiming::EventType* m_event_sync_gpu = nullptr;
 

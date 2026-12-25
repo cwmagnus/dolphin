@@ -105,6 +105,11 @@ the timeslice and both sides' registers there.
     Tools/web/web-fifo.sh --deploy --feature logic-op-copy --baseline .../table.txt
     Tools/web/web-bisect.sh --deploy --emulated 20 --a '' --b 'DOLPHIN_JITWASM_NO_LINK=1'
 
+To make a FIFO log of a game on a page: `page_ctl N recordFifo '{"frames":240,"name":"x"}'`, play, then
+`page_ctl N uploadDumps '{"prefix":"rec","dir":"Dump/Fifo"}'` puts `rec-x.dff` in the site's
+captures; copy it to the library for `web-fifo.sh`. A log replays drawing only, in single core: it
+can't show faults that come from the timing between the CPU and GPU threads.
+
 The software renderer's frames (the FIFO references) are in `build/wasm-tests/fifo/sw`
 (`web-fifo.sh --backend SW --all` refreshes them; the full run keeps its own copy in
 `C:\dev\web\nightly\sw`).
